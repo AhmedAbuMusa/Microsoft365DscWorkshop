@@ -6,9 +6,9 @@ CredentialVaultEnvironment: Dev
 ProjectName: DSC
 RepositoryName: DSC
 GitHubRepositoryUrl: https://github.com/ahmedabumusa/Microsoft365DscWorkshop.git
-LocalPath: C:\DSC\Microsoft365DscWorkshop
-GitUserName: Microsoft365DSC Workshop
-GitUserEmail: workshop@example.invalid
+LocalPath: C:\Code\DSC\DevOps\DSC
+GitUserName: Ahmed Mahmoud
+GitUserEmail: ahmedabumusa@outlook.com
 AgentPoolName: DSC
 NumbertOfBuildAgents: 5
 BuildAgents:

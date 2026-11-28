@@ -1,17 +1,9 @@
 Environments:
   Dev:
-    AzTenantName: MngEnvMCAP289781.onmicrosoft.com
-    HasExchangeOnline: false
-    HasSharePointOnline: false
-  Test:
-    AzTenantName: MngEnvMCAP730875.onmicrosoft.com
-    HasExchangeOnline: false
-    HasSharePointOnline: false
-  Stage:
     AzTenantName: M365CPI11201633.onmicrosoft.com
     HasExchangeOnline: false
     HasSharePointOnline: false
-  Preprod:
+  Test:
     AzTenantName: M365CPI39455860.onmicrosoft.com
     HasExchangeOnline: false
     HasSharePointOnline: false

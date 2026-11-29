@@ -1,3 +1,115 @@
+[CmdletBinding()]
+param(
+    [string]$PipelineRepositoryPath,
+    [string]$PipelineBranch
+)
+
+function Resolve-AzureDevOpsPipelineRepository
+{
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$SourceRoot,
+        [Parameter(Mandatory)][uri]$ExpectedRemote
+    )
+    $resolvedPath = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).Path.TrimEnd('\')
+    $sourcePath = (Resolve-Path -LiteralPath $SourceRoot -ErrorAction Stop).Path.TrimEnd('\')
+    if ($resolvedPath.Equals($sourcePath, [StringComparison]::OrdinalIgnoreCase) -or
+        $resolvedPath.StartsWith("$sourcePath\", [StringComparison]::OrdinalIgnoreCase))
+    {
+        throw 'The pipeline checkout must be outside the development checkout. No development files will be committed or pushed.'
+    }
+    $gitRoot = git -C $resolvedPath rev-parse --show-toplevel
+    if ($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath([string]$gitRoot).TrimEnd('\') -ne $resolvedPath)
+    {
+        throw "PipelineRepositoryPath '$resolvedPath' must be the root of a Git checkout."
+    }
+    $remote = git -C $resolvedPath remote get-url origin
+    $remoteUri = $null
+    if ($LASTEXITCODE -ne 0 -or
+        -not [Uri]::TryCreate([string]$remote, [UriKind]::Absolute, [ref]$remoteUri) -or
+        $remoteUri.Scheme -ne $ExpectedRemote.Scheme -or
+        $remoteUri.Host -ne $ExpectedRemote.Host -or
+        [Uri]::UnescapeDataString($remoteUri.AbsolutePath).TrimEnd('/') -ne
+        [Uri]::UnescapeDataString($ExpectedRemote.AbsolutePath).TrimEnd('/'))
+    {
+        throw "Pipeline checkout '$resolvedPath' is not a clone of the configured Azure DevOps repository."
+    }
+    $stagedPaths = @(git -C $resolvedPath diff --cached --name-only)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged pipeline checkout changes.' }
+    $changedPaths = @(git -C $resolvedPath diff --name-only HEAD)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect pipeline checkout changes.' }
+    $configurationPaths = @('source/Global/ProjectSettings.yml', 'source/Global/Azure.yml')
+    if ($stagedPaths.Count -gt 0 -or @($changedPaths | Where-Object { $_ -notin $configurationPaths }).Count -gt 0)
+    {
+        throw 'The pipeline checkout has staged changes or edits outside local configuration. Commit or stash them before configuring pipelines.'
+    }
+    return $resolvedPath
+}
+
+function Set-AzureDevOpsPipelineDefaultBranch
+{
+    param(
+        [Parameter(Mandatory)][ValidateRange(1, [int]::MaxValue)][int]$PipelineId,
+        [Parameter(Mandatory)][string]$ProjectName,
+        [Parameter(Mandatory)][string]$RepositoryId,
+        [Parameter(Mandatory)][string]$YamlPath,
+        [Parameter(Mandatory)][string]$Branch
+    )
+    $definition = Invoke-VSTeamRequest -Area build -Resource definitions -Id $PipelineId `
+        -ProjectName $ProjectName -Version 7.1 -Method Get
+    if ($definition.repository.id -ne $RepositoryId -or $definition.process.type -ne 2 -or
+        ($definition.process.yamlFilename -replace '\\', '/').TrimStart('/') -ne $YamlPath -or
+        -not $definition.revision)
+    {
+        throw "Pipeline '$PipelineId' does not have the expected repository, YAML path, or definition revision. Its branch was not changed."
+    }
+    $branchRef = "refs/heads/$Branch"
+    if ($definition.repository.defaultBranch -ceq $branchRef) { return }
+    $definition.repository.defaultBranch = $branchRef
+    $updated = Invoke-VSTeamRequest -Area build -Resource definitions -Id $PipelineId `
+        -ProjectName $ProjectName -Version 7.1 -Method Put `
+        -QueryString @{ secretsSourceDefinitionId = $PipelineId; secretsSourceDefinitionRevision = $definition.revision } `
+        -Body ($definition | ConvertTo-Json -Depth 100 -Compress) -JSON
+    if ($updated.repository.defaultBranch -cne $branchRef)
+    {
+        throw "Azure DevOps did not confirm default branch '$branchRef' for pipeline '$PipelineId'."
+    }
+    Write-Host "Pipeline '$PipelineId' default branch is now '$branchRef'."
+}
+
+function New-AzureDevOpsBranchPipeline
+{
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$ProjectName,
+        [Parameter(Mandatory)][string]$RepositoryId,
+        [Parameter(Mandatory)][string]$RepositoryName,
+        [Parameter(Mandatory)][string]$YamlPath,
+        [Parameter(Mandatory)][string]$Branch,
+        [Parameter(Mandatory)][ValidateRange(1, [int]::MaxValue)][int]$QueueId
+    )
+    $branchRef = "refs/heads/$Branch"
+    $body = @{
+        name = $Name
+        type = 'build'
+        queue = @{ id = $QueueId }
+        repository = @{
+            id = $RepositoryId
+            name = $RepositoryName
+            type = 'TfsGit'
+            defaultBranch = $branchRef
+        }
+        process = @{ type = 2; yamlFilename = $YamlPath }
+    } | ConvertTo-Json -Depth 10 -Compress
+    $created = Invoke-VSTeamRequest -Area build -Resource definitions -ProjectName $ProjectName `
+        -Version 7.1 -Method Post -Body $body -JSON
+    if (-not $created.id -or $created.repository.id -ne $RepositoryId -or
+        $created.repository.defaultBranch -cne $branchRef -or $created.process.yamlFilename -ne $YamlPath)
+    {
+        throw "Azure DevOps did not confirm pipeline '$Name' on selected branch '$branchRef'."
+    }
+}
+
 $defaultModulePaths = @(
     if ($PSVersionTable.PSEdition -eq 'Core')
     {
@@ -27,6 +139,26 @@ Import-Module -Name $PSScriptRoot\AzHelpers.psm1 -Force -ErrorAction Stop
 $datum = New-DatumStructure -DefinitionFile $PSScriptRoot\..\..\source\Datum.yml
 $datum = Get-M365DscProjectConfiguration -Datum $datum
 $secretBackend = Get-M365DscSecretBackend -Datum $datum
+$sourceRepositoryRoot = (Resolve-Path -LiteralPath "$PSScriptRoot\..\..").Path
+if (-not $PipelineRepositoryPath)
+{
+    $PipelineRepositoryPath = [string]$datum.Global.ProjectSettings.LocalPath
+}
+if ([string]::IsNullOrWhiteSpace($PipelineRepositoryPath))
+{
+    throw 'Set LocalPath in development ProjectSettings.yml or supply -PipelineRepositoryPath.'
+}
+$settings = $datum.Global.ProjectSettings
+$expectedRemote = "https://dev.azure.com/$($settings.OrganizationName)/$([Uri]::EscapeDataString($settings.ProjectName))/_git/$([Uri]::EscapeDataString($settings.RepositoryName))"
+$PipelineRepositoryPath = Resolve-AzureDevOpsPipelineRepository -Path $PipelineRepositoryPath `
+    -SourceRoot $sourceRepositoryRoot -ExpectedRemote $expectedRemote
+$checkoutBranch = git -C $PipelineRepositoryPath symbolic-ref --short HEAD
+if ($LASTEXITCODE -ne 0) { throw 'The pipeline checkout must be on a named branch.' }
+if ($PipelineBranch -and $checkoutBranch -cne $PipelineBranch)
+{
+    throw "The pipeline checkout is on '$checkoutBranch', not selected branch '$PipelineBranch'."
+}
+$PipelineBranch = [string]$checkoutBranch
 
 # ----------------------------------------------------------
 #            Setting project parameters
@@ -67,21 +199,26 @@ if ($datum.Global.ProjectSettings.AgentPoolName -eq '<AgentPoolName>' -or $null 
     $datum.Global.ProjectSettings | ConvertTo-Yaml | Out-File $PSScriptRoot\..\..\source\Global\ProjectSettings.yml
 }
 
-if ($secretBackend -eq 'KeyVault' -and (git status -s) -like '*source/Global/ProjectSettings.yml')
+$pipelineSettingsPath = Join-Path $PipelineRepositoryPath 'source\Global\ProjectSettings.yml'
+$null = New-Item -ItemType Directory -Path (Split-Path $pipelineSettingsPath -Parent) -Force
+Copy-Item -LiteralPath "$sourceRepositoryRoot\source\Global\ProjectSettings.yml" -Destination $pipelineSettingsPath -Force
+$settingsChanges = @(git -C $PipelineRepositoryPath diff --name-only -- source/Global/ProjectSettings.yml)
+if ($LASTEXITCODE -ne 0) { throw 'Failed to inspect pipeline ProjectSettings.yml changes.' }
+if ($secretBackend -eq 'KeyVault' -and $settingsChanges.Count -gt 0)
 {
-    git add $PSScriptRoot\..\..\source\Global\ProjectSettings.yml
+    git -C $PipelineRepositoryPath add -- source/Global/ProjectSettings.yml
     if ($LASTEXITCODE -ne 0)
     {
         throw 'Failed to stage ProjectSettings.yml.'
     }
 
-    git commit -m 'Updated Azure DevOps Organization Data' | Out-Null
+    git -C $PipelineRepositoryPath commit --only -m 'Updated Azure DevOps Organization Data' -- source/Global/ProjectSettings.yml | Out-Null
     if ($LASTEXITCODE -ne 0)
     {
         throw 'Failed to commit ProjectSettings.yml.'
     }
 
-    git push
+    git -C $PipelineRepositoryPath push --no-force origin "HEAD:refs/heads/$PipelineBranch"
     if ($LASTEXITCODE -ne 0)
     {
         throw 'Failed to push ProjectSettings.yml. The commit remains local; synchronize the branch before rerunning this script.'
@@ -153,6 +290,7 @@ if (-not ($queues.value.name -eq $datum.Global.ProjectSettings.AgentPoolName))
 }
 else
 {
+    $queue = $queues.value | Where-Object name -EQ $datum.Global.ProjectSettings.AgentPoolName | Select-Object -First 1
     Write-Host "Agent pool '$($datum.Global.ProjectSettings.AgentPoolName)' already exists."
 }
 
@@ -222,7 +360,7 @@ Write-Host 'Changing build pipelines to use only the configured environments' -F
 
 if ($secretBackend -eq 'KeyVault')
 {
-    $azureConfigurationPath = Join-Path -Path $PSScriptRoot -ChildPath '..\..\source\Global\Azure.yml'
+    $azureConfigurationPath = Join-Path -Path $sourceRepositoryRoot -ChildPath 'source\Global\Azure.yml'
     $azureConfiguration = Get-Content -Path $azureConfigurationPath -Raw | ConvertFrom-Yaml -Ordered -ErrorAction Stop
     $environments = @($azureConfiguration.Environments.Keys | ForEach-Object { [string]$_ })
     if (-not $environments)
@@ -233,8 +371,8 @@ if ($secretBackend -eq 'KeyVault')
     # deltaReport uses windows-latest and has no poolName parameter to adapt.
     $pipelinesToAdapt = 'build.yml', 'export.yml', 'pull.yml', 'push.yml', 'reapply.yml', 'test.yml'
     $pipelinesToAdapt = @(
-        Get-ChildItem -Path $PSScriptRoot\..\..\pipelines -File | Where-Object Name -In $pipelinesToAdapt
-        Get-Item -Path $PSScriptRoot\..\..\pipelines\Troubleshooting\winrmDiagnostics.yml -ErrorAction Stop
+        Get-ChildItem -LiteralPath (Join-Path $PipelineRepositoryPath 'pipelines') -File | Where-Object Name -In $pipelinesToAdapt
+        Get-Item -LiteralPath (Join-Path $PipelineRepositoryPath 'pipelines\Troubleshooting\winrmDiagnostics.yml') -ErrorAction Stop
     )
 
     Write-Host "Known environments: $($environments -join ', ')"
@@ -337,7 +475,7 @@ if ($secretBackend -eq 'KeyVault')
         }
     }
 
-    $repositoryRoot = (Resolve-Path -Path $PSScriptRoot\..\..).Path
+    $repositoryRoot = $PipelineRepositoryPath
 
     # 'git diff' reports paths relative to the repository root, so git must run there as well
     $changedFiles = git -C $repositoryRoot diff --name-only | Where-Object { $_ -match '^pipelines/(?:[^/]+/)*[^/]+\.yml$' }
@@ -359,7 +497,7 @@ if ($secretBackend -eq 'KeyVault')
             throw 'Failed to commit pipeline changes.'
         }
 
-        git -C $repositoryRoot push
+        git -C $repositoryRoot push --no-force origin "HEAD:refs/heads/$PipelineBranch"
         if ($LASTEXITCODE -ne 0)
         {
             throw 'Failed to push pipeline changes. The commit remains local; synchronize the branch before rerunning this script.'
@@ -379,6 +517,8 @@ if ($secretBackend -eq 'KeyVault')
 Write-Host 'Creating pipelines in project.'
 $pipelineNames = 'build', 'deltaReport', 'export', 'push', 'reapply', 'test', 'winrmDiagnostics'
 if ($secretBackend -eq 'Kdbx') { $pipelineNames = @($pipelineNames | Where-Object { $_ -ne 'winrmDiagnostics' }) }
+$repositoryName = $datum.Global.ProjectSettings.RepositoryName
+$repo = Get-VSTeamGitRepository -Name $repositoryName -ProjectName $datum.Global.ProjectSettings.ProjectName
 foreach ($pipelineName in $pipelineNames)
 {
     $displayName = if ($pipelineName -eq 'winrmDiagnostics') { 'M365DSC WinRM Diagnostics' } else { "M365DSC $pipelineName" }
@@ -396,27 +536,17 @@ foreach ($pipelineName in $pipelineNames)
         {
             throw "Pipeline '$displayName' belongs to a different backend or YAML path. Use a separate Azure DevOps project; no existing pipeline credentials will be switched automatically."
         }
+        Set-AzureDevOpsPipelineDefaultBranch -PipelineId $existingPipeline[0].id `
+            -ProjectName $datum.Global.ProjectSettings.ProjectName -RepositoryId $repo.Id `
+            -YamlPath $pipelinePath -Branch $PipelineBranch
         Write-Host "Pipeline '$displayName' already exists in project '$($datum.Global.ProjectSettings.ProjectName)'."
         continue
     }
 
-    $repositoryName = if ($secretBackend -eq 'Kdbx') { $datum.Global.ProjectSettings.RepositoryName } else { $datum.Global.ProjectSettings.ProjectName }
-    $repo = Get-VSTeamGitRepository -Name $repositoryName -ProjectName $datum.Global.ProjectSettings.ProjectName
-    $pipelineParams = @{
-        configuration = @{
-            path       = $pipelinePath
-            repository = @{
-                id   = $repo.Id
-                type = 'azureReposGit'
-            }
-            type       = 'yaml'
-        }
-        name          = $displayName
-    }
-
     Write-Host "Creating pipeline '$displayName' in project '$($datum.Global.ProjectSettings.ProjectName)'."
-    $pipelineParams = $pipelineParams | ConvertTo-Json -Compress
-    Invoke-VSTeamRequest -Area pipelines -Version 7.1 -Method Post -Body $pipelineParams -JSON -ProjectName $datum.Global.ProjectSettings.ProjectName | Out-Null
+    New-AzureDevOpsBranchPipeline -Name $displayName -ProjectName $datum.Global.ProjectSettings.ProjectName `
+        -RepositoryId $repo.Id -RepositoryName $repositoryName -YamlPath $pipelinePath `
+        -Branch $PipelineBranch -QueueId $queue.id
 }
 
 Write-Host 'All done.'

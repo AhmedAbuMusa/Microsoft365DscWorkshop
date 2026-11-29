@@ -1793,7 +1793,7 @@ Describe 'Azure lab authentication reuse' {
                 Connect-M365DscEnvironmentContext -TenantName 'dev.example' | Out-Null
                 Connect-M365DscAzure -TenantId 'tenant-dev' -SubscriptionId 'subscription-one' -ErrorAction Stop
 
-                Should -Invoke Connect-AzAccount -Times 1 -Exactly
+                Should -Invoke Connect-AzAccount -Times 1 -Exactly -ParameterFilter { $UseDeviceAuthentication }
                 Should -Invoke Connect-MgGraph -Times 1 -Exactly
                 Should -Invoke Set-AzContext -Times 3 -Exactly -ParameterFilter {
                     $Name -eq 'M365DscWorkshop-dev.example' -and $Scope -eq 'CurrentUser' -and $Force
@@ -1891,7 +1891,7 @@ Describe 'Azure lab authentication reuse' {
 
                 Connect-M365DscEnvironmentContext -TenantName 'dev.example' | Out-Null
 
-                Should -Invoke Connect-AzAccount -Times 2 -Exactly
+                Should -Invoke Connect-AzAccount -Times 2 -Exactly -ParameterFilter { $UseDeviceAuthentication }
             }
         }
 
@@ -1937,9 +1937,43 @@ Describe 'Azure lab authentication reuse' {
                 Connect-M365DscAzure @parameters
 
                 Should -Invoke Connect-AzAccount -Times 1 -Exactly -ParameterFilter {
-                    $Tenant -eq 'tenant-dev' -and $Subscription -eq 'subscription-one'
+                    $Tenant -eq 'tenant-dev' -and $Subscription -eq 'subscription-one' -and -not $UseDeviceAuthentication
                 }
                 Should -Invoke Enable-AzContextAutosave -Times 0 -Exactly
+            }
+        }
+
+        It 'Preserves noninteractive managed-identity authentication' {
+            InModuleScope -ModuleName AzHelpers {
+                $previousClientId = $env:AZURE_CLIENT_ID
+                try
+                {
+                    $env:AZURE_CLIENT_ID = 'test-managed-identity'
+
+                    Connect-M365DscEnvironmentContext -TenantName 'dev.example' -ManagedIdentity | Out-Null
+
+                    Should -Invoke Connect-AzAccount -Times 1 -Exactly -ParameterFilter {
+                        $Identity -and $AccountId -eq 'test-managed-identity' -and -not $UseDeviceAuthentication
+                    }
+                    Should -Invoke Enable-AzContextAutosave -Times 0 -Exactly
+                }
+                finally { $env:AZURE_CLIENT_ID = $previousClientId }
+            }
+        }
+
+        It 'Replays MFA claims using device code for the current tenant and subscription' {
+            InModuleScope -ModuleName AzHelpers {
+                Connect-M365DscEnvironmentContext -TenantName 'dev.example' | Out-Null
+                $errorRecord = [Management.Automation.ErrorRecord]::new(
+                    [InvalidOperationException]::new('Authentication required -ClaimsChallenge "test-claims"'),
+                    'MfaRequired', [Management.Automation.ErrorCategory]::AuthenticationError, $null)
+
+                Resolve-M365DscAzureMfaChallenge -ErrorRecord $errorRecord | Should -BeTrue
+
+                Should -Invoke Connect-AzAccount -Times 1 -Exactly -ParameterFilter {
+                    $Tenant -eq 'tenant-dev' -and $Subscription -eq 'subscription-one' -and
+                    $ClaimsChallenge -eq 'test-claims' -and $UseDeviceAuthentication
+                }
             }
         }
 

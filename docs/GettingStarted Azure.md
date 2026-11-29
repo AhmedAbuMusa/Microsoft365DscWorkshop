@@ -20,7 +20,35 @@ Key Vault mode retains the existing application, credential, and managed-identit
 
 KDBX mode keeps private project settings, credentials, environment metadata, and portable PFX certificates in an external encrypted database. It uses separate application-registration/certificate-delivery code and separate native Azure DevOps pipelines. Jobs receive authorized Secure Files and secret variables, never the operator database or its passphrase. See [secret backend setup and recovery](SecretStorage.md).
 
-Both modes import the public GitHub repository into Azure DevOps, clone it locally, restore dependencies, and provision agents. Start from a fresh elevated PowerShell 7 session; loaded Az.Accounts assemblies are rejected before setup. Commit and push the implementation to your configured GitHub default branch before running the import.
+Both modes import the configured GitHub repository into Azure DevOps and clone it locally for pipeline content. Provisioning always runs from the development checkout, including uncommitted script edits; provisioning changes do not need publishing to the pipeline source repository first. Start from a fresh elevated PowerShell 7 session; loaded Az.Accounts assemblies are rejected before setup.
+
+### Repository ownership
+
+| Content or operation | Authoritative checkout |
+| --- | --- |
+| Bootstrap, preparation, tenant applications, connection tests, VM creation, and agent installation | Development checkout from which `lab/Start Azure Lab.ps1` was launched. |
+| Provisioning helpers, Bicep templates, secret-backend tooling, dependency versions, and local `azureinit` build | Development checkout. |
+| Provisioning `ProjectSettings.yml` and `Azure.yml` | Development checkout; discovered metadata and credentials remain in the selected secret backend. |
+| Pipeline YAML, templates, DSC configuration, and pipeline runtime dependencies | Repository at `GitHubRepositoryUrl`, imported into Azure DevOps and cloned at `LocalPath`. |
+| Pipeline customization and Git commits/pushes made by project setup | The Azure DevOps clone only; never the development checkout. |
+
+The bootstrap does not execute build or provisioning scripts from the imported checkout, copy provisioning dependencies into it, or require identical dependency manifests between the repositories. Pipelines restore their own dependencies on the agents. The imported repository may contain provisioning scripts, but they are not used by the bootstrap. Its selected backend's pipeline entry points must exist.
+
+The development checkout's non-secret project/environment YAML is copied into the pipeline checkout on every run. Edit provisioning settings in the development checkout, not in the imported copies. Key Vault project setup retains its existing commit of pipeline-side project settings; KDBX delivers private runtime metadata through authorized pipeline resources.
+
+### Pipeline branch selection
+
+During phase 04, every bootstrap run lists all branches advertised by the GitHub repository configured in `ProjectSettings.yml`. Enter a branch's displayed number or its exact name. Press Enter to reuse the current pipeline-checkout branch when it still exists on GitHub; for a new checkout, or a removed branch, Enter selects GitHub's default branch. Invalid input is reported and prompted again rather than silently selecting a branch.
+
+The selected branch is synchronized into the Azure DevOps repository and checked out at `LocalPath`. If it does not exist in Azure DevOps yet, synchronization creates it from GitHub. Existing branch commits and local configuration are preserved; commits from the previously checked-out branch are not merged into a different selection. Staged changes, other tracked edits, conflicting merges, and untracked files that would be overwritten still stop the operation without a force-push.
+
+Project setup creates YAML pipelines on the selected branch and updates existing matching pipelines' default branch to `refs/heads/<selected-branch>`. Existing YAML paths, definition settings, and secret sources are retained. The repository-wide default branch and YAML CI/PR trigger filters are not changed. A branch change repeats pipeline verification and Azure DevOps configuration/secret delivery, not completed tenant, VM, or agent provisioning.
+
+The standalone import script also displays the branch menu. For explicit, noninteractive selection, it accepts `-Branch` and validates the name against the advertised GitHub branches:
+
+```powershell
+& '.\lab\Azure\05 Import GitHub Repository.ps1' -Branch 'feature/pipelines'
+```
 
 ```powershell
 # Prompt every time; Enter selects KDBX:
@@ -49,7 +77,9 @@ Secure input prompts remain interactive in both the bootstrap and its child Powe
 
 Environment-specific operations print `[Environment: Dev]`-style context headers with the current operation and tenant domain. Once discovered, tenant ID, subscription ID, and Key Vault name are included. Headers identify environment switches during credential access, application registration, connection tests, VM provisioning, agent setup, and worker lifecycle operations. Initial configuration validation also lists each environment's tenant and enabled workloads. These messages never print PATs, passwords, application secrets, or certificate material.
 
-Interactive Azure sign-in is reused per tenant. Before authenticating, the helper uses the same non-WAM login mode as machine preparation, scoped to the current process, so preparation does not switch authentication modes after the first sign-in. The lab saves named `M365DscWorkshop-<tenant>` user contexts through Az.Accounts' standard current-user context/token cache, so isolated PowerShell processes can reuse the same authenticated session and selected subscription. It validates the cached token and tenant domain before reuse, and does not reuse service-principal contexts for interactive administrator work. Graph and delegated Exchange Online connections use tokens from that Azure session rather than starting separate credential prompts. Lab service disconnects retain the Azure sign-in; calling `Disconnect-M365Dsc` without `-KeepAzureContext` still explicitly signs out. No administrator password or custom token file is created. A revoked/expired session, Conditional Access/MFA challenge, or new consent requirement can still require authentication; an explicitly reported interactive-authentication requirement triggers a fresh sign-in, while unrelated token/network failures stop the operation.
+Interactive Azure lab tenant sign-in uses device code (`Connect-AzAccount -UseDeviceAuthentication`). Open the URL displayed in the terminal, enter the displayed code, and sign in to the requested tenant; the PowerShell process does not launch an authentication browser window. Fresh sign-ins, expired-session reauthentication, Azure MFA claims challenges, and the Azure Policy audit's interactive sign-in use this flow. Device code does not bypass MFA, consent, or Conditional Access: if the tenant blocks it, authentication fails explicitly without falling back to browser/WAM login.
+
+Sign-in is reused per tenant. Before authenticating, the helper disables WAM for the current process, so preparation does not switch authentication modes after the first sign-in. The lab saves named `M365DscWorkshop-<tenant>` user contexts through Az.Accounts' standard current-user context/token cache, so isolated PowerShell processes can reuse the same authenticated session and selected subscription. It validates the cached token and tenant domain before reuse, and does not reuse service-principal contexts for interactive administrator work. Graph and delegated Exchange Online connections use tokens from that Azure session rather than starting separate credential prompts. Certificate, application-secret, and managed-identity authentication remain noninteractive and unchanged. Lab service disconnects retain the Azure sign-in; calling `Disconnect-M365Dsc` without `-KeepAzureContext` still explicitly signs out. No administrator password or custom token file is created. An explicitly reported interactive-authentication requirement triggers a fresh device-code sign-in, while unrelated token/network failures stop the operation.
 
 Updates to the lab's named Azure contexts do not require overwrite confirmation. The `-EnvironmentName` array filter remains separate from each scalar environment name used for app registration, logging, and Key Vault metadata loading.
 
@@ -67,7 +97,7 @@ After successful local connectivity validation, the subnet ID is remembered in a
 
 Automatic network creation selects the first non-overlapping `/24` starting at `10.41.0.0/24` (up to `10.255.255.0/24`) and places a `/27` endpoint subnet inside it. This avoids existing IPv4 VNet ranges in the active subscription and the worker template's `10.40.0.0/16`; it does **not** check on-premises or other subscriptions' address spaces. The chosen range and network are printed before deployment. Existing VNets are not resized or replaced. Use an explicit, administrator-approved subnet when connecting networks that might overlap; VPN, peering, DNS forwarding, and deployment/endpoint costs remain your responsibility.
 
-An explicit setting takes precedence over discovery. For multiple candidates or a different desired network, configure the existing, reachable endpoint subnet in your **local** `source/Global/ProjectSettings.yml` in both existing checkouts (synchronization preserves each checkout's local settings; do not publish subscription-specific settings):
+An explicit setting takes precedence over discovery. For multiple candidates or a different desired network, configure the existing, reachable endpoint subnet in the development checkout's **local** `source/Global/ProjectSettings.yml` (bootstrap copies local configuration to the pipeline checkout; do not publish subscription-specific settings):
 
 ```yaml
 KeyVaultNetworking:
@@ -94,7 +124,7 @@ The ARM template runs using the already pinned `Az.Accounts` and `Az.Resources` 
 
 Preparation errors are terminating: the bootstrapper will not mark the machine-preparation phase complete or continue to dependency restoration if the preparation script detects a loaded Az.Accounts assembly or another failure.
 
-The imported Azure build initialization runs the dedicated `azureinit` workflow in a separate no-profile PowerShell process. It loads configuration and Azure build settings without reusing loaded YAML/Datum modules or running the shared `init` workflow, which also performs AutomatedLab-specific initialization. Before tenant or DevOps changes, the bootstrap validates that the imported checkout contains the Azure workflow and build-failure reporting, then imports its pinned Az.Compute module. A failed build or module import leaves initialization incomplete and prevents later stages from running.
+The development Azure build initialization runs the dedicated `azureinit` workflow in a separate no-profile PowerShell process. It loads development-owned configuration and Azure build settings without reusing loaded YAML/Datum modules or running the shared `init` workflow, which also performs AutomatedLab-specific initialization. Before tenant or DevOps changes, the bootstrap imports the development checkout's pinned Az.Compute module. A failed build or module import leaves initialization incomplete and prevents later stages from running.
 
 Before creating or adopting VM resources in each environment, VM provisioning verifies `Microsoft.Compute`, `Microsoft.Network`, and `Microsoft.ManagedIdentity` registration in that environment's subscription. Already registered providers are left unchanged; missing registrations are requested and polled every five seconds for up to 60 probes (about five minutes). Registration already in progress is awaited without another request. Progress and the subscription ID remain visible in the terminal. Permission errors or a registration timeout stop provisioning before VM resources are touched.
 
@@ -111,31 +141,29 @@ After a failure, rerun `lab/Start Azure Lab.ps1` to resume automatically. Succes
 | 01 - Source dependencies | Check required installed versions; skip restoration when satisfied (unless `-ForceDependencyRestore`). |
 | 02 - Configuration | Always validate settings and unlock the secret store; these are required in each new session. |
 | 03 - Credential storage | Skip if successful. |
-| 04 - Repository synchronization | Always synchronize, so pending fixes and updates reach the imported checkout. |
-| 05 - Import verification | Always run compatibility checks against the synchronized files. |
-| 06 - Machine preparation | Skip if successful; repeat after a repository revision change. |
-| 07 - Imported dependencies | Skip if successful; recheck after a repository revision change. |
-| 08 - Build initialization | Skip if successful; repeat after a repository revision change. Required module imports still occur in each new session. |
+| 04 - Repository synchronization | Always list GitHub branches, prompt for a selection, and synchronize the selected branch. |
+| 05 - Import verification | Always check the selected pipeline entry points; no imported provisioning scripts are required. |
+| 06 - Machine preparation | Skip if successful; repeat after a development revision change. |
+| 07 - Pipeline configuration | Always copy development-owned non-secret YAML into the pipeline checkout. |
+| 08 - Development build initialization | Skip if successful; repeat after a development revision change, including tracked uncommitted provisioning/build edits. Required module imports still occur in each new session. |
 | 09 - Tenant application registration | Skip if successful, including after a repository revision change. |
 | 10 - Application connection tests | Skip if successful, including after a repository revision change. Later operations still establish their own connections. |
-| 11 - Azure DevOps and pipeline secret delivery | Skip if successful, including after a repository revision change. |
+| 11 - Azure DevOps and pipeline secret delivery | Skip if successful after code changes; repeat when the selected pipeline branch changes. |
 | 12 - VM provisioning | Skip if successful, including after a repository revision change. |
 | 13 - Agent configuration | Skip if successful, including after a repository revision change. |
 
-If an older checkpoint has no recorded commit, local setup (phases 06-08) is revalidated while successful cloud provisioning remains completed. Checkpoints are completion records, not continuous cloud drift or credential-expiration checks. To apply changed provisioning code to already completed cloud phases, deliberately use `-Restart`; ordinary bug-fix commits still reach failed or pending phases without repeating successful ones.
+If an older checkpoint has no recorded revision, local setup (phases 06-08) is revalidated while successful cloud provisioning remains completed. Checkpoints track the development revision, not the imported pipeline revision. Checkpoints are completion records, not continuous cloud drift or credential-expiration checks. To apply changed provisioning code to already completed cloud phases, deliberately use `-Restart`; ordinary bug fixes still reach failed or pending phases without repeating successful ones.
 
 Checkpoint data is stored under the current user's local application data and is bound to the checkout path and project/environment settings plus the selected backend/deployment identity; it does not contain tenant IDs, subscription IDs, or credentials. A change to these identity settings selects a separate checkpoint. Use `-Restart` to discard saved progress and start over; it does not force package refresh. Use `-ForceDependencyRestore` only when installed dependency packages need to be refreshed. Restarting from scratch may repeat previously completed tenant or DevOps operations. A stage interrupted mid-operation is retried from its beginning, so its underlying operation may have partially completed before the failure. Completion markers already discarded by an earlier bootstrap version cannot be recovered automatically.
 
-When resuming from an older checkpoint, stages that could have reported preparation or build failures as successes are revalidated and retried. Other completed stages, including tenant and DevOps setup, are preserved.
-
-If the local Azure DevOps checkout is missing the required Azure scripts or has outdated parameters, the bootstrap fetches its tracked upstream branch and validates the latest scripts before asking whether to refresh the checkout. Approving overwrites tracked local changes and commits, but preserves `source/Global/ProjectSettings.yml` and `source/Global/Azure.yml`; untracked files remain. Declining leaves the checkout unchanged.
+When resuming from a checkpoint created before repository separation, local preparation/build setup and Azure DevOps configuration are retried once using development-owned code. Completed tenant application, connection, VM, and agent phases are preserved.
 
 Before running it:
 
 - Review the non-secret settings in `ProjectSettings.yml`, including `OrganizationName`, `ProjectName`, `RepositoryName`, `GitHubRepositoryUrl`, `LocalPath`, and `CredentialVaultEnvironment`. Set `CredentialVaultEnvironment` to an environment from `Azure.yml`; that environment's Key Vault holds the project PAT and build-agent password. Keep the PAT and password placeholders as-is. Update the agent pool and VM sizing settings as needed.
 - Configure the tenant domain and service flags for each environment in `Azure.yml`. Tenant/subscription IDs and application credentials are discovered during sign-in and stored in Key Vault.
-- Publish the updated bootstrap and Azure scripts on the GitHub repository's default branch before running the bootstrapper. The initial GitHub-to-Azure-DevOps import is a snapshot; subsequent runs reuse the project/repository and automatically fast-forward that default branch from GitHub into Azure DevOps and the configured local checkout. The import script can also be run separately to synchronize without provisioning. This is provisioning-time synchronization, not a background webhook: committing locally is insufficient, and a GitHub push does not update Azure DevOps until the script runs. Only the default branch is synchronized; other branches and tags are not mirrored or deleted.
-- Keep tenant and project-specific settings local. The bootstrapper copies the two YAML configuration files into a new checkout and preserves existing local configuration bytes during updates. Synchronization refuses staged changes, other tracked local edits, local-only commits, and non-fast-forward Azure DevOps updates. Commit or stash conflicting edits before retrying; do not force-push over Azure DevOps changes. Untracked files are retained, and Git stops if an update would overwrite them. The local checkout must be on GitHub's default branch. The Key Vault PAT needs Azure DevOps Code read/write permission and permission to contribute to that branch; branch policies can reject direct synchronization pushes.
+- Publish pipeline changes to the GitHub branch you intend to select; provisioning changes can run directly from development. The initial GitHub-to-Azure-DevOps import is a snapshot; subsequent runs reuse the project/repository and integrate the selected branch into the pipeline checkout, then push the result to Azure DevOps without force. Updates fast-forward when possible; otherwise a merge preserves local commits on that branch, including pipeline customizations committed by project setup. GitHub itself is not modified. The import script can also be run separately to synchronize without provisioning. This is provisioning-time synchronization, not a background webhook: a GitHub push does not update Azure DevOps until the script runs. Only the selected branch is synchronized on subsequent runs; other branches and tags are not mirrored or deleted.
+- Keep tenant and project-specific settings in the development checkout. Import synchronization preserves pipeline-side configuration bytes during Git updates; bootstrap then refreshes those YAML copies from development. Synchronization refuses staged changes, other tracked local edits, and non-fast-forward Azure DevOps pushes. Commit or stash conflicting pipeline-checkout edits before retrying; do not force-push over Azure DevOps changes. If GitHub updates conflict with local commits, the merge is aborted, local commits and configuration are retained, and Azure DevOps is unchanged. Resolve those conflicts manually in the configured `LocalPath` checkout before retrying. A rejected push leaves successfully integrated commits local for retry. Untracked files are retained, and Git stops if an update would overwrite them. The pipeline checkout switches to the selected GitHub branch without discarding the previous branch's commits. The project PAT needs Azure DevOps Code read/write permission and permission to contribute to the selected branch; branch policies can reject direct synchronization pushes.
 
 The project PAT and build-agent password are stored in Azure Key Vault, not protected or written back to `ProjectSettings.yml`. Run elevated PowerShell 7 from the updated workshop checkout; repository synchronization uses the PAT from Key Vault:
 
@@ -155,14 +183,14 @@ The following steps remain available when you prefer to run each stage yourself.
 
 ### 1. Import and clone the repository
 
-In Azure DevOps, create a project, open **Repos**, select **Import**, and import `https://github.com/dsccommunity/Microsoft365DscWorkshop.git`. Clone the imported repository to your machine, then open a PowerShell session at the repository root.
+Keep your development checkout separate from the pipeline checkout. Set `GitHubRepositoryUrl` and `LocalPath` in the development checkout's `ProjectSettings.yml`. In Azure DevOps, create a project, open **Repos**, select **Import**, and import that GitHub repository. Clone it to the configured `LocalPath`, but keep your PowerShell session in the development checkout for all provisioning steps below.
 
 ```powershell
-git clone "https://dev.azure.com/ORGANIZATION/PROJECT/_git/REPOSITORY" "C:\path\to\local\repository"
-Set-Location "C:\path\to\local\repository"
+git clone "https://dev.azure.com/ORGANIZATION/PROJECT/_git/REPOSITORY" "C:\path\to\pipeline\repository"
+Set-Location "C:\path\to\development\repository"
 ```
 
-The preparation script expects the repository's `origin` remote to be an Azure DevOps HTTPS URL.
+Preparation supports the development checkout's GitHub remote. Project setup validates that the separate pipeline checkout's `origin` is the configured Azure DevOps HTTPS repository.
 
 ### 2. Prepare the machine for the Azure path
 

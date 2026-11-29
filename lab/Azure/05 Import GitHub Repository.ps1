@@ -5,8 +5,10 @@
 .DESCRIPTION
     Reads source/Global/ProjectSettings.yml, creates or reuses the configured Azure DevOps
     project and repository, imports GitHub content, and clones it to LocalPath. On every
-    run, fast-forwards the GitHub default branch into Azure DevOps and the local checkout.
-    Local ProjectSettings.yml and Azure.yml are preserved.
+    run, lists GitHub branches and lets the runner select the pipeline branch, then
+    merges that branch into the local checkout and pushes it to
+    Azure DevOps without force. Local commits, ProjectSettings.yml, and Azure.yml
+    are preserved. Conflicting merges are aborted without changing Azure DevOps.
 
 .EXAMPLE
     & '.\lab\Azure\05 Import GitHub Repository.ps1'
@@ -17,7 +19,9 @@
 #>
 
 [CmdletBinding()]
-param ()
+param (
+    [string]$Branch
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -369,6 +373,7 @@ function Copy-WorkshopConfiguration
     {
         $sourcePath = Join-Path -Path $SourceRoot -ChildPath $relativePath
         $targetPath = Join-Path -Path $TargetRoot -ChildPath $relativePath
+        $null = New-Item -ItemType Directory -Path (Split-Path -Path $targetPath -Parent) -Force
         Copy-Item -LiteralPath $sourcePath -Destination $targetPath -Force
     }
 }
@@ -408,6 +413,71 @@ function Get-GitHubRepositoryHead
     return $Matches[1]
 }
 
+function Select-GitHubRepositoryBranch
+{
+    param(
+        [Parameter(Mandatory)][string]$RepositoryUrl,
+        [string]$CurrentBranch,
+        [string]$RequestedBranch
+    )
+    $defaultBranch = Get-GitHubRepositoryHead -RepositoryUrl $RepositoryUrl
+    $branches = @(
+        Invoke-RepositoryGit -Arguments @('ls-remote', '--heads', $RepositoryUrl) |
+            ForEach-Object {
+                if ($_ -match '^[0-9a-f]+\s+refs/heads/(.+)$') { $Matches[1] }
+            } | Sort-Object -CaseSensitive
+    )
+    if ($branches.Count -eq 0)
+    {
+        throw 'The configured GitHub repository does not advertise any branches.'
+    }
+    if ($branches -cnotcontains $defaultBranch)
+    {
+        throw 'The GitHub default branch is no longer available. Retry branch discovery.'
+    }
+    $suggestedBranch = if ($CurrentBranch -and $branches -ccontains $CurrentBranch) { $CurrentBranch } else { $defaultBranch }
+    Write-Host "Available GitHub branches: $RepositoryUrl" -ForegroundColor Cyan
+    for ($index = 0; $index -lt $branches.Count; $index++)
+    {
+        $labels = @(
+            if ($branches[$index] -ceq $defaultBranch) { 'GitHub default' }
+            if ($branches[$index] -ceq $CurrentBranch) { 'current checkout' }
+        )
+        $suffix = if ($labels.Count -gt 0) { " ($($labels -join ', '))" } else { '' }
+        Write-Host "[$($index + 1)] $($branches[$index])$suffix" -ForegroundColor Cyan
+    }
+    if ($RequestedBranch)
+    {
+        if ($branches -cnotcontains $RequestedBranch)
+        {
+            throw "Requested GitHub branch '$RequestedBranch' is not available."
+        }
+        Write-Host "Selected pipeline branch: $RequestedBranch" -ForegroundColor Cyan
+        return $RequestedBranch
+    }
+    while ($true)
+    {
+        $answer = (Read-Host "Select pipeline branch by number or exact name (Enter: '$suggestedBranch')").Trim()
+        $selectedBranch = $null
+        if (-not $answer) { $selectedBranch = $suggestedBranch }
+        elseif ($branches -ccontains $answer) { $selectedBranch = $answer }
+        else
+        {
+            $number = 0
+            if ([int]::TryParse($answer, [ref]$number) -and $number -ge 1 -and $number -le $branches.Count)
+            {
+                $selectedBranch = $branches[$number - 1]
+            }
+        }
+        if ($selectedBranch)
+        {
+            Write-Host "Selected pipeline branch: $selectedBranch" -ForegroundColor Cyan
+            return $selectedBranch
+        }
+        Write-Warning "Choose a number from 1 to $($branches.Count) or an exact branch name from the list."
+    }
+}
+
 function Sync-GitHubRepository
 {
     param
@@ -424,11 +494,6 @@ function Sync-GitHubRepository
 
     $gitPrefix = @('-C', $RepositoryPath)
     $localBranch = Invoke-RepositoryGit -Arguments ($gitPrefix + @('symbolic-ref', '--short', 'HEAD'))
-    if ($localBranch -ne $Branch)
-    {
-        throw "Local checkout must be on GitHub's default branch '$Branch', not '$localBranch'."
-    }
-
     $configurationPaths = @('source/Global/ProjectSettings.yml', 'source/Global/Azure.yml')
     $stagedPaths = @(Invoke-RepositoryGit -Arguments ($gitPrefix + @('diff', '--cached', '--name-only')))
     $changedPaths = @(Invoke-RepositoryGit -Arguments ($gitPrefix + @('diff', '--name-only', 'HEAD')))
@@ -437,53 +502,101 @@ function Sync-GitHubRepository
         throw 'Local checkout has staged changes or edits outside ProjectSettings.yml and Azure.yml. Commit or stash them before synchronizing.'
     }
 
-    Invoke-RepositoryGit -Arguments ($gitPrefix + @('fetch', '--no-tags', $RepositoryUrl, "+refs/heads/${Branch}:refs/bootstrap/github-default")) | Out-Null
-    $sourceCommit = Invoke-RepositoryGit -Arguments ($gitPrefix + @('rev-parse', 'refs/bootstrap/github-default'))
-    $localCommit = Invoke-RepositoryGit -Arguments ($gitPrefix + @('rev-parse', 'HEAD'))
-    & $script:GitCommand.Source -C $RepositoryPath merge-base --is-ancestor $localCommit $sourceCommit
-    if ($LASTEXITCODE -eq 1)
+    Invoke-RepositoryGit -Arguments ($gitPrefix + @('fetch', '--no-tags', $RepositoryUrl, "+refs/heads/${Branch}:refs/bootstrap/github-selected")) | Out-Null
+    $sourceCommit = Invoke-RepositoryGit -Arguments ($gitPrefix + @('rev-parse', 'refs/bootstrap/github-selected'))
+    $configurationBackups = @{}
+    try
     {
-        throw 'Local checkout contains commits not present on GitHub. Refusing to overwrite them.'
-    }
-    if ($LASTEXITCODE -ne 0)
-    {
-        throw "Could not compare the local checkout with GitHub (Git exit code $LASTEXITCODE)."
-    }
-
-    Invoke-RepositoryGit -Arguments ($gitPrefix + @('push', '--no-force', '--no-mirror', '--no-follow-tags', 'origin', "${sourceCommit}:refs/heads/$Branch")) | Out-Null
-    Invoke-RepositoryGit -Arguments ($gitPrefix + @('fetch', '--no-tags', 'origin', "+refs/heads/${Branch}:refs/remotes/origin/$Branch")) | Out-Null
-
-    if ($localCommit -ne $sourceCommit)
-    {
-        $configurationBackups = @{}
-        try
+        $trackedConfigurationPaths = @(Invoke-RepositoryGit -Arguments ($gitPrefix + @('ls-files', '--') + $configurationPaths))
+        foreach ($relativePath in $configurationPaths)
         {
-            foreach ($relativePath in $configurationPaths)
+            $path = Join-Path -Path $RepositoryPath -ChildPath ($relativePath -replace '/', '\')
+            if (Test-Path -LiteralPath $path -PathType Leaf)
             {
-                $path = Join-Path -Path $RepositoryPath -ChildPath ($relativePath -replace '/', '\')
                 $configurationBackups[$path] = [IO.File]::ReadAllBytes($path)
             }
-            Invoke-RepositoryGit -Arguments ($gitPrefix + @('restore', '--worktree', '--') + $configurationPaths) | Out-Null
-            Invoke-RepositoryGit -Arguments ($gitPrefix + @('merge', '--ff-only', $sourceCommit)) | Out-Null
         }
-        finally
+        foreach ($relativePath in $configurationPaths)
         {
-            foreach ($path in $configurationBackups.Keys)
+            $path = Join-Path -Path $RepositoryPath -ChildPath ($relativePath -replace '/', '\')
+            if ($relativePath -notin $trackedConfigurationPaths -and $configurationBackups.ContainsKey($path))
             {
-                [IO.File]::WriteAllBytes($path, $configurationBackups[$path])
+                Remove-Item -LiteralPath $path -ErrorAction Stop
             }
+        }
+        if ($trackedConfigurationPaths.Count -gt 0)
+        {
+            Invoke-RepositoryGit -Arguments ($gitPrefix + @('restore', '--worktree', '--') + $trackedConfigurationPaths) | Out-Null
+        }
+        if ($localBranch -cne $Branch)
+        {
+            $remoteBranch = @(Invoke-RepositoryGit -Arguments ($gitPrefix + @('ls-remote', '--heads', 'origin', "refs/heads/$Branch")))
+            if ($remoteBranch.Count -gt 0)
+            {
+                Invoke-RepositoryGit -Arguments ($gitPrefix + @('fetch', '--no-tags', 'origin', "+refs/heads/${Branch}:refs/remotes/origin/$Branch")) | Out-Null
+            }
+            & $script:GitCommand.Source -C $RepositoryPath show-ref --verify --quiet "refs/heads/$Branch"
+            $localBranchExists = $LASTEXITCODE -eq 0
+            if ($LASTEXITCODE -notin @(0, 1)) { throw "Could not inspect local branch '$Branch'." }
+            if ($localBranchExists)
+            {
+                Invoke-RepositoryGit -Arguments ($gitPrefix + @('switch', '--', $Branch)) | Out-Null
+            }
+            elseif ($remoteBranch.Count -gt 0)
+            {
+                Invoke-RepositoryGit -Arguments ($gitPrefix + @('switch', '--create', $Branch, '--track', "origin/$Branch")) | Out-Null
+            }
+            else
+            {
+                Invoke-RepositoryGit -Arguments ($gitPrefix + @('switch', '--create', $Branch, '--no-track', $sourceCommit)) | Out-Null
+            }
+        }
+        $localCommit = Invoke-RepositoryGit -Arguments ($gitPrefix + @('rev-parse', 'HEAD'))
+        & $script:GitCommand.Source -C $RepositoryPath merge-base --is-ancestor $sourceCommit $localCommit
+        $githubAlreadyIntegrated = $LASTEXITCODE -eq 0
+        if ($LASTEXITCODE -notin @(0, 1))
+        {
+            throw "Could not compare the local checkout with GitHub (Git exit code $LASTEXITCODE)."
+        }
+        if (-not $githubAlreadyIntegrated)
+        {
+            try
+            {
+                Invoke-RepositoryGit -Arguments ($gitPrefix + @('merge', '--ff', '--no-edit', $sourceCommit)) | Out-Null
+            }
+            catch
+            {
+                $mergeError = $_
+                & $script:GitCommand.Source -C $RepositoryPath rev-parse --verify --quiet MERGE_HEAD | Out-Null
+                if ($LASTEXITCODE -eq 0)
+                {
+                    Invoke-RepositoryGit -Arguments ($gitPrefix + @('merge', '--abort')) | Out-Null
+                    throw "GitHub updates conflict with local commits in '$RepositoryPath'. The merge was aborted and Azure DevOps was not changed. Resolve the conflicts manually and rerun bootstrap. $($mergeError.Exception.Message)"
+                }
+                throw $mergeError
+            }
+        }
+    }
+    finally
+    {
+        foreach ($path in $configurationBackups.Keys)
+        {
+            $null = [IO.Directory]::CreateDirectory((Split-Path -Path $path -Parent))
+            [IO.File]::WriteAllBytes($path, $configurationBackups[$path])
         }
     }
 
     $updatedCommit = Invoke-RepositoryGit -Arguments ($gitPrefix + @('rev-parse', 'HEAD'))
+    Invoke-RepositoryGit -Arguments ($gitPrefix + @('push', '--no-force', '--no-mirror', '--no-follow-tags', 'origin', "${updatedCommit}:refs/heads/$Branch")) | Out-Null
+    Invoke-RepositoryGit -Arguments ($gitPrefix + @('fetch', '--no-tags', 'origin', "+refs/heads/${Branch}:refs/remotes/origin/$Branch")) | Out-Null
+    Invoke-RepositoryGit -Arguments ($gitPrefix + @('branch', "--set-upstream-to=origin/$Branch", $Branch)) | Out-Null
     $remoteCommit = @(Invoke-RepositoryGit -Arguments ($gitPrefix + @('ls-remote', 'origin', "refs/heads/$Branch")))
-    if ($updatedCommit -ne $sourceCommit -or $remoteCommit.Count -ne 1 -or
-        ($remoteCommit[0] -split '\s+')[0] -ne $sourceCommit)
+    if ($remoteCommit.Count -ne 1 -or ($remoteCommit[0] -split '\s+')[0] -ne $updatedCommit)
     {
-        throw 'GitHub, Azure DevOps, and the local checkout did not converge to the same commit. Retry synchronization.'
+        throw 'Azure DevOps and the local checkout did not converge to the same commit. Retry synchronization.'
     }
 
-    Write-Host "Synchronized GitHub branch '$Branch' at '$sourceCommit' into Azure DevOps and the local checkout." -ForegroundColor Green
+    Write-Host "Synchronized GitHub branch '$Branch' at '$sourceCommit' into Azure DevOps and the local checkout at '$updatedCommit', preserving local commits." -ForegroundColor Green
 }
 
 $sourceSettingsPath = Join-Path -Path $repositoryRoot -ChildPath 'source\Global\ProjectSettings.yml'
@@ -557,7 +670,16 @@ $projectSettings = $null
 
 try
 {
-    $githubBranch = Get-GitHubRepositoryHead -RepositoryUrl $script:GitHubRepositoryUrl
+    $currentBranch = $null
+    if (Test-Path -LiteralPath $resolvedLocalPath -PathType Container)
+    {
+        if (@(Get-ChildItem -LiteralPath $resolvedLocalPath -Force).Count -gt 0)
+        {
+            $currentBranch = Invoke-RepositoryGit -Arguments @('-C', $resolvedLocalPath, 'symbolic-ref', '--short', 'HEAD')
+        }
+    }
+    $githubBranch = Select-GitHubRepositoryBranch -RepositoryUrl $script:GitHubRepositoryUrl `
+        -CurrentBranch $currentBranch -RequestedBranch $Branch
     Write-Host "Ensuring Azure DevOps project '$script:ProjectName' exists."
     Ensure-AzureDevOpsProject
 
@@ -576,7 +698,7 @@ try
         Set-GitAuthorizationHeader -AuthorizationHeader $script:GitAuthorizationHeader
         try
         {
-            & $script:GitCommand.Source clone --branch $githubBranch $cloneUrl $resolvedLocalPath
+            & $script:GitCommand.Source clone $cloneUrl $resolvedLocalPath
             if ($LASTEXITCODE -ne 0)
             {
                 throw "Failed to clone '$script:RepositoryName' from Azure DevOps."
@@ -590,16 +712,6 @@ try
         Copy-WorkshopConfiguration -SourceRoot $repositoryRoot -TargetRoot $resolvedLocalPath
     }
 
-    Set-GitAuthorizationHeader -AuthorizationHeader $script:GitAuthorizationHeader
-    try
-    {
-        Sync-GitHubRepository -RepositoryPath $resolvedLocalPath -RepositoryUrl $script:GitHubRepositoryUrl -Branch $githubBranch
-    }
-    finally
-    {
-        Restore-GitAuthorizationHeader
-    }
-
     & $script:GitCommand.Source -C $resolvedLocalPath config user.name $gitUserName
     if ($LASTEXITCODE -ne 0)
     {
@@ -609,6 +721,16 @@ try
     if ($LASTEXITCODE -ne 0)
     {
         throw 'Failed to configure GitUserEmail in the local repository.'
+    }
+
+    Set-GitAuthorizationHeader -AuthorizationHeader $script:GitAuthorizationHeader
+    try
+    {
+        Sync-GitHubRepository -RepositoryPath $resolvedLocalPath -RepositoryUrl $script:GitHubRepositoryUrl -Branch $githubBranch
+    }
+    finally
+    {
+        Restore-GitAuthorizationHeader
     }
 
     Write-Host "Azure DevOps repository '$script:RepositoryName' is ready at '$resolvedLocalPath'." -ForegroundColor Green

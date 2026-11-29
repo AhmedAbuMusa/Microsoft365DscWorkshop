@@ -12,8 +12,11 @@
     values in the two YAML files before starting. If a run fails, rerun this script to
     resume from the failed stage; use -Restart to discard its saved progress and start over.
     Use -ForceDependencyRestore only when dependency packages must also be refreshed.
-    Every start synchronizes GitHub's default branch into Azure DevOps and its local
-    checkout. A changed repository commit repeats local preparation and build setup,
+    Provisioning scripts, configuration, helpers, templates, and dependencies always
+    come from this development checkout. The imported checkout supplies pipeline content
+    only; its build and provisioning scripts are never executed by this bootstrap.
+    Every start lists GitHub branches and synchronizes the runner's selected pipeline
+    branch into Azure DevOps and its local checkout. A changed development revision repeats local preparation and build setup,
     not successful tenant, DevOps, VM, or agent provisioning. Completed checkpoints
     are retained until -Restart or a change to the deployment configuration.
     Routine output is written to a private, timestamped log under
@@ -62,11 +65,11 @@ function Get-BootstrapPhaseNarrative
                 @{ Intent = 'Create or reuse a public-access Key Vault and securely collect project credentials.'; Success = 'Project credentials are available in Key Vault.' }
             }
         }
-        4 { @{ Intent = 'Synchronize GitHub, Azure DevOps, and the local clone while preserving local configuration.'; Success = 'All three repository revisions are synchronized.' } }
-        5 { @{ Intent = 'Verify imported scripts and build files support the selected workflow.'; Success = 'The imported checkout passed compatibility checks.' } }
+        4 { @{ Intent = 'Select a GitHub pipeline branch and synchronize it into Azure DevOps and the local clone while preserving local configuration.'; Success = 'The selected GitHub branch is integrated; Azure DevOps and the local clone are synchronized.' } }
+        5 { @{ Intent = 'Verify the imported checkout contains the selected pipeline entry points.'; Success = 'The imported pipeline entry points are available.' } }
         6 { @{ Intent = 'Prepare machine-wide tooling and Git settings required by the Azure lab.'; Success = 'Machine preparation completed.' } }
-        7 { @{ Intent = 'Make required dependencies and secret-backend tools available in the imported checkout.'; Success = 'Imported checkout dependencies are ready.' } }
-        8 { @{ Intent = 'Run Azure build initialization to prepare configuration data and build artifacts.'; Success = 'Imported Azure build initialization completed.' } }
+        7 { @{ Intent = 'Copy development-owned non-secret configuration into the pipeline checkout.'; Success = 'Pipeline checkout configuration is synchronized.' } }
+        8 { @{ Intent = 'Run development-owned Azure build initialization to prepare provisioning configuration data.'; Success = 'Development Azure build initialization completed.' } }
         9 { @{ Intent = 'Register tenant applications, grant required permissions, and persist their credentials.'; Success = 'Application registration and credential storage completed for the selected tenants.' } }
         10 { @{ Intent = 'Test tenant application authentication and confirm tenant/subscription context matches.'; Success = 'All selected tenant application connection tests passed.' } }
         11 { @{ Intent = 'Configure Azure DevOps environments, agent pool, pipelines, and selected-backend secret delivery.'; Success = 'Azure DevOps configuration and required pipeline secret delivery completed.' } }
@@ -217,23 +220,15 @@ function Update-BootstrapCheckpointSchema
 
     switch ([int]$Checkpoint['SchemaVersion'])
     {
-        1
+        { $_ -in 1, 2, 3 }
         {
             $Checkpoint['CompletedStages'] = @($Checkpoint['CompletedStages'] | Where-Object {
-                    $_ -notin @('prepare-machine', 'verify-import', 'initialize-target-build')
+                    $_ -notin @('prepare-machine', 'verify-import', 'restore-target-dependencies', 'initialize-target-build', 'configure-devops')
                 })
-            $Checkpoint['SchemaVersion'] = 3
+            $Checkpoint['SchemaVersion'] = 4
             return $true
         }
-        2
-        {
-            $Checkpoint['CompletedStages'] = @($Checkpoint['CompletedStages'] | Where-Object {
-                    $_ -notin @('verify-import', 'initialize-target-build')
-                })
-            $Checkpoint['SchemaVersion'] = 3
-            return $true
-        }
-        3
+        4
         {
             return $false
         }
@@ -314,7 +309,19 @@ function Update-BootstrapRepositoryCheckpoint
         })
     $script:BootstrapCheckpoint['RepositoryCommit'] = $Commit
     Save-BootstrapCheckpoint
-    Write-Host 'Repository revision changed; local preparation, dependencies, and build initialization will be rechecked. Successful tenant, DevOps, VM, and agent phases remain completed; use -Restart to rerun them.' -ForegroundColor Yellow
+    Write-Host 'Development revision changed; local preparation, pipeline configuration, and development build initialization will be rechecked. Successful tenant, DevOps, VM, and agent phases remain completed; use -Restart to rerun them.' -ForegroundColor Yellow
+}
+
+function Update-BootstrapPipelineBranchCheckpoint
+{
+    param([Parameter(Mandatory)][string]$Branch)
+    if ($script:BootstrapCheckpoint['PipelineBranch'] -ceq $Branch) { return }
+    $script:BootstrapCheckpoint.CompletedStages = @($script:BootstrapCheckpoint.CompletedStages | Where-Object {
+            $_ -notin @('verify-import', 'configure-devops')
+        })
+    $script:BootstrapCheckpoint['PipelineBranch'] = $Branch
+    Save-BootstrapCheckpoint
+    Write-Host "Selected pipeline branch: $Branch. Pipeline configuration will be rechecked; completed tenant, VM, and agent provisioning are retained." -ForegroundColor Cyan
 }
 
 function ConvertTo-SecureStringFromKeyVault
@@ -969,55 +976,39 @@ function Remove-StaleMicrosoft365DscVersions
         Remove-Item -Recurse -Force -ErrorAction Stop
 }
 
-function Initialize-TargetDependencies
+function Get-PipelineRepositoryIssues
 {
-    param
-    (
-        [Parameter(Mandatory)]
-        [string]$SourceRoot,
-
-        [Parameter(Mandatory)]
-        [string]$TargetRoot
+    param(
+        [Parameter(Mandatory)][string]$RepositoryPath,
+        [Parameter(Mandatory)][ValidateSet('KeyVault', 'Kdbx')][string]$Backend
     )
-
-    $sourceManifest = Join-Path -Path $SourceRoot -ChildPath 'RequiredModules.psd1'
-    $targetManifest = Join-Path -Path $TargetRoot -ChildPath 'RequiredModules.psd1'
-    $sourceManifestText = (Get-Content -LiteralPath $sourceManifest -Raw).Replace("`r`n", "`n")
-    $targetManifestText = (Get-Content -LiteralPath $targetManifest -Raw).Replace("`r`n", "`n")
-    if ($sourceManifestText -cne $targetManifestText)
+    $pipelineDirectory = if ($Backend -eq 'Kdbx') { 'pipelines\Kdbx' } else { 'pipelines' }
+    $paths = @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') |
+        ForEach-Object { Join-Path $pipelineDirectory "$_.yml" }
+    if ($Backend -eq 'KeyVault')
     {
-        throw 'The GitHub import has a different RequiredModules.psd1 from this checkout. Update the GitHub default branch before importing it.'
+        $paths += 'pipelines\Troubleshooting\winrmDiagnostics.yml'
     }
-
-    $sourceModules = Join-Path -Path $SourceRoot -ChildPath 'output\RequiredModules'
-    $targetModules = Join-Path -Path $TargetRoot -ChildPath 'output\RequiredModules'
-    if (-not (Test-Path -LiteralPath $targetModules))
+    foreach ($relativePath in $paths)
     {
-        Write-Host "Copying restored dependencies into '$targetModules'."
-        $null = New-Item -ItemType Directory -Path $targetModules -Force
-        Copy-Item -Path (Join-Path -Path $sourceModules -ChildPath '*') -Destination $targetModules -Recurse -Force
-    }
-    elseif (-not (Test-Path -LiteralPath (Join-Path -Path $targetModules -ChildPath 'Datum')))
-    {
-        $buildScript = Join-Path -Path $TargetRoot -ChildPath 'build.ps1'
-        Write-Host "Running file: '$buildScript' -UsePSResourceGet -ResolveDependency."
-        Invoke-BootstrapChildScript -Path $buildScript -Arguments @{ UsePSResourceGet = $true; ResolveDependency = $true }
-        if ($LASTEXITCODE -ne 0)
+        if (-not (Test-Path -LiteralPath (Join-Path $RepositoryPath $relativePath) -PathType Leaf))
         {
-            throw "Dependency restore for the imported repository failed with exit code $LASTEXITCODE."
+            "Required pipeline '$relativePath' is missing from '$RepositoryPath'."
         }
-        Write-Host "Completed dependency restore for '$TargetRoot'." -ForegroundColor Green
     }
-    else
+}
+
+function Sync-PipelineRepositoryConfiguration
+{
+    param(
+        [Parameter(Mandatory)][string]$SourceRoot,
+        [Parameter(Mandatory)][string]$TargetRoot
+    )
+    foreach ($relativePath in @('source\Global\ProjectSettings.yml', 'source\Global\Azure.yml'))
     {
-        Write-Host "Using dependencies already present in '$targetModules'."
-    }
-    if ($env:M365DSC_SECRET_BACKEND -eq 'Kdbx')
-    {
-        $sourceTools = Join-Path $SourceRoot 'output\Tools\Kdbx'
-        $targetTools = Join-Path $TargetRoot 'output\Tools\Kdbx'
-        $null = New-Item -ItemType Directory -Path $targetTools -Force
-        Copy-Item -Path (Join-Path $sourceTools '*') -Destination $targetTools -Recurse -Force
+        $targetPath = Join-Path $TargetRoot $relativePath
+        $null = New-Item -ItemType Directory -Path (Split-Path $targetPath -Parent) -Force
+        Copy-Item -LiteralPath (Join-Path $SourceRoot $relativePath) -Destination $targetPath -Force
     }
 }
 
@@ -1301,7 +1292,7 @@ try
                     }
 
                     $script:BootstrapCheckpoint = @{
-                        SchemaVersion   = 3
+                        SchemaVersion   = 4
                         Fingerprint     = $identityHash
                         CompletedStages = @()
                         CurrentStage    = $null
@@ -1347,11 +1338,11 @@ try
         }
 
     $script:BootstrapCheckpoint.CompletedStages = @($script:BootstrapCheckpoint.CompletedStages | Where-Object {
-            $_ -notin @('import-repository', 'verify-import')
+            $_ -notin @('import-repository', 'verify-import', 'restore-target-dependencies')
         })
     Save-BootstrapCheckpoint
     Invoke-BootstrapStage -Index 4 -Name 'import-repository' `
-        -Description 'Synchronize GitHub, Azure DevOps, and the local checkout' `
+        -Description 'Select and synchronize the GitHub pipeline branch' `
         -Action {
             $repositoryImportScript = Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\05 Import GitHub Repository.ps1'
             if ($SecretBackend -eq 'Kdbx')
@@ -1367,67 +1358,45 @@ try
             }
         }
 
-    $synchronizedCommit = & $script:GitCommand.Source -C $resolvedLocalPath rev-parse HEAD
+    $selectedPipelineBranch = & $script:GitCommand.Source -C $resolvedLocalPath symbolic-ref --short HEAD
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace([string]$selectedPipelineBranch))
+    {
+        throw 'Could not read the selected pipeline checkout branch.'
+    }
+    Update-BootstrapPipelineBranchCheckpoint -Branch $selectedPipelineBranch
+
+    $developmentCommit = & $script:GitCommand.Source -C $repositoryRoot rev-parse HEAD
     if ($LASTEXITCODE -ne 0)
     {
-        throw 'Could not read the synchronized repository commit.'
+        throw 'Could not read the development repository commit.'
     }
-    Update-BootstrapRepositoryCheckpoint -Commit $synchronizedCommit
+    $developmentDiff = & $script:GitCommand.Source -C $repositoryRoot diff --no-ext-diff HEAD -- lab build.ps1 build.yaml RequiredModules.psd1 Resolve-Dependency.ps1 Resolve-Dependency.psd1
+    if ($LASTEXITCODE -ne 0)
+    {
+        throw 'Could not inspect uncommitted development provisioning changes.'
+    }
+    $developmentRevision = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+            [Text.Encoding]::UTF8.GetBytes("$developmentCommit`n$($developmentDiff -join "`n")")
+        )).ToLowerInvariant()
+    Update-BootstrapRepositoryCheckpoint -Commit $developmentRevision
 
-    # Keep mutable project settings current on resume without overwriting generated Azure app credentials.
-    $localProjectSettingsPath = Join-Path -Path $resolvedLocalPath -ChildPath 'source\Global\ProjectSettings.yml'
-    Copy-Item -LiteralPath $sourceSettingsPath -Destination $localProjectSettingsPath -Force
-
-    Push-Location -LiteralPath $resolvedLocalPath
+    Push-Location -LiteralPath $repositoryRoot
     try
     {
         Invoke-BootstrapStage -Index 5 -Name 'verify-import' `
-            -Description 'Verify the imported Azure script versions' `
+            -Description 'Verify the imported pipeline entry points' `
             -Action {
-                $scriptIssues = @(Get-ImportedAzureScriptIssues -RepositoryPath $resolvedLocalPath)
-                if ($scriptIssues.Count -gt 0)
+                $pipelineIssues = @(Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend $SecretBackend)
+                if ($pipelineIssues.Count -gt 0)
                 {
-                    Write-Warning "Imported checkout compatibility checks failed: $($scriptIssues -join ' ')"
-                    $refreshDatum = $null
-                    $refreshProjectSettings = $null
-                    $refreshPat = $null
-                    $refreshAuthorizationHeader = $null
-                    try
-                    {
-                        $refreshDatum = New-DatumStructure -DefinitionFile (Join-Path -Path $repositoryRoot -ChildPath 'source\Datum.yml')
-                        $refreshProjectSettings = $refreshDatum.Global.ProjectSettings
-                        Import-Module -Name (Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\AzHelpers.psm1') -Force -ErrorAction Stop
-                        $refreshProjectSettings = Get-M365DscProjectSecrets -Datum $refreshDatum
-                        $refreshPat = [string]$refreshProjectSettings.Global.ProjectSettings.PersonalAccessToken
-                        $refreshAuthorizationHeader = "AUTHORIZATION: Basic $([Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(":$refreshPat")))"
-                        Update-OutdatedAzureDevOpsClone `
-                            -RepositoryPath $resolvedLocalPath `
-                            -AuthorizationHeader $refreshAuthorizationHeader
-                    }
-                    finally
-                    {
-                        if ($refreshDatum)
-                        {
-                            $refreshDatum.Global.ProjectSettings.PersonalAccessToken = $null
-                        }
-                        $refreshPat = $null
-                        $refreshAuthorizationHeader = $null
-                        $refreshProjectSettings = $null
-                        $refreshDatum = $null
-                    }
-
-                    $scriptIssues = @(Get-ImportedAzureScriptIssues -RepositoryPath $resolvedLocalPath)
-                    if ($scriptIssues.Count -gt 0)
-                    {
-                        throw "The refreshed Azure DevOps clone still has incompatible Azure scripts: $($scriptIssues -join ' ')"
-                    }
+                    throw "The imported pipeline repository is incomplete: $($pipelineIssues -join ' ')"
                 }
             }
 
         Invoke-BootstrapStage -Index 6 -Name 'prepare-machine' `
             -Description 'Prepare the Azure lab machine' `
             -Action {
-                $preparationScript = Join-Path -Path $resolvedLocalPath -ChildPath 'lab\Azure\00 Prep.ps1'
+                $preparationScript = Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\00 Prep.ps1'
                 Write-Host "Running file in a clean PowerShell process: '$preparationScript'." -ForegroundColor Yellow
                 Invoke-BootstrapChildScript -Path $preparationScript -Arguments @{ ProjectName = $script:ProjectName }
                 if ($LASTEXITCODE -ne 0)
@@ -1437,42 +1406,29 @@ try
             }
 
         Invoke-BootstrapStage -Index 7 -Name 'restore-target-dependencies' `
-            -Description 'Restore dependencies for the imported checkout' `
+            -Description 'Synchronize development configuration into the pipeline checkout' `
             -Action {
-                Initialize-TargetDependencies -SourceRoot $repositoryRoot -TargetRoot $resolvedLocalPath
+                Sync-PipelineRepositoryConfiguration -SourceRoot $repositoryRoot -TargetRoot $resolvedLocalPath
             }
 
-        $targetRequiredModules = Join-Path -Path $resolvedLocalPath -ChildPath 'output\RequiredModules'
-        if ((Test-Path -LiteralPath $targetRequiredModules -PathType Container) -and
-            $env:PSModulePath -notlike "*$targetRequiredModules*")
-        {
-            $env:PSModulePath = "$targetRequiredModules;$env:PSModulePath"
-        }
-
         Invoke-BootstrapStage -Index 8 -Name 'initialize-target-build' `
-            -Description 'Initialize the imported Azure build' `
+            -Description 'Initialize the development Azure build' `
             -Action {
-                $buildIssues = @(Get-ImportedAzureScriptIssues -RepositoryPath $resolvedLocalPath)
-                if ($buildIssues.Count -gt 0)
-                {
-                    throw "The imported Azure build is not ready to initialize: $($buildIssues -join ' ')"
-                }
-
-                $targetBuildScript = Join-Path -Path $resolvedLocalPath -ChildPath 'build.ps1'
-                Write-Host "Running file: '$targetBuildScript' -Tasks azureinit in a clean PowerShell process."
-                Invoke-BootstrapChildScript -Path $targetBuildScript -Arguments @{ Tasks = 'azureinit' }
+                $sourceBuildScript = Join-Path -Path $repositoryRoot -ChildPath 'build.ps1'
+                Write-Host "Running file: '$sourceBuildScript' -Tasks azureinit in a clean PowerShell process."
+                Invoke-BootstrapChildScript -Path $sourceBuildScript -Arguments @{ Tasks = 'azureinit' }
                 if ($LASTEXITCODE -ne 0)
                 {
-                    throw "The imported Azure build initialization task failed with exit code $LASTEXITCODE."
+                    throw "The development Azure build initialization task failed with exit code $LASTEXITCODE."
                 }
 
-                Write-Host 'Completed imported Azure build initialization.' -ForegroundColor Green
+                Write-Host 'Completed development Azure build initialization.' -ForegroundColor Green
             }
 
                 . {
-                    $targetRequiredModulesFile = Join-Path -Path $resolvedLocalPath -ChildPath 'RequiredModules.psd1'
-                    $targetRequiredModulesManifest = Import-PowerShellDataFile -LiteralPath $targetRequiredModulesFile
-                    $azComputeRequirement = $targetRequiredModulesManifest['Az.Compute']
+                    $sourceRequiredModulesFile = Join-Path -Path $repositoryRoot -ChildPath 'RequiredModules.psd1'
+                    $sourceRequiredModulesManifest = Import-PowerShellDataFile -LiteralPath $sourceRequiredModulesFile
+                    $azComputeRequirement = $sourceRequiredModulesManifest['Az.Compute']
                     $azComputeVersion = if ($azComputeRequirement -is [System.Collections.IDictionary]) {
                         [string]$azComputeRequirement.Version
                     }
@@ -1481,55 +1437,58 @@ try
                     }
                     if ([string]::IsNullOrWhiteSpace($azComputeVersion))
                     {
-                        throw "The imported repository does not pin an Az.Compute version in '$targetRequiredModulesFile'."
+                        throw "The development repository does not pin an Az.Compute version in '$sourceRequiredModulesFile'."
                     }
                     Import-Module -Name Az.Compute -RequiredVersion $azComputeVersion -ErrorAction Stop
-                    $targetDatum = New-DatumStructure -DefinitionFile (Join-Path -Path $resolvedLocalPath -ChildPath 'source\Datum.yml')
-                    Import-Module -Name (Join-Path -Path $resolvedLocalPath -ChildPath 'lab\Azure\AzHelpers.psm1') -Force -ErrorAction Stop
-                    $targetDatum = Get-M365DscProjectSecrets -Datum $targetDatum
-                    $targetProjectSettings = $targetDatum.Global.ProjectSettings
-                    if ([string]$targetProjectSettings.OrganizationName -ne $script:OrganizationName -or
-                        [string]$targetProjectSettings.ProjectName -ne $script:ProjectName -or
-                        [string]$targetProjectSettings.RepositoryName -ne $script:RepositoryName)
+                    $provisioningDatum = New-DatumStructure -DefinitionFile (Join-Path -Path $repositoryRoot -ChildPath 'source\Datum.yml')
+                    Import-Module -Name (Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\AzHelpers.psm1') -Force -ErrorAction Stop
+                    $provisioningDatum = Get-M365DscProjectSecrets -Datum $provisioningDatum
+                    $provisioningSettings = $provisioningDatum.Global.ProjectSettings
+                    if ([string]$provisioningSettings.OrganizationName -ne $script:OrganizationName -or
+                        [string]$provisioningSettings.ProjectName -ne $script:ProjectName -or
+                        [string]$provisioningSettings.RepositoryName -ne $script:RepositoryName)
                     {
-                        throw 'The imported ProjectSettings.yml does not match the Azure DevOps organization, project, or repository used for this setup.'
+                        throw 'Development ProjectSettings.yml changed the Azure DevOps organization, project, or repository during setup.'
                     }
-                    $script:targetEnvironmentNames = @(Get-EnvironmentNames -Datum $targetDatum)
-                    $targetPat = [string]$targetProjectSettings.PersonalAccessToken
-                    $targetBuildPassword = [string]$targetProjectSettings.BuildAgents.Password
-                    $script:secureBuildAgentPassword = ConvertTo-SecureStringFromKeyVault -Value $targetBuildPassword
+                    $script:targetEnvironmentNames = @(Get-EnvironmentNames -Datum $provisioningDatum)
+                    $provisioningPat = [string]$provisioningSettings.PersonalAccessToken
+                    $provisioningBuildPassword = [string]$provisioningSettings.BuildAgents.Password
+                    $script:secureBuildAgentPassword = ConvertTo-SecureStringFromKeyVault -Value $provisioningBuildPassword
                     Assert-BuildAgentPassword -Password $script:secureBuildAgentPassword
-                    $script:GitAuthorizationHeader = "AUTHORIZATION: Basic $([Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(":$targetPat")))"
-                    $targetProjectSettings.PersonalAccessToken = $null
-                    $targetProjectSettings.BuildAgents.Password = $null
-                    $targetPat = $null
-                    $targetBuildPassword = $null
-                    $targetDatum = $null
-                    $targetProjectSettings = $null
+                    $script:GitAuthorizationHeader = "AUTHORIZATION: Basic $([Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(":$provisioningPat")))"
+                    $provisioningSettings.PersonalAccessToken = $null
+                    $provisioningSettings.BuildAgents.Password = $null
+                    $provisioningPat = $null
+                    $provisioningBuildPassword = $null
+                    $provisioningDatum = $null
+                    $provisioningSettings = $null
                 } *>&1 | Write-M365DscBootstrapOutput -LogPath $script:BootstrapLogPath
 
         Invoke-BootstrapStage -Index 9 -Name 'register-applications' `
             -Description 'Register tenant applications and store credentials' `
             -Action {
-                $appRegistrationScript = Join-Path -Path $resolvedLocalPath -ChildPath 'lab\Azure\10 Setup App Registrations.ps1'
+                $appRegistrationScript = Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\10 Setup App Registrations.ps1'
                 Invoke-LabScript -Path $appRegistrationScript -Arguments @{}
             }
 
         Invoke-BootstrapStage -Index 10 -Name 'test-connections' `
             -Description 'Test tenant application connections' `
             -Action {
-                $connectionTestScript = Join-Path -Path $resolvedLocalPath -ChildPath 'lab\Azure\11 Test Connection.ps1'
+                $connectionTestScript = Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\11 Test Connection.ps1'
                 Invoke-LabScript -Path $connectionTestScript -Arguments @{ EnvironmentName = $script:targetEnvironmentNames }
             }
 
         Invoke-BootstrapStage -Index 11 -Name 'configure-devops' `
             -Description 'Configure Azure DevOps environments, agent pool, and pipelines' `
             -Action {
-                $projectSetupScript = Join-Path -Path $resolvedLocalPath -ChildPath 'lab\Azure\20 Configure AzDo Project.ps1'
-                Invoke-LabScriptWithGitAuthorization -Path $projectSetupScript -Arguments @{}
+                $projectSetupScript = Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\20 Configure AzDo Project.ps1'
+                Invoke-LabScriptWithGitAuthorization -Path $projectSetupScript -Arguments @{
+                    PipelineRepositoryPath = $resolvedLocalPath
+                    PipelineBranch = $selectedPipelineBranch
+                }
                 if ($SecretBackend -eq 'Kdbx')
                 {
-                    Invoke-LabScript -Path (Join-Path $resolvedLocalPath 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1') `
+                    Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1') `
                         -Arguments @{ EnvironmentName = $script:targetEnvironmentNames }
                 }
             }
@@ -1577,7 +1536,7 @@ try
                     throw "Bicep CLI failed its version check with exit code $bicepVersionExitCode."
                 }
 
-                $vmCreationScript = Join-Path -Path $resolvedLocalPath -ChildPath 'lab\Azure\30 Create Agent VMs.ps1'
+                $vmCreationScript = Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\30 Create Agent VMs.ps1'
                 Invoke-LabScript -Path $vmCreationScript -Arguments @{
                     EnvironmentName    = $script:targetEnvironmentNames
                     BuildAgentPassword = $script:secureBuildAgentPassword
@@ -1589,7 +1548,7 @@ try
         Invoke-BootstrapStage -Index 13 -Name 'configure-agents' `
             -Description 'Configure Azure DevOps agents on the new VMs' `
             -Action {
-                $agentSetupScript = Join-Path -Path $resolvedLocalPath -ChildPath 'lab\Azure\31 Agent Setup.ps1'
+                $agentSetupScript = Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\31 Agent Setup.ps1'
                 Invoke-LabScriptWithGitAuthorization -Path $agentSetupScript -Arguments @{ EnvironmentName = $script:targetEnvironmentNames }
                 $script:GitAuthorizationHeader = $null
             }

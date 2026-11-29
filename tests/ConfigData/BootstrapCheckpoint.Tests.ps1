@@ -21,7 +21,8 @@ BeforeAll {
                 'Save-BootstrapCheckpoint',
                 'Update-BootstrapCheckpointSchema',
                 'Invoke-BootstrapStage',
-                'Update-BootstrapRepositoryCheckpoint'
+                'Update-BootstrapRepositoryCheckpoint',
+                'Update-BootstrapPipelineBranchCheckpoint'
             )
         }
     foreach ($functionAst in $checkpointFunctions)
@@ -49,7 +50,7 @@ Describe 'Azure lab bootstrap checkpoint' {
         $script:BootstrapLogPath = Join-Path $TestDrive 'bootstrap.log'
         $script:BootstrapCheckpointPath = Join-Path -Path $TestDrive -ChildPath 'bootstrap-checkpoint.json'
         $script:BootstrapCheckpoint = @{
-            SchemaVersion   = 3
+            SchemaVersion   = 4
             Fingerprint     = 'test'
             CompletedStages = @()
             CurrentStage    = $null
@@ -68,15 +69,18 @@ Describe 'Azure lab bootstrap checkpoint' {
 
         Update-BootstrapCheckpointSchema -Checkpoint $checkpoint | Should -BeTrue
 
-        $checkpoint.SchemaVersion | Should -Be 3
+        $checkpoint.SchemaVersion | Should -Be 4
         $checkpoint.CompletedStages | Should -Be @('import-repository')
         $checkpoint.CurrentStage | Should -Be 'restore-target-dependencies'
         Update-BootstrapCheckpointSchema -Checkpoint $checkpoint | Should -BeFalse
     }
 
-    It 'Invalidates import verification and build initialization from schema 2 without losing later completed work' {
+    It 'Migrates imported-checkout setup to development-owned provisioning without repeating tenant work' -ForEach @(
+        @{ Schema = 2 }
+        @{ Schema = 3 }
+    ) {
         $checkpoint = @{
-            SchemaVersion   = 2
+            SchemaVersion   = $Schema
             Fingerprint     = 'test'
             CompletedStages = @(
                 'import-repository'
@@ -93,14 +97,11 @@ Describe 'Azure lab bootstrap checkpoint' {
 
         Update-BootstrapCheckpointSchema -Checkpoint $checkpoint | Should -BeTrue
 
-        $checkpoint.SchemaVersion | Should -Be 3
+        $checkpoint.SchemaVersion | Should -Be 4
         $checkpoint.CompletedStages | Should -Be @(
             'import-repository'
-            'prepare-machine'
-            'restore-target-dependencies'
             'register-applications'
             'test-connections'
-            'configure-devops'
         )
         $checkpoint.CurrentStage | Should -Be 'create-vms'
     }
@@ -158,6 +159,32 @@ Describe 'Azure lab bootstrap checkpoint' {
         Update-BootstrapRepositoryCheckpoint -Commit 'same-commit'
 
         $script:BootstrapCheckpoint.CompletedStages | Should -Be @('import-repository', 'register-applications')
+    }
+
+    It 'Repeats only pipeline configuration when the selected branch changes' {
+        $script:BootstrapCheckpoint.PipelineBranch = 'main'
+        $script:BootstrapCheckpoint.CompletedStages = @(
+            'verify-import', 'prepare-machine', 'initialize-target-build',
+            'register-applications', 'test-connections', 'configure-devops', 'create-vms', 'configure-agents'
+        )
+
+        Update-BootstrapPipelineBranchCheckpoint -Branch 'feature/pipelines'
+
+        $script:BootstrapCheckpoint.CompletedStages | Should -Be @(
+            'prepare-machine', 'initialize-target-build',
+            'register-applications', 'test-connections', 'create-vms', 'configure-agents'
+        )
+        (Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json).PipelineBranch |
+            Should -Be 'feature/pipelines'
+    }
+
+    It 'Keeps pipeline provisioning completed when the selected branch is unchanged' {
+        $script:BootstrapCheckpoint.PipelineBranch = 'feature/pipelines'
+        $script:BootstrapCheckpoint.CompletedStages = @('configure-devops', 'create-vms')
+
+        Update-BootstrapPipelineBranchCheckpoint -Branch 'feature/pipelines'
+
+        $script:BootstrapCheckpoint.CompletedStages | Should -Be @('configure-devops', 'create-vms')
     }
 
     It 'Revalidates local setup without forgetting successful provisioning when an older checkpoint has no revision' {

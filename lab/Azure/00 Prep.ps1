@@ -6,8 +6,8 @@
         This is the first script to run when following the guide in 'docs/GettingStarted Azure.md'.
         It performs these steps:
 
-        - Verifies that the session is elevated and that the repository is a clone of an
-          Azure DevOps project.
+        - Verifies that the session is elevated and that the development checkout is a
+          Git repository.
         - Restores the default module paths, see 'Restore-DefaultModulePath'.
         - Writes the project name into 'source/Global/ProjectSettings.yml'.
         - Installs 'VSTeam' and 'Az.Accounts' with pinned versions for all users.
@@ -241,21 +241,10 @@ else
 }
 
 Write-Host 'Checking if the script is running in a git repository...' -NoNewline
-$projectUrl = git remote get-url origin *>&1
-
-if ($projectUrl -like '*fatal: not a git repository*' -and $LASTEXITCODE -eq 128)
+$gitRoot = git rev-parse --show-toplevel
+if ($LASTEXITCODE -ne 0)
 {
     throw 'Not working in a git repository. Please run the script in a git repository.'
-}
-else
-{
-    Write-Host 'ok.'
-}
-
-Write-Host 'Checking if the script is running in an Azure DevOps repository...' -NoNewline
-if ($projectUrl -notmatch '^https:\/\/(?:[^\/@]+@)?dev\.azure\.com\/[^\/]+\/[^\/]+\/_git\/[^\/]+\/?$')
-{
-    throw 'The script is not running in an Azure DevOps repository. Please run the script in an Azure DevOps repository.'
 }
 else
 {

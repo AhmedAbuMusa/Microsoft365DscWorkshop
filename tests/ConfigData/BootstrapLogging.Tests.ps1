@@ -137,6 +137,19 @@ Describe 'Bootstrap detailed output routing' {
         $console | Should -Contain $instruction
         (Get-Content -LiteralPath $logPath -Raw) | Should -Not -Match 'SYNTHETIC-CODE'
     }
+    It 'Shows the GitHub branch menu and selected branch to the bootstrap runner' {
+        @(
+            'Available GitHub branches: https://github.com/example/workshop.git'
+            '[1] feature/pipelines'
+            '[2] main (GitHub default)'
+            'Selected pipeline branch: feature/pipelines'
+        ) | Write-M365DscBootstrapOutput -LogPath $logPath
+
+        $console | Should -Contain 'Available GitHub branches: https://github.com/example/workshop.git'
+        $console | Should -Contain '[1] feature/pipelines'
+        $console | Should -Contain '[2] main (GitHub default)'
+        $console | Should -Contain 'Selected pipeline branch: feature/pipelines'
+    }
     It 'Logs all native stderr progress records without mislabeling them as errors' {
         & (Get-Command pwsh).Source -NoLogo -NoProfile -Command '
             [Console]::Error.WriteLine("Synthetic fetch progress");

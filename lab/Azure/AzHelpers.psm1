@@ -1778,8 +1778,8 @@ function Connect-M365DscEnvironmentContext
         }
         else
         {
-            Write-Host "Signing in to tenant '$TenantName'; later lab steps will reuse this session." -ForegroundColor Cyan
-            Connect-AzAccount -Tenant $TenantName -Scope CurrentUser -ErrorAction Stop | Out-Null
+            Write-Host "Signing in to tenant '$TenantName' using device code; later lab steps will reuse this session." -ForegroundColor Cyan
+            Connect-AzAccount -Tenant $TenantName -UseDeviceAuthentication -Scope CurrentUser -ErrorAction Stop | Out-Null
         }
     }
 
@@ -3382,13 +3382,14 @@ function Resolve-M365DscAzureMfaChallenge
         return $false
     }
 
-    Write-Host 'Azure requires multi-factor authentication to manage resources. Re-authenticating.' -ForegroundColor Yellow
+    Write-Host 'Azure requires multi-factor authentication to manage resources. Re-authenticating using device code.' -ForegroundColor Yellow
 
     $azureContext = Get-AzContext
     $reconnectParam = @{
         Tenant          = $azureContext.Tenant.Id
         Subscription    = $azureContext.Subscription.Id
         ClaimsChallenge = $Matches.claimsChallenge
+        UseDeviceAuthentication = $true
         WarningAction   = 'Ignore'
         ErrorAction     = 'Stop'
     }

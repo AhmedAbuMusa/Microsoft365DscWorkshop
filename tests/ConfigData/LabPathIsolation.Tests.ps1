@@ -19,6 +19,10 @@ BeforeAll {
                 'Add-BicepInstallDirectoriesToPath',
                 'Test-SourceDependencyRestoreComplete',
                 'Invoke-LabScript',
+                'Invoke-LabScriptWithGitAuthorization',
+                'Invoke-BootstrapChildScript',
+                'Get-PipelineRepositoryIssues',
+                'Sync-PipelineRepositoryConfiguration',
                 'Get-ImportedAzureScriptIssues',
                 'Confirm-AzureDevOpsCloneRefresh',
                 'Update-OutdatedAzureDevOpsClone'
@@ -38,7 +42,7 @@ BeforeAll {
     foreach ($functionAst in $importAst.FindAll({
                 param($astNode)
                 $astNode -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-                $astNode.Name -in @('Invoke-RepositoryGit', 'Get-GitHubRepositoryHead', 'Sync-GitHubRepository')
+                $astNode.Name -in @('Invoke-RepositoryGit', 'Get-GitHubRepositoryHead', 'Select-GitHubRepositoryBranch', 'Sync-GitHubRepository')
             }, $true))
     {
         . ([scriptblock]::Create($functionAst.Extent.Text))
@@ -697,6 +701,8 @@ Describe 'GitHub to Azure DevOps synchronization' {
         Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'main') | Out-Null
         Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $devopsPath, 'main') | Out-Null
         Invoke-RepositoryGit -Arguments @('clone', $devopsPath, $checkoutPath) | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'config', 'user.name', 'Sync test') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'config', 'user.email', 'sync@example.invalid') | Out-Null
         $initialCommit = Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'rev-parse', 'HEAD')
         Set-Content -LiteralPath (Join-Path $seedPath 'README.md') -Value 'version-two'
         Set-Content -LiteralPath (Join-Path $configDirectory 'Azure.yml') -Value 'updated-remote-azure'
@@ -759,18 +765,63 @@ Describe 'GitHub to Azure DevOps synchronization' {
         Invoke-RepositoryGit -Arguments @("--git-dir=$devopsPath", 'rev-parse', 'main') | Should -Be $divergentCommit
     }
 
-    It 'Refuses local-only commits before changing Azure DevOps' {
+    It 'Merges GitHub updates while preserving committed customizations and local configuration' {
+        $customizationPath = Join-Path $checkoutPath 'pipeline-settings.yml'
+        $azurePath = Join-Path $checkoutPath 'source\Global\Azure.yml'
+        Set-Content -LiteralPath $customizationPath -Value 'local-pool'
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'add', 'pipeline-settings.yml') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'commit', '-m', 'Pipeline customization') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'push', 'origin', 'main') | Out-Null
+        $customizationCommit = Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD')
+        Set-Content -LiteralPath $azurePath -Value 'local-azure'
+
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'main'
+
+        $mergedCommit = Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD')
+        Invoke-RepositoryGit -Arguments @("--git-dir=$devopsPath", 'rev-parse', 'main') | Should -Be $mergedCommit
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'merge-base', $mergedCommit, $sourceCommit) | Should -Be $sourceCommit
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'merge-base', $mergedCommit, $customizationCommit) | Should -Be $customizationCommit
+        Invoke-RepositoryGit -Arguments @("--git-dir=$githubPath", 'rev-parse', 'main') | Should -Be $sourceCommit
+        Get-Content -LiteralPath $customizationPath -Raw | Should -Be "local-pool$([Environment]::NewLine)"
+        Get-Content -LiteralPath (Join-Path $checkoutPath 'README.md') -Raw | Should -Be "version-two$([Environment]::NewLine)"
+        Get-Content -LiteralPath $azurePath -Raw | Should -Be "local-azure$([Environment]::NewLine)"
+
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'main'
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD') | Should -Be $mergedCommit
+    }
+
+    It 'Preserves and publishes local commits when GitHub is already integrated' {
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'fetch', $githubPath, 'main') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'merge', '--ff-only', $sourceCommit) | Out-Null
+        Set-Content -LiteralPath (Join-Path $checkoutPath 'README.md') -Value 'customized'
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'commit', '-am', 'Local customization') | Out-Null
+        $localCommit = Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD')
+
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'main'
+
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD') | Should -Be $localCommit
+        Invoke-RepositoryGit -Arguments @("--git-dir=$devopsPath", 'rev-parse', 'main') | Should -Be $localCommit
+        Invoke-RepositoryGit -Arguments @("--git-dir=$githubPath", 'rev-parse', 'main') | Should -Be $sourceCommit
+    }
+
+    It 'Aborts conflicting merges while preserving local commits and configuration' {
         Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'config', 'user.name', 'Sync test') | Out-Null
         Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'config', 'user.email', 'sync@example.invalid') | Out-Null
         Set-Content -LiteralPath (Join-Path $checkoutPath 'README.md') -Value 'local-only'
         Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'commit', '-am', 'Local-only commit') | Out-Null
         $localCommit = Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD')
+        $azurePath = Join-Path $checkoutPath 'source\Global\Azure.yml'
+        Set-Content -LiteralPath $azurePath -Value 'local-azure'
 
         { Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'main' } |
-            Should -Throw '*commits not present on GitHub*'
+            Should -Throw '*merge was aborted*'
 
         Invoke-RepositoryGit -Arguments @("--git-dir=$devopsPath", 'rev-parse', 'main') | Should -Be $initialCommit
         Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD') | Should -Be $localCommit
+        Get-Content -LiteralPath $azurePath -Raw | Should -Be "local-azure$([Environment]::NewLine)"
+        Get-Content -LiteralPath (Join-Path $checkoutPath 'README.md') -Raw | Should -Be "local-only$([Environment]::NewLine)"
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'diff', '--cached', '--name-only') | Should -BeNullOrEmpty
+        Test-Path -LiteralPath (Join-Path $checkoutPath '.git\MERGE_HEAD') | Should -BeFalse
     }
 
     It 'Preserves local configuration when an untracked file blocks the checkout update' {
@@ -788,6 +839,119 @@ Describe 'GitHub to Azure DevOps synchronization' {
         Get-Content -LiteralPath $projectPath -Raw | Should -Be "local-project$([Environment]::NewLine)"
         Get-Content -LiteralPath (Join-Path $checkoutPath 'new-file.txt') -Raw | Should -Be "local-untracked$([Environment]::NewLine)"
         Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD') | Should -Be $initialCommit
+        Invoke-RepositoryGit -Arguments @("--git-dir=$devopsPath", 'rev-parse', 'main') | Should -Be $initialCommit
+    }
+
+    It 'Lists every GitHub branch and defaults to <Expected> for current branch <Current>' -ForEach @(
+        @{ Current = ''; Expected = 'main' }
+        @{ Current = 'feature/pipelines'; Expected = 'feature/pipelines' }
+        @{ Current = 'removed-branch'; Expected = 'main' }
+    ) {
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'main:refs/heads/feature/pipelines') | Out-Null
+        $menu = [Collections.Generic.List[string]]::new()
+        Mock Write-Host { $menu.Add([string]$Object) }
+        Mock Read-Host { '' }
+
+        Select-GitHubRepositoryBranch -RepositoryUrl $githubPath -CurrentBranch $Current | Should -Be $Expected
+
+        ($menu -join "`n") | Should -Match '\[1\] feature/pipelines'
+        ($menu -join "`n") | Should -Match '\[2\] main \(GitHub default'
+    }
+
+    It 'Accepts a branch <Selection> and retries an invalid selection without silently defaulting' -ForEach @(
+        @{ Selection = '1' }
+        @{ Selection = 'feature/pipelines' }
+    ) {
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'main:refs/heads/feature/pipelines') | Out-Null
+        $answers = [Collections.Generic.Queue[string]]::new()
+        $answers.Enqueue('999')
+        $answers.Enqueue($Selection)
+        Mock Read-Host { $answers.Dequeue() }
+        Mock Write-Warning {}
+
+        Select-GitHubRepositoryBranch -RepositoryUrl $githubPath | Should -Be 'feature/pipelines'
+
+        Should -Invoke Read-Host -Times 2 -Exactly
+        Should -Invoke Write-Warning -Times 1 -Exactly
+        { Select-GitHubRepositoryBranch -RepositoryUrl $githubPath -RequestedBranch 'missing' } |
+            Should -Throw "*branch 'missing' is not available*"
+    }
+
+    It 'Creates a selected GitHub-only branch without carrying over commits from the previous local branch' {
+        Set-Content -LiteralPath (Join-Path $checkoutPath 'main-only.txt') -Value 'local-main-work'
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'add', 'main-only.txt') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'commit', '-m', 'Local main work') | Out-Null
+        $mainCommit = Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD')
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'switch', '--create', 'feature/pipelines') | Out-Null
+        Set-Content -LiteralPath (Join-Path $seedPath 'feature.txt') -Value 'feature-pipelines'
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'add', 'feature.txt') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'commit', '-m', 'Feature pipelines') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'feature/pipelines') | Out-Null
+        $featureCommit = Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'rev-parse', 'HEAD')
+        Set-Content -LiteralPath (Join-Path $checkoutPath 'source\Global\Azure.yml') -Value 'local-azure'
+
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'feature/pipelines'
+
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'symbolic-ref', '--short', 'HEAD') | Should -Be 'feature/pipelines'
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD') | Should -Be $featureCommit
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'main') | Should -Be $mainCommit
+        Invoke-RepositoryGit -Arguments @("--git-dir=$devopsPath", 'rev-parse', 'main') | Should -Be $initialCommit
+        Invoke-RepositoryGit -Arguments @("--git-dir=$devopsPath", 'rev-parse', 'feature/pipelines') | Should -Be $featureCommit
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', '--abbrev-ref', '@{upstream}') | Should -Be 'origin/feature/pipelines'
+        (Get-Content -LiteralPath (Join-Path $checkoutPath 'source\Global\Azure.yml') -Raw).Trim() | Should -Be 'local-azure'
+        Test-Path -LiteralPath (Join-Path $checkoutPath 'main-only.txt') | Should -BeFalse
+
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'main'
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'feature/pipelines'
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD') | Should -Be $featureCommit
+    }
+
+    It 'Uses an existing Azure DevOps branch and preserves its custom commits' {
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'switch', '--create', 'feature/pipelines') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'feature/pipelines') | Out-Null
+        Set-Content -LiteralPath (Join-Path $seedPath 'custom-pool.txt') -Value 'devops-customization'
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'add', 'custom-pool.txt') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'commit', '-m', 'DevOps customization') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $devopsPath, 'feature/pipelines') | Out-Null
+        $customCommit = Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'rev-parse', 'HEAD')
+
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'feature/pipelines'
+
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD') | Should -Be $customCommit
+        (Get-Content -LiteralPath (Join-Path $checkoutPath 'custom-pool.txt') -Raw).Trim() | Should -Be 'devops-customization'
+    }
+
+    It 'Stops a blocked branch switch without changing local commits or configuration' {
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'switch', '--create', 'feature/pipelines') | Out-Null
+        Set-Content -LiteralPath (Join-Path $seedPath 'feature.txt') -Value 'remote-feature'
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'add', 'feature.txt') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'commit', '-m', 'Feature file') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'feature/pipelines') | Out-Null
+        Set-Content -LiteralPath (Join-Path $checkoutPath 'feature.txt') -Value 'local-untracked'
+        Set-Content -LiteralPath (Join-Path $checkoutPath 'source\Global\Azure.yml') -Value 'local-azure'
+
+        { Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'feature/pipelines' } |
+            Should -Throw '*Git command*switch*failed*'
+
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD') | Should -Be $initialCommit
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'symbolic-ref', '--short', 'HEAD') | Should -Be 'main'
+        Invoke-RepositoryGit -Arguments @("--git-dir=$devopsPath", 'rev-parse', 'main') | Should -Be $initialCommit
+        (Get-Content -LiteralPath (Join-Path $checkoutPath 'source\Global\Azure.yml') -Raw).Trim() | Should -Be 'local-azure'
+        (Get-Content -LiteralPath (Join-Path $checkoutPath 'feature.txt') -Raw).Trim() | Should -Be 'local-untracked'
+    }
+
+    It 'Preserves configuration when the selected branch does not track the local YAML files' {
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'switch', '--create', 'feature/pipeline-only') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'rm', 'source/Global/Azure.yml', 'source/Global/ProjectSettings.yml') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'commit', '-m', 'Pipeline-only branch') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'feature/pipeline-only') | Out-Null
+        Set-Content -LiteralPath (Join-Path $checkoutPath 'source\Global\Azure.yml') -Value 'local-azure'
+
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'feature/pipeline-only'
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'feature/pipeline-only'
+
+        (Get-Content -LiteralPath (Join-Path $checkoutPath 'source\Global\Azure.yml') -Raw).Trim() | Should -Be 'local-azure'
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'symbolic-ref', '--short', 'HEAD') | Should -Be 'feature/pipeline-only'
     }
 }
 
@@ -976,7 +1140,7 @@ Describe 'Azure bootstrap dependency restore' {
         $buildConfigurationPath = Join-Path -Path $PSScriptRoot -ChildPath '..\..\build.yaml'
         $buildConfiguration = Get-Content -LiteralPath $buildConfigurationPath -Raw
 
-        $bootstrapContent | Should -Match ([regex]::Escape("Invoke-BootstrapChildScript -Path `$targetBuildScript -Arguments @{ Tasks = 'azureinit' }"))
+        $bootstrapContent | Should -Match ([regex]::Escape("Invoke-BootstrapChildScript -Path `$sourceBuildScript -Arguments @{ Tasks = 'azureinit' }"))
         $buildConfiguration | Should -Match '(?ms)^\s+azureinit:\s*\r?\n\s+- test7\s*\r?\n\s+- LoadDatumConfigData\s*\r?\n\s+- ConfigDataPreparation'
         $bootstrapContent | Should -Not -Match ([regex]::Escape('-Tasks shellinit'))
         $bootstrapContent | Should -Not -Match ([regex]::Escape('-Tasks init'))
@@ -1057,6 +1221,319 @@ Describe 'Azure bootstrap dependency restore' {
                 Set-Variable -Name 'AzureBootstrapDependencyModuleFixtures' -Scope Global -Value $previousFixtures.Value
             }
         }
+    }
+}
+
+Describe 'Development-owned Azure provisioning' {
+    BeforeAll {
+        $stageActions = @{}
+        foreach ($command in $bootstrapAst.FindAll({
+                    param($node)
+                    $node -is [Management.Automation.Language.CommandAst] -and
+                    $node.GetCommandName() -eq 'Invoke-BootstrapStage'
+                }, $true))
+        {
+            $indexParameter = @($command.CommandElements | Where-Object {
+                    $_ -is [Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'Index'
+                })[0]
+            $indexPosition = [array]::IndexOf($command.CommandElements, $indexParameter)
+            $index = [int]$command.CommandElements[$indexPosition + 1].Value
+            $action = @($command.CommandElements | Where-Object {
+                    $_ -is [Management.Automation.Language.ScriptBlockExpressionAst]
+                })[-1]
+            $stageActions[$index] = [scriptblock]::Create("& $($action.Extent.Text)")
+        }
+        $gitExecutable = (Get-Command git).Source
+    }
+
+    BeforeEach {
+        $isolationRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $repositoryRoot = Join-Path $isolationRoot 'development'
+        $resolvedLocalPath = Join-Path $isolationRoot 'pipelines'
+        $developmentScripts = Join-Path $repositoryRoot 'lab\Azure'
+        New-Item -ItemType Directory -Path $developmentScripts, $resolvedLocalPath -Force | Out-Null
+        $SecretBackend = 'KeyVault'
+        $script:ProjectName = 'Test'
+        $selectedPipelineBranch = 'feature/pipelines'
+        $script:targetEnvironmentNames = @('Dev')
+        $script:secureBuildAgentPassword = [securestring]::new()
+        $script:GitAuthorizationHeader = 'AUTHORIZATION: Basic dGVzdA=='
+        Mock Add-BicepInstallDirectoriesToPath {}
+        Mock Get-Command { [pscustomobject]@{ Source = $gitExecutable } } -ParameterFilter { $Name -eq 'bicep' }
+        Mock Invoke-BootstrapChildScript {
+            param($Path, $Arguments)
+            & $Path @Arguments
+            $global:LASTEXITCODE = 0
+        }
+    }
+
+    AfterEach {
+        if ($script:secureBuildAgentPassword) { $script:secureBuildAgentPassword.Dispose() }
+    }
+
+    It 'Executes development code for phase <Index>, not imported code' -ForEach @(
+        @{ Index = 6; RelativePath = 'lab\Azure\00 Prep.ps1' }
+        @{ Index = 8; RelativePath = 'build.ps1' }
+        @{ Index = 9; RelativePath = 'lab\Azure\10 Setup App Registrations.ps1' }
+        @{ Index = 10; RelativePath = 'lab\Azure\11 Test Connection.ps1' }
+        @{ Index = 11; RelativePath = 'lab\Azure\20 Configure AzDo Project.ps1' }
+        @{ Index = 12; RelativePath = 'lab\Azure\30 Create Agent VMs.ps1' }
+        @{ Index = 13; RelativePath = 'lab\Azure\31 Agent Setup.ps1' }
+    ) {
+        $sourcePath = Join-Path $repositoryRoot $RelativePath
+        @'
+param($ProjectName, $Tasks, $EnvironmentName, $BuildAgentPassword, $PipelineRepositoryPath, $PipelineBranch)
+[pscustomobject]@{ Origin = 'Development'; PipelineRepositoryPath = $PipelineRepositoryPath; PipelineBranch = $PipelineBranch }
+'@ | Set-Content -LiteralPath $sourcePath
+        $importedPath = Join-Path $resolvedLocalPath $RelativePath
+        New-Item -ItemType Directory -Path (Split-Path $importedPath -Parent) -Force | Out-Null
+        "throw 'Imported code must never execute'" | Set-Content -LiteralPath $importedPath
+
+        $result = @(& $stageActions[$Index] | Where-Object { $_.Origin -eq 'Development' })
+
+        $result.Count | Should -Be 1
+        if ($Index -eq 11)
+        {
+            $result[0].PipelineRepositoryPath | Should -Be $resolvedLocalPath
+            $result[0].PipelineBranch | Should -Be $selectedPipelineBranch
+        }
+    }
+
+    It 'Accepts pipeline-only imports without provisioning scripts, build scripts, or matching dependency pins' -ForEach @(
+        @{ Backend = 'KeyVault' }
+        @{ Backend = 'Kdbx' }
+    ) {
+        $directory = if ($Backend -eq 'Kdbx') { 'pipelines\Kdbx' } else { 'pipelines' }
+        $paths = @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') |
+            ForEach-Object { Join-Path $directory "$_.yml" }
+        if ($Backend -eq 'KeyVault') { $paths += 'pipelines\Troubleshooting\winrmDiagnostics.yml' }
+        foreach ($relativePath in $paths)
+        {
+            $path = Join-Path $resolvedLocalPath $relativePath
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+            'trigger: none' | Set-Content -LiteralPath $path
+        }
+        "@{ DifferentPipelineDependency = '1.0.0' }" |
+            Set-Content -LiteralPath (Join-Path $resolvedLocalPath 'RequiredModules.psd1')
+
+        Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend $Backend | Should -BeNullOrEmpty
+        Remove-Item -LiteralPath (Join-Path $resolvedLocalPath (Join-Path $directory 'build.yml'))
+        Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend $Backend | Should -Match 'build.yml'
+    }
+
+    It 'Refreshes pipeline configuration from development without copying dependencies or tools' {
+        $sourceConfiguration = Join-Path $repositoryRoot 'source\Global'
+        New-Item -ItemType Directory -Path $sourceConfiguration -Force | Out-Null
+        'development-settings' | Set-Content -LiteralPath (Join-Path $sourceConfiguration 'ProjectSettings.yml')
+        'development-tenants' | Set-Content -LiteralPath (Join-Path $sourceConfiguration 'Azure.yml')
+
+        Sync-PipelineRepositoryConfiguration -SourceRoot $repositoryRoot -TargetRoot $resolvedLocalPath
+
+        (Get-Content -LiteralPath (Join-Path $resolvedLocalPath 'source\Global\ProjectSettings.yml') -Raw).Trim() |
+            Should -Be 'development-settings'
+        (Get-Content -LiteralPath (Join-Path $resolvedLocalPath 'source\Global\Azure.yml') -Raw).Trim() |
+            Should -Be 'development-tenants'
+        Test-Path -LiteralPath (Join-Path $resolvedLocalPath 'output') | Should -BeFalse
+    }
+}
+
+Describe 'Pipeline checkout mutation isolation' {
+    BeforeAll {
+        $projectScriptPath = Join-Path $PSScriptRoot '..\..\lab\Azure\20 Configure AzDo Project.ps1'
+        $tokens = $null
+        $parseErrors = $null
+        $projectAst = [Management.Automation.Language.Parser]::ParseFile($projectScriptPath, [ref]$tokens, [ref]$parseErrors)
+        $parseErrors | Should -BeNullOrEmpty
+        $resolver = $projectAst.Find({
+                param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Resolve-AzureDevOpsPipelineRepository'
+            }, $true)
+        . ([scriptblock]::Create($resolver.Extent.Text))
+        $adaptation = $projectAst.Find({
+                param($node)
+                $node -is [Management.Automation.Language.IfStatementAst] -and
+                $node.Extent.Text -like '*$pipelinesToAdapt*'
+            }, $true)
+        $pipelineAdaptation = [scriptblock]::Create($adaptation.Extent.Text)
+        Import-Module PowerShell-Yaml -ErrorAction Stop
+    }
+
+    BeforeEach {
+        $isolationRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $sourceRoot = Join-Path $isolationRoot 'source'
+        $script:GitCommand = Get-Command git
+        $pipelineRoot = Join-Path $isolationRoot 'pipeline'
+        $originRoot = Join-Path $isolationRoot 'origin.git'
+        New-Item -ItemType Directory -Path $sourceRoot -Force | Out-Null
+        Invoke-RepositoryGit -Arguments @('init', '--bare', '--initial-branch=main', $originRoot) | Out-Null
+        Invoke-RepositoryGit -Arguments @('clone', $originRoot, $pipelineRoot) | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'config', 'user.name', 'Isolation test') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'config', 'user.email', 'isolation@example.invalid') | Out-Null
+        $expectedRemote = 'https://dev.azure.com/test/Test/_git/Pipelines'
+    }
+
+    It 'Rejects using the development checkout or a GitHub checkout for pipeline commits' {
+        { Resolve-AzureDevOpsPipelineRepository -Path $sourceRoot -SourceRoot $sourceRoot -ExpectedRemote $expectedRemote } |
+            Should -Throw '*outside the development checkout*'
+        Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'remote', 'set-url', 'origin', 'https://github.com/test/pipelines.git') | Out-Null
+        { Resolve-AzureDevOpsPipelineRepository -Path $pipelineRoot -SourceRoot $sourceRoot -ExpectedRemote $expectedRemote } |
+            Should -Throw '*not a clone of the configured Azure DevOps repository*'
+    }
+
+    It 'Accepts only the configured Azure DevOps checkout and refuses pre-existing edits' {
+        'original' | Set-Content -LiteralPath (Join-Path $pipelineRoot 'README.md')
+        Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'add', '--all') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'commit', '-m', 'Initial') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'remote', 'set-url', 'origin', 'https://test@dev.azure.com/test/Test/_git/Pipelines') | Out-Null
+
+        Resolve-AzureDevOpsPipelineRepository -Path $pipelineRoot -SourceRoot $sourceRoot -ExpectedRemote $expectedRemote |
+            Should -Be $pipelineRoot
+        'local-edit' | Set-Content -LiteralPath (Join-Path $pipelineRoot 'README.md')
+        { Resolve-AzureDevOpsPipelineRepository -Path $pipelineRoot -SourceRoot $sourceRoot -ExpectedRemote $expectedRemote } |
+            Should -Throw '*edits outside local configuration*'
+    }
+
+    It 'Adapts and pushes imported pipelines using development configuration without changing development files' {
+        $developmentAzurePath = Join-Path $sourceRoot 'lab\Azure'
+        $configurationPath = Join-Path $sourceRoot 'source\Global'
+        New-Item -ItemType Directory -Path $developmentAzurePath, $configurationPath -Force | Out-Null
+        "Environments:`n  Dev: {}`n  Test: {}" |
+            Set-Content -LiteralPath (Join-Path $configurationPath 'Azure.yml')
+        $yaml = @'
+parameters:
+  - name: poolName
+    default: OriginalPool
+stages:
+  - template: environmentMatrixTemplate.yml
+'@
+        $developmentPipeline = Join-Path $sourceRoot 'pipelines\build.yml'
+        New-Item -ItemType Directory -Path (Split-Path $developmentPipeline -Parent) -Force | Out-Null
+        $yaml | Set-Content -LiteralPath $developmentPipeline
+        $developmentBytes = [IO.File]::ReadAllBytes($developmentPipeline)
+        foreach ($relativePath in @('pipelines\build.yml', 'pipelines\Troubleshooting\winrmDiagnostics.yml'))
+        {
+            $path = Join-Path $pipelineRoot $relativePath
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+            $yaml | Set-Content -LiteralPath $path
+        }
+        Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'add', '--all') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'commit', '-m', 'Initial pipelines') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'push', '-u', 'origin', 'main') | Out-Null
+        $PipelineRepositoryPath = $pipelineRoot
+        $PipelineBranch = 'main'
+        $sourceRepositoryRoot = $sourceRoot
+        $secretBackend = 'KeyVault'
+        $datum = @{ Global = @{ ProjectSettings = @{ AgentPoolName = 'ConfiguredPool' } } }
+
+        & $pipelineAdaptation
+
+        $pipeline = Get-Content -LiteralPath (Join-Path $pipelineRoot 'pipelines\build.yml') -Raw | ConvertFrom-Yaml
+        $pipeline.parameters[0].default | Should -Be 'ConfiguredPool'
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($developmentPipeline)) |
+            Should -Be ([Convert]::ToBase64String($developmentBytes))
+        $localCommit = Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'rev-parse', 'HEAD')
+        Invoke-RepositoryGit -Arguments @("--git-dir=$originRoot", 'rev-parse', 'main') | Should -Be $localCommit
+        Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'status', '--porcelain') | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Azure DevOps pipeline branch defaults' {
+    BeforeAll {
+        Import-Module VSTeam -RequiredVersion 7.15.2 -ErrorAction Stop
+        $tokens = $null
+        $parseErrors = $null
+        $projectAst = [Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PSScriptRoot '..\..\lab\Azure\20 Configure AzDo Project.ps1'),
+            [ref]$tokens, [ref]$parseErrors)
+        $parseErrors | Should -BeNullOrEmpty
+        foreach ($function in $projectAst.FindAll({
+                    param($node)
+                    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                    $node.Name -in @('Set-AzureDevOpsPipelineDefaultBranch', 'New-AzureDevOpsBranchPipeline')
+                }, $true))
+        {
+            . ([scriptblock]::Create($function.Extent.Text))
+        }
+    }
+    BeforeEach {
+        $definition = [pscustomobject]@{
+            id = 42
+            revision = 3
+            repository = [pscustomobject]@{ id = 'pipeline-repository'; defaultBranch = 'refs/heads/main' }
+            process = [pscustomobject]@{ type = 2; yamlFilename = 'pipelines/build.yml' }
+            variables = @{ PrivateValue = @{ isSecret = $true; value = $null } }
+            variableGroups = @(7)
+        }
+        $script:putBody = $null
+        $script:putQuery = $null
+        $script:postBody = $null
+        Mock Invoke-VSTeamRequest { $definition } -ParameterFilter { $Method -eq 'Get' }
+        Mock Invoke-VSTeamRequest {
+            $script:putBody = $Body | ConvertFrom-Json
+            $script:putQuery = $QueryString
+            $script:putBody
+        } -ParameterFilter { $Method -eq 'Put' }
+        Mock Invoke-VSTeamRequest {
+            $script:postBody = $Body | ConvertFrom-Json
+            $script:postBody | Add-Member -NotePropertyName id -NotePropertyValue 42
+            $script:postBody
+        } -ParameterFilter { $Method -eq 'Post' }
+    }
+
+    It 'Updates existing pipeline defaults while preserving revision, YAML path and secret sources' {
+        Set-AzureDevOpsPipelineDefaultBranch -PipelineId 42 -ProjectName 'Test' `
+            -RepositoryId 'pipeline-repository' -YamlPath 'pipelines/build.yml' -Branch 'feature/pipelines'
+
+        $script:putBody.repository.defaultBranch | Should -Be 'refs/heads/feature/pipelines'
+        $script:putBody.revision | Should -Be 3
+        $script:putBody.process.yamlFilename | Should -Be 'pipelines/build.yml'
+        $script:putBody.variables.PrivateValue.isSecret | Should -BeTrue
+        $script:putBody.variableGroups | Should -Be @(7)
+        $script:putQuery.secretsSourceDefinitionId | Should -Be 42
+        $script:putQuery.secretsSourceDefinitionRevision | Should -Be 3
+    }
+
+    It 'Does not update an existing pipeline already using the selected branch' {
+        Set-AzureDevOpsPipelineDefaultBranch -PipelineId 42 -ProjectName 'Test' `
+            -RepositoryId 'pipeline-repository' -YamlPath 'pipelines/build.yml' -Branch 'main'
+
+        Should -Invoke Invoke-VSTeamRequest -Times 0 -Exactly -ParameterFilter { $Method -eq 'Put' }
+    }
+
+    It 'Refuses to change a pipeline associated with a different repository' {
+        { Set-AzureDevOpsPipelineDefaultBranch -PipelineId 42 -ProjectName 'Test' `
+                -RepositoryId 'different-repository' -YamlPath 'pipelines/build.yml' -Branch 'feature/pipelines' } |
+            Should -Throw '*does not have the expected repository*'
+
+        Should -Invoke Invoke-VSTeamRequest -Times 0 -Exactly -ParameterFilter { $Method -eq 'Put' }
+    }
+
+    It 'Creates a YAML pipeline directly on the selected branch for <YamlPath>' -ForEach @(
+        @{ YamlPath = 'pipelines/build.yml' }
+        @{ YamlPath = 'pipelines/Kdbx/build.yml' }
+    ) {
+        New-AzureDevOpsBranchPipeline -Name 'M365DSC build' -ProjectName 'Test' `
+            -RepositoryId 'pipeline-repository' -RepositoryName 'Pipelines' `
+            -YamlPath $YamlPath -Branch 'feature/pipelines' -QueueId 12
+
+        $script:postBody.repository.defaultBranch | Should -Be 'refs/heads/feature/pipelines'
+        $script:postBody.repository.type | Should -Be 'TfsGit'
+        $script:postBody.process.type | Should -Be 2
+        $script:postBody.process.yamlFilename | Should -Be $YamlPath
+        $script:postBody.queue.id | Should -Be 12
+        Should -Invoke Invoke-VSTeamRequest -Times 1 -Exactly -ParameterFilter {
+            $Method -eq 'Post' -and $Area -eq 'build' -and $Resource -eq 'definitions'
+        }
+    }
+
+    It 'Fails if Azure DevOps does not confirm the selected default branch' {
+        Mock Invoke-VSTeamRequest { $definition } -ParameterFilter { $Method -eq 'Post' }
+
+        { New-AzureDevOpsBranchPipeline -Name 'M365DSC build' -ProjectName 'Test' `
+                -RepositoryId 'pipeline-repository' -RepositoryName 'Pipelines' `
+                -YamlPath 'pipelines/build.yml' -Branch 'feature/pipelines' -QueueId 12 } |
+            Should -Throw '*did not confirm pipeline*'
     }
 }
 

@@ -117,7 +117,7 @@ function Invoke-AzPolicyAudit
         }
         else
         {
-            Connect-AzAccount -Tenant $TenantId -Subscription $SubscriptionId -ErrorAction Stop | Out-Null
+            Connect-AzAccount -Tenant $TenantId -Subscription $SubscriptionId -UseDeviceAuthentication -ErrorAction Stop | Out-Null
             $context = Get-AzContext
         }
     }

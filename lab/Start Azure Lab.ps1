@@ -202,6 +202,43 @@ function Add-BicepInstallDirectoriesToPath
     }
 }
 
+function Install-BicepCliFromRelease
+{
+    [CmdletBinding()]
+    param()
+
+    $architecture = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)
+    {
+        X64 { 'x64' }
+        Arm64 { 'arm64' }
+        default { throw "Bicep CLI download is not supported for Windows architecture '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)'." }
+    }
+    $installDirectory = Join-Path $env:LOCALAPPDATA 'Programs\Bicep CLI'
+    $executablePath = Join-Path $installDirectory 'bicep.exe'
+    $temporaryPath = Join-Path $installDirectory "bicep-download-$([guid]::NewGuid().ToString('N')).exe"
+    $downloadUri = "https://github.com/Azure/bicep/releases/latest/download/bicep-win-$architecture.exe"
+
+    Write-Host "Winget is unavailable. Installing Bicep CLI from '$downloadUri' to '$executablePath'."
+    New-Item -ItemType Directory -Path $installDirectory -Force -ErrorAction Stop | Out-Null
+    try
+    {
+        Invoke-WebRequest -Uri $downloadUri -OutFile $temporaryPath -TimeoutSec 300 -ErrorAction Stop
+        $versionCheck = Start-Process -FilePath $temporaryPath -ArgumentList '--version' -NoNewWindow -Wait -PassThru -ErrorAction Stop
+        if ($versionCheck.ExitCode -ne 0)
+        {
+            throw "Downloaded Bicep CLI failed its version check with exit code $($versionCheck.ExitCode)."
+        }
+        Move-Item -LiteralPath $temporaryPath -Destination $executablePath -ErrorAction Stop
+    }
+    finally
+    {
+        if (Test-Path -LiteralPath $temporaryPath -PathType Leaf)
+        {
+            Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction Stop
+        }
+    }
+}
+
 function Save-BootstrapCheckpoint
 {
     $checkpointDirectory = Split-Path -Path $script:BootstrapCheckpointPath -Parent
@@ -1626,15 +1663,19 @@ try
                 if (-not $bicepCommand)
                 {
                     $wingetCommand = Get-Command -Name winget -ErrorAction SilentlyContinue
-                    if (-not $wingetCommand)
+                    $wingetExitCode = 0
+                    if ($wingetCommand)
                     {
-                        throw 'Bicep CLI and winget are both missing. Install Bicep before creating the agent VMs.'
+                        Write-Host 'Installing the Bicep CLI with winget.'
+                        Write-Host "Running command: '$($wingetCommand.Source) install --exact --id Microsoft.Bicep'."
+                        & $wingetCommand.Source install --exact --id Microsoft.Bicep --source winget --accept-source-agreements --accept-package-agreements --disable-interactivity
+                        $wingetExitCode = $LASTEXITCODE
+                    }
+                    else
+                    {
+                        Install-BicepCliFromRelease
                     }
 
-                    Write-Host 'Installing the Bicep CLI with winget.'
-                    Write-Host "Running command: '$($wingetCommand.Source) install --exact --id Microsoft.Bicep'."
-                    & $wingetCommand.Source install --exact --id Microsoft.Bicep --source winget --accept-source-agreements --accept-package-agreements --disable-interactivity
-                    $wingetExitCode = $LASTEXITCODE
                     Add-BicepInstallDirectoriesToPath
                     $bicepCommand = Get-Command -Name bicep -ErrorAction SilentlyContinue
                     if (-not $bicepCommand)
@@ -1644,7 +1685,7 @@ try
                             throw "Bicep CLI installation failed with exit code $wingetExitCode and no executable was found."
                         }
 
-                        throw 'Winget completed but Bicep was not found. Open a new PowerShell session or install Bicep to a directory on PATH.'
+                        throw 'Bicep installation completed but the CLI was not found. Open a new PowerShell session or install Bicep to a directory on PATH.'
                     }
 
                     if ($wingetExitCode -ne 0)

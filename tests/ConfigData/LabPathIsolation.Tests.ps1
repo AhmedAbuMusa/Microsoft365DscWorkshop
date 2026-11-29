@@ -19,6 +19,7 @@ BeforeAll {
                 'Restore-GitAuthorizationHeader',
                 'Assert-FreshAzureSession',
                 'Add-BicepInstallDirectoriesToPath',
+                'Install-BicepCliFromRelease',
                 'Test-SourceDependencyRestoreComplete',
                 'Invoke-LabScript',
                 'Invoke-LabScriptWithGitAuthorization',
@@ -1285,6 +1286,110 @@ Describe 'Azure bootstrap session isolation' {
         $sessionGuard | Should -Not -BeNullOrEmpty
         $sessionGuard.Extent.Text | Should -Match '\bthrow\b'
         $sessionGuard.Extent.Text | Should -Not -Match '\breturn\b'
+    }
+}
+
+Describe 'Azure bootstrap Bicep download fallback' {
+    BeforeAll {
+        $createVmsStage = $bootstrapAst.Find({
+                param($astNode)
+                $astNode -is [System.Management.Automation.Language.CommandAst] -and
+                $astNode.GetCommandName() -eq 'Invoke-BootstrapStage' -and
+                $astNode.Extent.Text -match '-Index 12\b'
+            }, $true)
+        $action = $createVmsStage.CommandElements |
+            Where-Object { $_ -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }
+        $script:createVmsAction = $action.ScriptBlock.GetScriptBlock()
+        function Test-BicepVersion { param($VersionArgument) $global:LASTEXITCODE = 0 }
+    }
+
+    BeforeEach {
+        $script:previousLocalAppData = $env:LOCALAPPDATA
+        $script:previousBicepPath = $env:PATH
+        $env:LOCALAPPDATA = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $script:bicepInstallDirectory = Join-Path $env:LOCALAPPDATA 'Programs\Bicep CLI'
+        $script:bicepExecutablePath = Join-Path $script:bicepInstallDirectory 'bicep.exe'
+        Mock Invoke-WebRequest {
+            Set-Content -LiteralPath $OutFile -Value 'mock Bicep executable'
+        }
+        Mock Start-Process { [pscustomobject]@{ ExitCode = 0 } }
+    }
+
+    AfterEach {
+        $env:LOCALAPPDATA = $script:previousLocalAppData
+        $env:PATH = $script:previousBicepPath
+    }
+
+    It 'Installs the official architecture-specific release and makes it discoverable in this session' {
+        Install-BicepCliFromRelease
+        Add-BicepInstallDirectoriesToPath
+
+        Test-Path -LiteralPath $script:bicepExecutablePath -PathType Leaf | Should -BeTrue
+        @($env:PATH -split [regex]::Escape([string][IO.Path]::PathSeparator)) |
+            Should -Contain $script:bicepInstallDirectory
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter {
+            $Uri -eq "https://github.com/Azure/bicep/releases/latest/download/bicep-win-$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()).exe"
+        }
+        Should -Invoke Start-Process -Times 1 -Exactly -ParameterFilter {
+            $FilePath -like '*bicep-download-*.exe' -and $ArgumentList -eq '--version' -and $Wait -and $PassThru
+        }
+        Get-ChildItem -LiteralPath $script:bicepInstallDirectory -Filter 'bicep-download-*' | Should -BeNullOrEmpty
+    }
+
+    It 'Removes a partial download and propagates the download failure' {
+        Mock Invoke-WebRequest {
+            Set-Content -LiteralPath $OutFile -Value 'partial download'
+            throw 'Synthetic Bicep download failure'
+        }
+
+        { Install-BicepCliFromRelease } | Should -Throw '*Synthetic Bicep download failure*'
+
+        Test-Path -LiteralPath $script:bicepExecutablePath | Should -BeFalse
+        Get-ChildItem -LiteralPath $script:bicepInstallDirectory | Should -BeNullOrEmpty
+        Should -Invoke Start-Process -Times 0
+    }
+
+    It 'Continues phase 12 without Bicep or Winget by installing Bicep before invoking VM creation' {
+        $repositoryRoot = Join-Path $PSScriptRoot '..\..'
+        $script:targetEnvironmentNames = @('Dev')
+        $script:secureBuildAgentPassword = ConvertTo-SecureString 'synthetic-worker-password' -AsPlainText -Force
+        Mock Get-Command { $null } -ParameterFilter { $Name -eq 'winget' }
+        Mock Get-Command {
+            if (Test-Path -LiteralPath $script:bicepExecutablePath -PathType Leaf)
+            {
+                [pscustomobject]@{ Source = 'Test-BicepVersion' }
+            }
+        } -ParameterFilter { $Name -eq 'bicep' }
+        Mock Test-BicepVersion { $global:LASTEXITCODE = 0 }
+        Mock Invoke-LabScript {}
+        try
+        {
+            & $script:createVmsAction
+
+            Should -Invoke Invoke-WebRequest -Times 1 -Exactly
+            Should -Invoke Test-BicepVersion -Times 1 -Exactly -ParameterFilter { $VersionArgument -eq '--version' }
+            Should -Invoke Invoke-LabScript -Times 1 -Exactly -ParameterFilter {
+                $Path -like '*30 Create Agent VMs.ps1' -and $Arguments.EnvironmentName -contains 'Dev' -and
+                $Arguments.BuildAgentPassword -is [securestring]
+            }
+        }
+        finally
+        {
+            if ($script:secureBuildAgentPassword)
+            {
+                $script:secureBuildAgentPassword.Dispose()
+                $script:secureBuildAgentPassword = $null
+            }
+        }
+    }
+
+    It 'Rejects a downloaded executable that fails its version check' {
+        Mock Start-Process { [pscustomobject]@{ ExitCode = 17 } }
+
+        { Install-BicepCliFromRelease } | Should -Throw '*version check*17*'
+
+        Test-Path -LiteralPath $script:bicepExecutablePath | Should -BeFalse
+        Get-ChildItem -LiteralPath $script:bicepInstallDirectory | Should -BeNullOrEmpty
     }
 }
 

@@ -10,7 +10,7 @@ The VM agents run the workshop pipelines and apply the DSC configuration to thei
 - An Azure subscription and tenant for each environment you want to configure. You need sufficient permissions to create app registrations and grant tenant permissions, and to create the Azure resources and role assignments used by the agents.
 - A Windows machine with PowerShell 7.6.10 or later and Git. The preparation and bootstrap scripts run from a fresh elevated PowerShell session.
 - Permission to create a PAT for the Azure DevOps organization with the scopes needed to create projects and repositories, push code, and manage pipelines, environments, and agent pools. The bootstrap opens the PAT page for the configured organization and validates the token before saving it.
-- The Bicep CLI when creating new VMs. The automated bootstrapper checks PATH and common per-user install locations before using `winget`, then verifies the CLI version.
+- The Bicep CLI when creating new VMs. The automated bootstrapper checks PATH and common per-user install locations before using `winget`. If `winget` is unavailable, it downloads the official Windows release from `Azure/bicep` on GitHub, then verifies the CLI version.
 
 ## Automated bootstrap
 
@@ -310,6 +310,14 @@ winget install --exact --id Microsoft.Bicep --source winget --accept-source-agre
 ```
 
 The bootstrapper also detects existing installs in `%LOCALAPPDATA%\Programs\Bicep CLI` and `%LOCALAPPDATA%\Microsoft\WinGet\Links`, adding the executable's directory to the current process PATH before checking it. It won't treat Winget's “no available upgrade” response as a failure if the existing CLI is available and passes `bicep --version`.
+
+If Winget is missing, bootstrap downloads the latest official Windows x64 or
+ARM64 Bicep CLI into `%LOCALAPPDATA%\Programs\Bicep CLI`. It checks the downloaded
+executable before installing it and removes partial or failed downloads.
+The install directory is added to the current process PATH and rediscovered on
+later runs; no Winget installation or permanent PATH change is required.
+This fallback requires HTTPS access to GitHub's release downloads. Download or
+version-check failures stop VM creation and remain retryable through bootstrap.
 
 Review the agent settings in [ProjectSettings.yml](../source/Global/ProjectSettings.yml), then run the Azure-specific VM creation script:
 

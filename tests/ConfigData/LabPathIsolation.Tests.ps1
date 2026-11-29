@@ -1,6 +1,7 @@
 BeforeAll {
     . "$PSScriptRoot\..\..\lab\InteractiveInput.ps1"
-    . "$PSScriptRoot\..\..\lab\Secrets\Kdbx\PipelineArtifacts.ps1"
+    . "$PSScriptRoot\..\..\lab\Azure\PipelineCredentials.ps1"
+    . "$PSScriptRoot\..\..\lab\Azure\PipelineConfiguration.ps1"
     $bootstrapPath = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Start Azure Lab.ps1'
     $tokens = $null
     $parseErrors = $null
@@ -1580,6 +1581,11 @@ param($ProjectName, $Tasks, $EnvironmentName, $BuildAgentPassword, $PipelineRepo
         $importedPath = Join-Path $resolvedLocalPath $RelativePath
         New-Item -ItemType Directory -Path (Split-Path $importedPath -Parent) -Force | Out-Null
         "throw 'Imported code must never execute'" | Set-Content -LiteralPath $importedPath
+        if ($Index -eq 11)
+        {
+            'param($PipelineBranch, $EnvironmentName)' |
+                Set-Content -LiteralPath (Join-Path $developmentScripts '21 Test Pipeline YAML.ps1')
+        }
 
         $result = @(& $stageActions[$Index] | Where-Object { $_.Origin -eq 'Development' })
 
@@ -1595,17 +1601,14 @@ param($ProjectName, $Tasks, $EnvironmentName, $BuildAgentPassword, $PipelineRepo
         @{ Backend = 'KeyVault' }
         @{ Backend = 'Kdbx' }
     ) {
-        $paths = if ($Backend -eq 'Kdbx') { @('build.ps1', 'build.yaml', 'RequiredModules.psd1', 'source\Datum.yml') }
-            else { @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') | ForEach-Object { "pipelines\$_.yml" } }
+        $paths = @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') | ForEach-Object { "pipelines\$_.yml" }
+        $paths += 'build.ps1', 'build.yaml', 'RequiredModules.psd1', 'source\Datum.yml'
         if ($Backend -eq 'KeyVault') { $paths += 'pipelines\Troubleshooting\winrmDiagnostics.yml' }
-        if ($Backend -eq 'Kdbx')
+        foreach ($relativePath in Get-M365DscPipelineCredentialAssetPaths)
         {
-            foreach ($relativePath in Get-M365DscKdbxPipelineArtifactPaths)
-            {
-                $path = Join-Path $repositoryRoot $relativePath
-                New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
-                'development-owned worker artifact' | Set-Content -LiteralPath $path
-            }
+            $path = Join-Path $repositoryRoot $relativePath
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+            'shared credential asset' | Set-Content -LiteralPath $path
         }
         foreach ($relativePath in $paths)
         {
@@ -1617,20 +1620,25 @@ param($ProjectName, $Tasks, $EnvironmentName, $BuildAgentPassword, $PipelineRepo
             Set-Content -LiteralPath (Join-Path $resolvedLocalPath 'RequiredModules.psd1')
 
         Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend $Backend -SourceRoot $repositoryRoot | Should -BeNullOrEmpty
+        Remove-Item -LiteralPath (Join-Path $resolvedLocalPath 'pipelines\deltaReport.yml')
+        Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend $Backend -SourceRoot $repositoryRoot |
+            Should -BeNullOrEmpty
         $missingPath = if ($Backend -eq 'Kdbx') { 'build.ps1' } else { 'pipelines\build.yml' }
         Remove-Item -LiteralPath (Join-Path $resolvedLocalPath $missingPath)
         Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend $Backend -SourceRoot $repositoryRoot |
             Should -Match ([regex]::Escape($missingPath))
     }
 
-    It 'Requires KDBX worker files in development, not in the imported repository, with no imported fallback' {
-        foreach ($relativePath in Get-M365DscKdbxPipelineArtifactPaths)
+    It 'Requires shared credential assets in development without requiring a separate imported workflow family' {
+        foreach ($relativePath in Get-M365DscPipelineCredentialAssetPaths)
         {
             $path = Join-Path $repositoryRoot $relativePath
             New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
             'development artifact' | Set-Content -LiteralPath $path
         }
-        foreach ($relativePath in @('build.ps1','build.yaml','RequiredModules.psd1','source\Datum.yml'))
+        $paths = @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') | ForEach-Object { "pipelines\$_.yml" }
+        $paths += 'build.ps1','build.yaml','RequiredModules.psd1','source\Datum.yml'
+        foreach ($relativePath in $paths)
         {
             $path = Join-Path $resolvedLocalPath $relativePath
             New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
@@ -1639,14 +1647,14 @@ param($ProjectName, $Tasks, $EnvironmentName, $BuildAgentPassword, $PipelineRepo
         Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend Kdbx -SourceRoot $repositoryRoot | Should -BeNullOrEmpty
         Test-Path (Join-Path $resolvedLocalPath 'pipelines\Kdbx') | Should -BeFalse
 
-        $missingPath = 'pipelines\Kdbx\build.yml'
+        $missingPath = 'pipelines\credentialInitTemplate.yml'
         Remove-Item -LiteralPath (Join-Path $repositoryRoot $missingPath)
         $importedCopy = Join-Path $resolvedLocalPath $missingPath
         New-Item -ItemType Directory -Path (Split-Path $importedCopy -Parent) -Force | Out-Null
         'stale imported artifact' | Set-Content $importedCopy
         $issues = @(Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend Kdbx -SourceRoot $repositoryRoot)
         $issues | Should -HaveCount 1
-        $issues[0] | Should -Match 'Development-owned KDBX'
+        $issues[0] | Should -Match 'Shared pipeline credential asset'
         $issues[0] | Should -Match ([regex]::Escape($repositoryRoot))
     }
 
@@ -1670,7 +1678,7 @@ Describe 'Pipeline checkout mutation isolation' {
     BeforeAll {
         function Initialize-TestKdbxArtifactRepositories {
             $actualSourceRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-            foreach ($relativePath in Get-M365DscKdbxPipelineArtifactPaths)
+            foreach ($relativePath in Get-M365DscPipelineCredentialAssetPaths)
             {
                 $destination = Join-Path $sourceRoot $relativePath
                 New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
@@ -1705,16 +1713,14 @@ Describe 'Pipeline checkout mutation isolation' {
                 $node.Name -eq 'Resolve-AzureDevOpsPipelineRepository'
             }, $true)
         . ([scriptblock]::Create($resolver.Extent.Text))
-        $adaptation = $projectAst.Find({
-                param($node)
-                $node -is [Management.Automation.Language.IfStatementAst] -and
-                $node.Extent.Text -like '*$pipelinesToAdapt*'
-            }, $true)
-        $pipelineAdaptation = [scriptblock]::Create($adaptation.Extent.Text)
+        $projectContent = Get-Content -LiteralPath $projectScriptPath -Raw
+        $start = $projectContent.IndexOf("Write-Host 'Configuring shared pipelines and credential initialization.'")
+        $end = $projectContent.IndexOf('#                  Creating pipelines', $start)
+        $pipelineAdaptation = [scriptblock]::Create($projectContent.Substring($start, $end - $start))
         $kdbxSetup = $projectAst.Find({
             param($node)
-            $node -is [Management.Automation.Language.IfStatementAst] -and
-            $node.Extent.Text -match 'Sync-M365DscKdbxPipelineArtifacts -SourceRoot'
+            $node -is [Management.Automation.Language.CommandAst] -and
+            $node.GetCommandName() -eq 'Sync-M365DscPipelineCredentialAssets'
         }, $true)
         $kdbxArtifactSetup = [scriptblock]::Create($kdbxSetup.Extent.Text)
         Import-Module PowerShell-Yaml -ErrorAction Stop
@@ -1761,6 +1767,8 @@ Describe 'Pipeline checkout mutation isolation' {
         New-Item -ItemType Directory -Path $developmentAzurePath, $configurationPath -Force | Out-Null
         "Environments:`n  Dev: {}`n  Test: {}" |
             Set-Content -LiteralPath (Join-Path $configurationPath 'Azure.yml')
+        "ProjectName: Workshop`nPersonalAccessToken: <StoredInKdbx>`nBuildAgents:`n  Password: <StoredInKdbx>" |
+            Set-Content -LiteralPath (Join-Path $configurationPath 'ProjectSettings.yml')
         $yaml = @'
 parameters:
   - name: poolName
@@ -1772,11 +1780,17 @@ stages:
         New-Item -ItemType Directory -Path (Split-Path $developmentPipeline -Parent) -Force | Out-Null
         $yaml | Set-Content -LiteralPath $developmentPipeline
         $developmentBytes = [IO.File]::ReadAllBytes($developmentPipeline)
-        foreach ($relativePath in @('pipelines\build.yml', 'pipelines\Troubleshooting\winrmDiagnostics.yml'))
+        foreach ($relativePath in @('build','export','push','reapply','test','deltaReport') | ForEach-Object { "pipelines\$_.yml" })
         {
             $path = Join-Path $pipelineRoot $relativePath
             New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
             $yaml | Set-Content -LiteralPath $path
+        }
+        foreach ($relativePath in Get-M365DscPipelineCredentialAssetPaths)
+        {
+            $path = Join-Path $sourceRoot $relativePath
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+            'shared credential asset' | Set-Content -LiteralPath $path
         }
         Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'add', '--all') | Out-Null
         Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'commit', '-m', 'Initial pipelines') | Out-Null
@@ -1797,7 +1811,58 @@ stages:
         Invoke-RepositoryGit -Arguments @("--git-dir=$originRoot", 'rev-parse', 'main') | Should -Be $localCommit
         Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'status', '--porcelain') | Should -BeNullOrEmpty
     }
-    It 'Publishes missing KDBX worker files from development to only the selected branch without copying private bootstrap files or dependency pins' {
+    It 'Publishes a missing normal delta workflow during bootstrap without replacing an existing imported workflow' -ForEach @(
+        @{ Existing = $false }, @{ Existing = $true }
+    ) {
+        Initialize-TestKdbxArtifactRepositories
+        $path = Join-Path $pipelineRoot 'pipelines\deltaReport.yml'
+        if ($Existing)
+        {
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+            'existing imported delta workflow' | Set-Content $path
+            Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'add', '--', 'pipelines/deltaReport.yml') | Out-Null
+            Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'commit', '-m', 'Imported delta workflow fixture') | Out-Null
+        }
+
+        Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRoot -TargetRoot $pipelineRoot -Branch main
+
+        $published = Invoke-RepositoryGit -Arguments @("--git-dir=$originRoot", 'show', 'main:pipelines/deltaReport.yml')
+        if ($Existing)
+        {
+            $published | Should -Be 'existing imported delta workflow'
+            Get-Content $path | Should -Be 'existing imported delta workflow'
+        }
+        else
+        {
+            (Get-FileHash $path).Hash | Should -Be (Get-FileHash (Join-Path $sourceRoot 'pipelines\deltaReport.yml')).Hash
+            $published | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    It 'Retires only tracked legacy files while publishing shared initialization and preserving normal workflows' {
+        Initialize-TestKdbxArtifactRepositories
+        $legacyPaths = @('pipelines\Kdbx\export.yml', 'lab\Secrets\Kdbx\PipelineSecrets.psm1')
+        foreach ($relativePath in @($legacyPaths) + 'pipelines\export.yml')
+        {
+            $path = Join-Path $pipelineRoot $relativePath
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+            'retained normal workflow or retired legacy content' | Set-Content $path
+        }
+        Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'add', '--all') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'commit', '-m', 'Legacy workflow fixture') | Out-Null
+        'keep unrelated work' | Set-Content (Join-Path $pipelineRoot 'notes.txt')
+
+        Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRoot -TargetRoot $pipelineRoot -Branch main
+
+        $published = @(Invoke-RepositoryGit -Arguments @("--git-dir=$originRoot", 'ls-tree', '-r', '--name-only', 'main'))
+        foreach ($relativePath in $legacyPaths) { $published | Should -Not -Contain $relativePath.Replace('\', '/') }
+        $published | Should -Contain 'pipelines/export.yml'
+        $published | Should -Contain 'pipelines/credentialInitTemplate.yml'
+        $published | Should -Not -Contain 'notes.txt'
+        Get-Content (Join-Path $pipelineRoot 'notes.txt') | Should -Be 'keep unrelated work'
+    }
+
+    It 'Publishes missing shared credential assets to only the selected branch without copying private bootstrap files or dependency pins' {
         Initialize-TestKdbxArtifactRepositories
         $mainCommit = Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'rev-parse', 'HEAD')
         Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'checkout', '-b', 'feature/kdbx') | Out-Null
@@ -1811,7 +1876,7 @@ stages:
         & $kdbxArtifactSetup
 
         $published = @(Invoke-RepositoryGit -Arguments @("--git-dir=$originRoot", 'ls-tree', '-r', '--name-only', 'feature/kdbx'))
-        foreach ($relativePath in Get-M365DscKdbxPipelineArtifactPaths)
+        foreach ($relativePath in Get-M365DscPipelineCredentialAssetPaths)
         {
             $published | Should -Contain $relativePath.Replace('\', '/')
             (Get-FileHash -LiteralPath (Join-Path $pipelineRoot $relativePath)).Hash |
@@ -1830,7 +1895,7 @@ stages:
         Invoke-RepositoryGit -Arguments @("--git-dir=$originRoot", 'rev-parse', 'main') | Should -Be $mainCommit
         $overlayCommit = Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'rev-parse', 'HEAD')
 
-        Sync-M365DscKdbxPipelineArtifacts -SourceRoot $sourceRoot -TargetRoot $pipelineRoot -Branch 'feature/kdbx'
+        Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRoot -TargetRoot $pipelineRoot -Branch 'feature/kdbx'
         Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'rev-parse', 'HEAD') | Should -Be $overlayCommit
     }
     It 'Preserves pre-existing <State> changes instead of overwriting or committing them' -ForEach @(
@@ -1850,7 +1915,7 @@ stages:
         if ($State -eq 'staged unrelated') { Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'add', 'README.md') | Out-Null }
         $before = Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'rev-parse', 'HEAD')
 
-        { Sync-M365DscKdbxPipelineArtifacts -SourceRoot $sourceRoot -TargetRoot $pipelineRoot -Branch main } |
+        { Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRoot -TargetRoot $pipelineRoot -Branch main } |
             Should -Throw '*Commit or*'
 
         Get-Content $path | Should -Be 'operator changes'
@@ -1860,9 +1925,9 @@ stages:
     It 'Rejects development checkout targets and a branch other than the selected branch before copying worker files' {
         Initialize-TestKdbxArtifactRepositories
 
-        { Sync-M365DscKdbxPipelineArtifacts -SourceRoot $sourceRoot -TargetRoot $sourceRoot -Branch main } |
+        { Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRoot -TargetRoot $sourceRoot -Branch main } |
             Should -Throw '*outside the development checkout*'
-        { Sync-M365DscKdbxPipelineArtifacts -SourceRoot $sourceRoot -TargetRoot $pipelineRoot -Branch 'feature/other' } |
+        { Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRoot -TargetRoot $pipelineRoot -Branch 'feature/other' } |
             Should -Throw '*selected branch*'
 
         Test-Path (Join-Path $pipelineRoot 'pipelines\Kdbx') | Should -BeFalse
@@ -1879,7 +1944,7 @@ stages:
         Invoke-RepositoryGit -Arguments @('-C', $peer, 'push', 'origin', 'main') | Out-Null
         $remoteCommit = Invoke-RepositoryGit -Arguments @("--git-dir=$originRoot", 'rev-parse', 'main')
 
-        { Sync-M365DscKdbxPipelineArtifacts -SourceRoot $sourceRoot -TargetRoot $pipelineRoot -Branch main } |
+        { Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRoot -TargetRoot $pipelineRoot -Branch main } |
             Should -Throw '*commit remains local*'
 
         Invoke-RepositoryGit -Arguments @("--git-dir=$originRoot", 'rev-parse', 'main') | Should -Be $remoteCommit
@@ -1954,6 +2019,17 @@ Describe 'Azure DevOps pipeline branch defaults' {
         Should -Invoke Invoke-VSTeamRequest -Times 0 -Exactly -ParameterFilter { $Method -eq 'Put' }
     }
 
+    It 'Migrates the exact legacy YAML path while retaining the pipeline ID and secret sources' {
+        $definition.process.yamlFilename = 'pipelines/Kdbx/build.yml'
+        Set-AzureDevOpsPipelineDefaultBranch -PipelineId 42 -ProjectName Test `
+            -RepositoryId pipeline-repository -YamlPath 'pipelines/build.yml' -Branch main `
+            -PreviousYamlPath 'pipelines/Kdbx/build.yml'
+        $script:putBody.id | Should -Be 42
+        $script:putBody.process.yamlFilename | Should -Be 'pipelines/build.yml'
+        $script:putBody.variableGroups | Should -Be @(7)
+        $script:putQuery.secretsSourceDefinitionRevision | Should -Be 3
+    }
+
     It 'Refuses to change a pipeline associated with a different repository' {
         { Set-AzureDevOpsPipelineDefaultBranch -PipelineId 42 -ProjectName 'Test' `
                 -RepositoryId 'different-repository' -YamlPath 'pipelines/build.yml' -Branch 'feature/pipelines' } |
@@ -2010,13 +2086,13 @@ Describe 'Azure DevOps clone refresh approval' {
         Get-ImportedAzureScriptIssues -RepositoryPath $repositoryRoot | Should -BeNullOrEmpty
         Get-ImportedAzureScriptIssues -RepositoryPath $repositoryRoot -Revision HEAD | Should -BeNullOrEmpty
     }
-    It 'Still rejects a KDBX pipeline missing its required parameters' {
+    It 'Still rejects a shared pipeline missing its required parameters' {
         $env:M365DSC_SECRET_BACKEND = 'Kdbx'
         $repositoryRoot = (Resolve-Path "$PSScriptRoot\..\..").Path
-        Mock Get-Content { 'trigger: none' } -ParameterFilter { $LiteralPath -like '*pipelines\Kdbx\build.yml' }
+        Mock Get-Content { 'trigger: none' } -ParameterFilter { $LiteralPath -like '*pipelines\build.yml' }
         $issues = @(Get-ImportedAzureScriptIssues -RepositoryPath $repositoryRoot)
         $issues.Count | Should -Be 1
-        $issues[0] | Should -Match 'KDBX pipeline parameters'
+        $issues[0] | Should -Match 'Shared pipeline parameters'
         $issues[0] | Should -Not -Match 'PowerShell parse errors'
     }
     It 'Detects when the imported checkout is missing the current Azure scripts' {

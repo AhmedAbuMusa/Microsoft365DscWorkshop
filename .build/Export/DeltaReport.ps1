@@ -114,7 +114,27 @@ task NewM365DscDeltaReport {
     $tenantIdentifierMap = $null
     if ($env:DeltaReportAnonymizeTenantIdentifiers -eq 'true')
     {
-        if ($env:M365DSC_METADATA_PATHS -or $env:M365DSC_METADATA_PATH)
+        if ($env:M365DSC_CREDENTIAL_DELIVERY -eq 'AzureDevOps')
+        {
+            Import-Module -Name (Join-Path $ProjectPath 'pipelines\scripts\PipelineCredentials.psm1') -Force -ErrorAction Stop
+            $publicAzure = Get-Content -LiteralPath (Join-Path $ProjectPath 'source\Global\Azure.yml') -Raw -ErrorAction Stop |
+                ConvertFrom-Yaml -ErrorAction Stop
+            $publicDatum = @{ Global = @{ Azure = $publicAzure } }
+            $tenantIdentifierMap = Get-M365DscPipelineTenantIdentifierMap -Datum $publicDatum -TenantName @($mergedConfigurations.Keys)
+            foreach ($tenantName in $mergedConfigurations.Keys)
+            {
+                if (-not $tenantIdentifierMap.Contains($tenantName))
+                {
+                    if ($tenantName -eq 'delta-report-test.onmicrosoft.com')
+                    {
+                        $tenantIdentifierMap[$tenantName] = 'Synthetic'
+                        continue
+                    }
+                    throw "Exported tenant '$tenantName' is not configured in Azure.yml; refusing an incompletely anonymized report."
+                }
+            }
+        }
+        elseif ($env:M365DSC_METADATA_PATHS -or $env:M365DSC_METADATA_PATH)
         {
             Import-Module -Name (Join-Path $ProjectPath 'lab\Secrets\Kdbx\PipelineSecrets.psm1') -Force -ErrorAction Stop
             $metadataPaths = if ($env:M365DSC_METADATA_PATHS)
@@ -247,7 +267,8 @@ task NewM365DscDeltaReport {
         Write-Host "    Delta report written to '$reportPath'." -ForegroundColor Green
     }
 
-    if ($null -ne $tenantIdentifierMap -and ($env:M365DSC_METADATA_PATHS -or $env:M365DSC_METADATA_PATH))
+    if ($null -ne $tenantIdentifierMap -and
+        ($env:M365DSC_CREDENTIAL_DELIVERY -eq 'AzureDevOps' -or $env:M365DSC_METADATA_PATHS -or $env:M365DSC_METADATA_PATH))
     {
         # Native anonymized artifacts must not retain the unredacted merge inputs.
         foreach ($configurationPath in $mergedConfigurations.Values)

@@ -4,7 +4,20 @@ task ExportTenantData {
     $exportConfig = Get-Content -Path $configPath -Raw | ConvertFrom-Yaml
 
     $pipelineCertificate = $null
-    if ($env:M365DSC_METADATA_PATH)
+    if ($env:M365DSC_CREDENTIAL_DELIVERY -eq 'AzureDevOps')
+    {
+        if (-not $env:BuildEnvironment -or -not $env:M365DSC_EXPORT_PFX_PATH -or -not $env:M365DSC_EXPORT_PFX_PASSWORD)
+        {
+            throw 'Native export requires BuildEnvironment, M365DSC_EXPORT_PFX_PATH and M365DSC_EXPORT_PFX_PASSWORD; no Key Vault fallback is allowed.'
+        }
+        Import-Module -Name (Join-Path $ProjectPath 'pipelines\scripts\PipelineCredentials.psm1') -Force -ErrorAction Stop
+        $environment = Get-M365DscPipelineEnvironment -Datum $datum -EnvironmentName $env:BuildEnvironment
+        $exportIdentity = @($environment.Identities | Where-Object Name -EQ 'M365DscExportApplication')[0]
+        $pipelineCertificate = Import-M365DscPipelineCertificate -Path $env:M365DSC_EXPORT_PFX_PATH `
+            -Password (ConvertTo-M365DscPipelineSecureString -Value $env:M365DSC_EXPORT_PFX_PASSWORD) `
+            -ExpectedThumbprint $exportIdentity.CertificateThumbprint
+    }
+    elseif ($env:M365DSC_METADATA_PATH)
     {
         if (-not $env:BuildEnvironment -or -not $env:M365DSC_EXPORT_PFX_PATH -or -not $env:M365DSC_EXPORT_PFX_PASSWORD)
         {

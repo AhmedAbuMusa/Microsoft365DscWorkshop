@@ -4,7 +4,8 @@ param(
     [string]$PipelineBranch
 )
 
-. "$PSScriptRoot\..\Secrets\Kdbx\PipelineArtifacts.ps1"
+. "$PSScriptRoot\PipelineCredentials.ps1"
+. "$PSScriptRoot\PipelineConfiguration.ps1"
 
 function Resolve-AzureDevOpsPipelineRepository
 {
@@ -55,24 +56,27 @@ function Set-AzureDevOpsPipelineDefaultBranch
         [Parameter(Mandatory)][string]$ProjectName,
         [Parameter(Mandatory)][string]$RepositoryId,
         [Parameter(Mandatory)][string]$YamlPath,
-        [Parameter(Mandatory)][string]$Branch
+        [Parameter(Mandatory)][string]$Branch,
+        [string]$PreviousYamlPath
     )
     $definition = Invoke-VSTeamRequest -Area build -Resource definitions -Id $PipelineId `
         -ProjectName $ProjectName -Version 7.1 -Method Get
     if ($definition.repository.id -ne $RepositoryId -or $definition.process.type -ne 2 -or
-        ($definition.process.yamlFilename -replace '\\', '/').TrimStart('/') -ne $YamlPath -or
+        ($definition.process.yamlFilename -replace '\\', '/').TrimStart('/') -notin @($YamlPath, $PreviousYamlPath) -or
         -not $definition.revision)
     {
         throw "Pipeline '$PipelineId' does not have the expected repository, YAML path, or definition revision. Its branch was not changed."
     }
     $branchRef = "refs/heads/$Branch"
-    if ($definition.repository.defaultBranch -ceq $branchRef) { return }
+    if ($definition.repository.defaultBranch -ceq $branchRef -and $definition.process.yamlFilename -ceq $YamlPath) { return }
     $definition.repository.defaultBranch = $branchRef
+    $definition.process.yamlFilename = $YamlPath
     $updated = Invoke-VSTeamRequest -Area build -Resource definitions -Id $PipelineId `
         -ProjectName $ProjectName -Version 7.1 -Method Put `
         -QueryString @{ secretsSourceDefinitionId = $PipelineId; secretsSourceDefinitionRevision = $definition.revision } `
         -Body ($definition | ConvertTo-Json -Depth 100 -Compress)
-    if ($updated.repository.defaultBranch -cne $branchRef)
+    if ($updated.repository.defaultBranch -cne $branchRef -or $updated.process.yamlFilename -cne $YamlPath -or
+        $updated.repository.id -ne $RepositoryId)
     {
         throw "Azure DevOps did not confirm default branch '$branchRef' for pipeline '$PipelineId'."
     }
@@ -163,7 +167,7 @@ if ($PipelineBranch -and $checkoutBranch -cne $PipelineBranch)
 $PipelineBranch = [string]$checkoutBranch
 if ($secretBackend -eq 'Kdbx')
 {
-    $artifactIssues = @(Get-M365DscKdbxPipelineArtifactIssues -SourceRoot $sourceRepositoryRoot)
+    $artifactIssues = @(Get-M365DscPipelineCredentialAssetIssues -SourceRoot $sourceRepositoryRoot)
     if ($artifactIssues.Count) { throw ($artifactIssues -join ' ') }
 }
 
@@ -353,165 +357,35 @@ foreach ($environment in $environments)
 # ------------------------------------------------------------------
 #        Configuring environment-driven pipelines and pool defaults
 # ------------------------------------------------------------------
-Write-Host 'Changing build pipelines to use only the configured environments' -ForegroundColor Yellow
-
-if ($secretBackend -eq 'KeyVault')
+Write-Host 'Configuring shared pipelines and credential initialization.' -ForegroundColor Yellow
+Sync-M365DscPipelinePublicConfiguration -SourceRoot $sourceRepositoryRoot -TargetRoot $PipelineRepositoryPath
+$azureConfiguration = Get-Content -LiteralPath (Join-Path $sourceRepositoryRoot 'source\Global\Azure.yml') -Raw |
+    ConvertFrom-Yaml -Ordered -ErrorAction Stop
+$environments = @($azureConfiguration.Environments.Keys | ForEach-Object { [string]$_ })
+$tenantNames = @($environments | ForEach-Object { [string]$azureConfiguration.Environments[$_].AzTenantName } |
+    Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRepositoryRoot -TargetRoot $PipelineRepositoryPath -Branch $PipelineBranch
+$delivery = if ($secretBackend -eq 'Kdbx') { 'AzureDevOps' } else { 'KeyVault' }
+Set-M365DscPipelineConfiguration -RepositoryPath $PipelineRepositoryPath -EnvironmentName $environments `
+    -PoolName $datum.Global.ProjectSettings.AgentPoolName -CredentialDelivery $delivery -TenantName $tenantNames
+$changedFiles = @(git -C $PipelineRepositoryPath diff --name-only | Where-Object {
+    $_ -match '^pipelines/(?:[^/]+/)*[^/]+\.yml$' -or $_ -in 'source/Global/Azure.yml','source/Global/ProjectSettings.yml'
+})
+if ($LASTEXITCODE -ne 0) { throw 'Could not inspect configured pipeline YAML.' }
+$newPublicFiles = @(git -C $PipelineRepositoryPath ls-files --others --exclude-standard -- `
+    'source/Global/Azure.yml' 'source/Global/ProjectSettings.yml')
+if ($LASTEXITCODE -ne 0) { throw 'Could not inspect new public configuration files.' }
+$changedFiles = @(@($changedFiles) + $newPublicFiles | Select-Object -Unique)
+if ($changedFiles.Count)
 {
-    $azureConfigurationPath = Join-Path -Path $sourceRepositoryRoot -ChildPath 'source\Global\Azure.yml'
-    $azureConfiguration = Get-Content -Path $azureConfigurationPath -Raw | ConvertFrom-Yaml -Ordered -ErrorAction Stop
-    $environments = @($azureConfiguration.Environments.Keys | ForEach-Object { [string]$_ })
-    if (-not $environments)
-    {
-        throw "No environments were found in 'source\Global\Azure.yml'. Configure at least one environment before updating pipelines."
-    }
-
-    # deltaReport uses windows-latest and has no poolName parameter to adapt.
-    $pipelinesToAdapt = 'build.yml', 'export.yml', 'pull.yml', 'push.yml', 'reapply.yml', 'test.yml'
-    $pipelinesToAdapt = @(
-        Get-ChildItem -LiteralPath (Join-Path $PipelineRepositoryPath 'pipelines') -File | Where-Object Name -In $pipelinesToAdapt
-        Get-Item -LiteralPath (Join-Path $PipelineRepositoryPath 'pipelines\Troubleshooting\winrmDiagnostics.yml') -ErrorAction Stop
-    )
-
-    Write-Host "Known environments: $($environments -join ', ')"
-    Write-Host 'Pipelines to adapt:'
-    $pipelinesToAdapt | ForEach-Object { Write-Host "  - $($_.Name)" }
-    Write-Host ''
-
-    foreach ($pipeline in $pipelinesToAdapt)
-    {
-        $pipelineChanged = $false
-        Write-Host "Adapting pipeline $($pipeline.FullName)"
-        $pipelineYaml = Get-Content $pipeline.FullName -Raw | ConvertFrom-Yaml -Ordered
-        $buildEnvironmentsParameter = @($pipelineYaml.parameters | Where-Object Name -EQ buildEnvironments)
-        if ($buildEnvironmentsParameter.Count -gt 1)
-        {
-            throw "Pipeline '$($pipeline.Name)' has more than one 'buildEnvironments' parameter."
-        }
-
-        if ($buildEnvironmentsParameter.Count -eq 1)
-        {
-            [void]$pipelineYaml.parameters.Remove($buildEnvironmentsParameter[0])
-            $pipelineChanged = $true
-        }
-
-        Write-Host "  Setting agent pool name to '$($datum.Global.ProjectSettings.AgentPoolName)' in pipeline '$($pipeline.Name)'."
-        if (($pipelineYaml.parameters | Where-Object name -EQ poolName).default -ne $datum.Global.ProjectSettings.AgentPoolName)
-        {
-            Write-Host "  Setting agent pool name to '$($datum.Global.ProjectSettings.AgentPoolName)' in pipeline '$($pipeline.Name)'."
-            ($pipelineYaml.parameters | Where-Object name -EQ poolName).default = $datum.Global.ProjectSettings.AgentPoolName
-            $pipelineChanged = $true
-        }
-        else
-        {
-            Write-Host "  Agent pool name is already set to '$($datum.Global.ProjectSettings.AgentPoolName)' in pipeline '$($pipeline.Name)'."
-        }
-
-        $configuredBuildEnvironments = [System.Collections.Generic.List[object]]::new()
-        for ($environmentIndex = 0; $environmentIndex -lt $environments.Count; $environmentIndex++)
-        {
-            $environmentDefinition = [ordered]@{
-                Name = [string]$environments[$environmentIndex]
-            }
-            if ($pipeline.Name -in @('build.yml', 'push.yml', 'reapply.yml') -and $environmentIndex -gt 0)
-            {
-                $environmentDefinition.DependsOn = [string]$environments[$environmentIndex - 1]
-            }
-
-            $configuredBuildEnvironments.Add($environmentDefinition)
-        }
-
-        $templateCallsUpdated = 0
-        $usesDynamicEnvironmentMatrix = @($pipelineYaml.stages | Where-Object {
-                $_.template -eq 'environmentMatrixTemplate.yml' -or
-                $_.template -match '[\\/]environmentMatrixTemplate\.yml$'
-            }).Count -gt 0
-
-        foreach ($stage in $pipelineYaml.stages)
-        {
-            if ($stage.parameters -and $stage.parameters.Contains('buildEnvironments'))
-            {
-                $templateCallsUpdated++
-
-                $currentBuildEnvironments = @($stage.parameters.buildEnvironments)
-                $environmentDefinitionsMatch = $currentBuildEnvironments.Count -eq $configuredBuildEnvironments.Count
-                for ($environmentIndex = 0; $environmentDefinitionsMatch -and $environmentIndex -lt $configuredBuildEnvironments.Count; $environmentIndex++)
-                {
-                    if ([string]$currentBuildEnvironments[$environmentIndex].Name -cne $configuredBuildEnvironments[$environmentIndex].Name -or
-                        [string]$currentBuildEnvironments[$environmentIndex].DependsOn -cne [string]$configuredBuildEnvironments[$environmentIndex].DependsOn)
-                    {
-                        $environmentDefinitionsMatch = $false
-                    }
-                }
-
-                if (-not $environmentDefinitionsMatch)
-                {
-                    $stage.parameters.buildEnvironments = $configuredBuildEnvironments
-                    $pipelineChanged = $true
-                }
-            }
-        }
-        if ($templateCallsUpdated -eq 0 -and -not $usesDynamicEnvironmentMatrix)
-        {
-            throw "Pipeline '$($pipeline.Name)' has neither a dynamic environment matrix template nor a stage template that accepts 'buildEnvironments'."
-        }
-
-        if ($usesDynamicEnvironmentMatrix)
-        {
-            Write-Host "  Environment matrix in '$($pipeline.Name)' uses the pipeline environment parameters synchronized from 'source\Global\Azure.yml'."
-        }
-
-        if ($templateCallsUpdated -gt 0)
-        {
-            Write-Host "  Set $templateCallsUpdated stage template(s) to configured environments: $($environments -join ', ')."
-        }
-
-        if ($pipelineChanged)
-        {
-            Write-Host "  Saving changes to pipeline '$($pipeline.Name)'."
-            $pipelineYaml | ConvertTo-Yaml | Out-File -FilePath $pipeline.FullName
-        }
-    }
-
-    $repositoryRoot = $PipelineRepositoryPath
-
-    # 'git diff' reports paths relative to the repository root, so git must run there as well
-    $changedFiles = git -C $repositoryRoot diff --name-only | Where-Object { $_ -match '^pipelines/(?:[^/]+/)*[^/]+\.yml$' }
-    if ($changedFiles.Count -gt 0)
-    {
-        Write-Host 'Committing changes to pipelines.'
-        foreach ($changedFile in $changedFiles)
-        {
-            git -C $repositoryRoot add $changedFile
-            if ($LASTEXITCODE -ne 0)
-            {
-                throw "Failed to stage pipeline file '$changedFile'."
-            }
-        }
-
-        git -C $repositoryRoot commit --only -m 'Updated pipelines to use only the configured environments' -- $changedFiles | Out-Null
-        if ($LASTEXITCODE -ne 0)
-        {
-            throw 'Failed to commit pipeline changes.'
-        }
-
-        git -C $repositoryRoot push --no-force origin "HEAD:refs/heads/$PipelineBranch"
-        if ($LASTEXITCODE -ne 0)
-        {
-            throw 'Failed to push pipeline changes. The commit remains local; synchronize the branch before rerunning this script.'
-        }
-    }
-    else
-    {
-        Write-Host 'No changes to commit, no pipeline was changed.'
-    }
-
+    git -C $PipelineRepositoryPath add -- $changedFiles
+    if ($LASTEXITCODE -ne 0) { throw 'Could not stage configured pipeline YAML.' }
+    git -C $PipelineRepositoryPath commit --only -m 'Configure shared pipelines and native or Key Vault credential initialization' `
+        -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>' -- $changedFiles | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not commit configured pipeline YAML.' }
 }
-
-if ($secretBackend -eq 'Kdbx')
-{
-    Sync-M365DscKdbxPipelineArtifacts -SourceRoot $sourceRepositoryRoot `
-        -TargetRoot $PipelineRepositoryPath -Branch $PipelineBranch
-}
+git -C $PipelineRepositoryPath push --no-force origin "HEAD:refs/heads/$PipelineBranch"
+if ($LASTEXITCODE -ne 0) { throw 'Could not push configured pipelines. The commit remains local; synchronize the branch and retry.' }
 
 # ----------------------------------------------------------
 #                  Creating pipelines
@@ -525,8 +399,7 @@ $repo = Get-VSTeamGitRepository -Name $repositoryName -ProjectName $datum.Global
 foreach ($pipelineName in $pipelineNames)
 {
     $displayName = if ($pipelineName -eq 'winrmDiagnostics') { 'M365DSC WinRM Diagnostics' } else { "M365DSC $pipelineName" }
-    $pipelinePath = if ($secretBackend -eq 'Kdbx') { "pipelines/Kdbx/$pipelineName.yml" }
-    elseif ($pipelineName -eq 'winrmDiagnostics') { 'pipelines/Troubleshooting/winrmDiagnostics.yml' }
+    $pipelinePath = if ($pipelineName -eq 'winrmDiagnostics') { 'pipelines/Troubleshooting/winrmDiagnostics.yml' }
     else { "pipelines/$pipelineName.yml" }
     $existingPipeline = @(Invoke-VSTeamRequest -Area pipelines -Version 7.1 -Method Get -ProjectName $datum.Global.ProjectSettings.ProjectName |
             Select-Object -ExpandProperty value | Where-Object { $_.name -eq $displayName })
@@ -534,14 +407,15 @@ foreach ($pipelineName in $pipelineNames)
     if ($existingPipeline.Count -eq 1)
     {
         $definition = Invoke-VSTeamRequest -Area pipelines -Id $existingPipeline[0].id -Version 7.1 -Method Get -ProjectName $datum.Global.ProjectSettings.ProjectName
+        $previousPath = if ($secretBackend -eq 'Kdbx') { "pipelines/Kdbx/$pipelineName.yml" } else { $null }
         if (-not $definition.configuration.path -or
-            ($definition.configuration.path -replace '\\', '/').TrimStart('/') -ne $pipelinePath)
+            ($definition.configuration.path -replace '\\', '/').TrimStart('/') -notin @($pipelinePath, $previousPath))
         {
             throw "Pipeline '$displayName' belongs to a different backend or YAML path. Use a separate Azure DevOps project; no existing pipeline credentials will be switched automatically."
         }
         Set-AzureDevOpsPipelineDefaultBranch -PipelineId $existingPipeline[0].id `
             -ProjectName $datum.Global.ProjectSettings.ProjectName -RepositoryId $repo.Id `
-            -YamlPath $pipelinePath -Branch $PipelineBranch
+            -YamlPath $pipelinePath -Branch $PipelineBranch -PreviousYamlPath $previousPath
         Write-Host "Pipeline '$displayName' already exists in project '$($datum.Global.ProjectSettings.ProjectName)'."
         continue
     }

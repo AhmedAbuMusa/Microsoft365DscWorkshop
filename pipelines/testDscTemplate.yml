@@ -6,8 +6,19 @@ parameters:
   default: false
 - name: dependsOnStage
   type: string
-  default: ''
-
+  default: ""
+- name: credentialDelivery
+  type: string
+  default: KeyVault
+  values:
+  - KeyVault
+  - AzureDevOps
+- name: environments
+  type: object
+  default:
+  - Dev
+  - Test
+  - Prod
 stages:
 - stage: TestConfiguration
   displayName: Test DSC configuration
@@ -16,48 +27,48 @@ stages:
   - ${{ if ne(parameters.dependsOnStage, '') }}:
     - ${{ parameters.dependsOnStage }}
   jobs:
-  - job: TestConfiguration
-    displayName: Test $(BuildEnvironment)
-    strategy:
-      matrix: $[ stageDependencies.GenerateBuildEnvironmentMatrix.CreateBuildEnvironmentMatrix.outputs['setMatrix.buildEnvironmentMatrix'] ]
-    pool:
-      name: ${{ parameters.poolName }}
-      demands:
-      - buildEnvironment -equals $(BuildEnvironment)
-    steps:
-    - download: None
-
-    - ${{ if parameters.validateDeployment }}:
-      - task: DownloadPipelineArtifact@2
-        name: downloadMof
-        displayName: Download compiled MOF for $(BuildEnvironment)
-        inputs:
-          buildType: current
-          artifactName: MOF_$(BuildEnvironment)
-          targetPath: '$(System.DefaultWorkingDirectory)\output\MOF'
-
-    - task: PowerShell@2
-      name: displayEnvVariables2
-      displayName: Display Environment Variables
-      inputs:
-        targetType: inline
-        script: |
-          dir -Path env: | Format-Table -Property Name, Value -AutoSize | Out-String | Write-Host
-
-    - ${{ if parameters.validateDeployment }}:
-      - task: PowerShell@2
-        name: testConfiguration
-        displayName: Validating Deployment of DSC Configuration
-        inputs:
-          filePath: ./build.ps1
-          arguments: -Tasks testDeploymentDscConfiguration
-          pwsh: false
-
-    - ${{ else }}:
-      - task: PowerShell@2
-        name: testConfiguration
-        displayName: Validating Deployment of DSC Configuration
-        inputs:
-          filePath: ./build.ps1
-          arguments: -Tasks testConfiguration
-          pwsh: false
+  - ${{ each environment in parameters.environments }}:
+    - job: TestConfiguration_${{ environment }}
+      displayName: Test $(BuildEnvironment)
+      pool:
+        name: ${{ parameters.poolName }}
+        demands:
+        - buildEnvironment -equals $(BuildEnvironment)
+      steps:
+      - template: credentialInitTemplate.yml
+        parameters:
+          environmentName: ${{ environment }}
+          credentialDelivery: ${{ parameters.credentialDelivery }}
+          exportCertificate: false
+      - download: None
+      - ${{ if parameters.validateDeployment }}:
+        - task: DownloadPipelineArtifact@2
+          name: downloadMof
+          displayName: Download compiled MOF for $(BuildEnvironment)
+          inputs:
+            buildType: current
+            artifactName: MOF_$(BuildEnvironment)
+            targetPath: $(System.DefaultWorkingDirectory)\output\MOF
+      - ${{ if parameters.validateDeployment }}:
+        - task: PowerShell@2
+          name: testConfiguration
+          displayName: Validating Deployment of DSC Configuration
+          inputs:
+            filePath: ./build.ps1
+            arguments: -Tasks testDeploymentDscConfiguration
+            pwsh: false
+      - ${{ else }}:
+        - task: PowerShell@2
+          name: testConfiguration
+          displayName: Validating Deployment of DSC Configuration
+          inputs:
+            filePath: ./build.ps1
+            arguments: -Tasks testConfiguration
+            pwsh: false
+      variables:
+      - ${{ if eq(parameters.credentialDelivery, 'AzureDevOps') }}:
+        - group: M365DSC-${{ environment }}-Secrets
+      - name: M365DSC_CREDENTIAL_DELIVERY
+        value: ${{ parameters.credentialDelivery }}
+      - name: BuildEnvironment
+        value: ${{ environment }}

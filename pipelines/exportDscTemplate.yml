@@ -1,67 +1,80 @@
 parameters:
-  - name: poolName
-    type: string
-
+- name: poolName
+  type: string
+- name: credentialDelivery
+  type: string
+  default: KeyVault
+  values:
+  - KeyVault
+  - AzureDevOps
+- name: environments
+  type: object
+  default:
+  - Dev
+  - Test
+  - Prod
 stages:
-  - stage: Export
-    displayName: Export tenant configuration
-    dependsOn: GenerateBuildEnvironmentMatrix
-    jobs:
-      - job: Export
-        displayName: Export of $(BuildEnvironment)
-        strategy:
-          matrix: $[ stageDependencies.GenerateBuildEnvironmentMatrix.CreateBuildEnvironmentMatrix.outputs['setMatrix.buildEnvironmentMatrix'] ]
-        pool:
-          name: ${{ parameters.poolName }}
-          demands:
-            - buildEnvironment -equals $(BuildEnvironment)
-        steps:
-          - task: PowerShell@2
-            name: displayEnvVariables
-            displayName: Display Environment Variables
-            inputs:
-              targetType: inline
-              pwsh: true
-              script: |
-                dir -Path env: | Format-Table -Property Name, Value -AutoSize | Out-String | Write-Host
-
-          - task: PowerShell@2
-            name: InitializeModuleFolder
-            displayName: Initialize Program Files Modules
-            inputs:
-              pwsh: true
-              filePath: ./build.ps1
-              arguments: -ResolveDependency -Tasks InitializeModuleFolder
-
-          - task: PowerShell@2
-            name: runtimePreflight
-            displayName: Verify PowerShell and export modules
-            inputs:
-              pwsh: true
-              filePath: ./pipelines/scripts/TestBuildRuntime.ps1
-              arguments: -IncludeExchangeOnlineManagement
-
-          - task: PowerShell@2
-            name: ExportTenantConfig
-            displayName: Export Tenant Configuration
-            inputs:
-              pwsh: true
-              filePath: ./build.ps1
-              arguments: -Tasks export
-
-          - task: PowerShell@2
-            name: ConvertTenantConfig
-            displayName: Convert Exported Tenant Configuration
-            inputs:
-              pwsh: true
-              filePath: ./build.ps1
-              arguments: -Tasks exportConvert
-            continueOnError: true
-
-          - task: PublishPipelineArtifact@1
-            displayName: Publish Exported Data
-            inputs:
-              targetPath: "$(buildFolderName)/Export"
-              artifact: TenantConfig-$(BuildEnvironment)
-              publishLocation: pipeline
-              parallel: true
+- stage: Export
+  displayName: Export tenant configuration
+  dependsOn: GenerateBuildEnvironmentMatrix
+  jobs:
+  - ${{ each environment in parameters.environments }}:
+    - job: Export_${{ environment }}
+      displayName: Export of $(BuildEnvironment)
+      pool:
+        name: ${{ parameters.poolName }}
+        demands:
+        - buildEnvironment -equals $(BuildEnvironment)
+      steps:
+      - template: credentialInitTemplate.yml
+        parameters:
+          environmentName: ${{ environment }}
+          credentialDelivery: ${{ parameters.credentialDelivery }}
+          exportCertificate: true
+      - task: PowerShell@2
+        name: InitializeModuleFolder
+        displayName: Initialize Program Files Modules
+        inputs:
+          pwsh: true
+          filePath: ./build.ps1
+          arguments: -ResolveDependency -Tasks InitializeModuleFolder
+      - task: PowerShell@2
+        name: runtimePreflight
+        displayName: Verify PowerShell and export modules
+        inputs:
+          pwsh: true
+          filePath: ./pipelines/scripts/TestBuildRuntime.ps1
+          arguments: -IncludeExchangeOnlineManagement
+      - task: PowerShell@2
+        name: ExportTenantConfig
+        displayName: Export Tenant Configuration
+        inputs:
+          pwsh: true
+          filePath: ./build.ps1
+          arguments: -Tasks export
+        env:
+          ${{ if eq(parameters.credentialDelivery, 'AzureDevOps') }}:
+            M365DSC_EXPORT_PFX_PATH: $(pipelineExportCertificate.secureFilePath)
+            M365DSC_EXPORT_PFX_PASSWORD: $(M365DSC_EXPORT_PFX_PASSWORD)
+      - task: PowerShell@2
+        name: ConvertTenantConfig
+        displayName: Convert Exported Tenant Configuration
+        inputs:
+          pwsh: true
+          filePath: ./build.ps1
+          arguments: -Tasks exportConvert
+        continueOnError: true
+      - task: PublishPipelineArtifact@1
+        displayName: Publish Exported Data
+        inputs:
+          targetPath: $(buildFolderName)/Export
+          artifact: TenantConfig-$(BuildEnvironment)
+          publishLocation: pipeline
+          parallel: true
+      variables:
+      - ${{ if eq(parameters.credentialDelivery, 'AzureDevOps') }}:
+        - group: M365DSC-${{ environment }}-Secrets
+      - name: M365DSC_CREDENTIAL_DELIVERY
+        value: ${{ parameters.credentialDelivery }}
+      - name: BuildEnvironment
+        value: ${{ environment }}

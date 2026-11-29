@@ -17,6 +17,7 @@ variables:
   testResultFolderName: testResults
   defaultBranch: main
   Agent.Source.Git.ShallowFetchDepth: 0
+  M365DSC_CREDENTIAL_DELIVERY: KeyVault
 parameters:
 - name: poolName
   type: string
@@ -24,12 +25,13 @@ parameters:
 - name: environments
   displayName: Environments
   type: stringList
-  default:
-    - Dev
-    - Test
   values:
-    - Dev
-    - Test
+  - Dev
+  - Test
+  - Prod
+  default:
+  - Dev
+  - Test
 stages:
 - template: environmentMatrixTemplate.yml
   parameters:
@@ -37,11 +39,17 @@ stages:
 - template: buildTemplate.yml
   parameters:
     poolName: ${{ parameters.poolName }}
+    environments: ${{ parameters.environments }}
+    credentialDelivery: ${{ variables.M365DSC_CREDENTIAL_DELIVERY }}
 - template: startDscTemplate.yml
   parameters:
     poolName: ${{ parameters.poolName }}
+    environments: ${{ parameters.environments }}
+    credentialDelivery: ${{ variables.M365DSC_CREDENTIAL_DELIVERY }}
 - template: testDscTemplate.yml
   parameters:
     poolName: ${{ parameters.poolName }}
     validateDeployment: true
     dependsOnStage: StartConfiguration
+    environments: ${{ parameters.environments }}
+    credentialDelivery: ${{ variables.M365DSC_CREDENTIAL_DELIVERY }}

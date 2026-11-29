@@ -1,7 +1,18 @@
 parameters:
 - name: poolName
   type: string
-
+- name: credentialDelivery
+  type: string
+  default: KeyVault
+  values:
+  - KeyVault
+  - AzureDevOps
+- name: environments
+  type: object
+  default:
+  - Dev
+  - Test
+  - Prod
 stages:
 - stage: StartConfiguration
   displayName: Start DSC configuration
@@ -9,45 +20,45 @@ stages:
   - GenerateBuildEnvironmentMatrix
   - Build
   jobs:
-  - job: StartConfiguration
-    displayName: Deploy to $(BuildEnvironment)
-    strategy:
-      matrix: $[ stageDependencies.GenerateBuildEnvironmentMatrix.CreateBuildEnvironmentMatrix.outputs['setMatrix.buildEnvironmentMatrix'] ]
-    pool:
-      name: ${{ parameters.poolName }}
-      demands:
-      - buildEnvironment -equals $(BuildEnvironment)
-    steps:
-    - download: None
-
-    - task: DownloadPipelineArtifact@2
-      name: downloadMof
-      displayName: Download compiled MOF for $(BuildEnvironment)
-      inputs:
-        buildType: current
-        artifactName: MOF_$(BuildEnvironment)
-        targetPath: '$(System.DefaultWorkingDirectory)\output\MOF'
-
-    - task: PowerShell@2
-      name: displayEnvVariables2
-      displayName: Display Environment Variables
-      inputs:
-        targetType: inline
-        script: |
-          dir -Path env: | Format-Table -Property Name, Value -AutoSize | Out-String | Write-Host
-
-    - task: PowerShell@2
-      name: initializeModules
-      displayName: Initialize patched DSC modules
-      inputs:
-        filePath: ./build.ps1
-        arguments: -ResolveDependency -Tasks InitializeModuleFolder
-        pwsh: true
-
-    - task: PowerShell@2
-      name: deploy
-      displayName: Deploy DSC Configuration
-      inputs:
-        filePath: ./build.ps1
-        arguments: -Tasks startConfiguration
-        pwsh: false
+  - ${{ each environment in parameters.environments }}:
+    - job: StartConfiguration_${{ environment }}
+      displayName: Deploy to $(BuildEnvironment)
+      pool:
+        name: ${{ parameters.poolName }}
+        demands:
+        - buildEnvironment -equals $(BuildEnvironment)
+      steps:
+      - template: credentialInitTemplate.yml
+        parameters:
+          environmentName: ${{ environment }}
+          credentialDelivery: ${{ parameters.credentialDelivery }}
+          exportCertificate: false
+      - download: None
+      - task: DownloadPipelineArtifact@2
+        name: downloadMof
+        displayName: Download compiled MOF for $(BuildEnvironment)
+        inputs:
+          buildType: current
+          artifactName: MOF_$(BuildEnvironment)
+          targetPath: $(System.DefaultWorkingDirectory)\output\MOF
+      - task: PowerShell@2
+        name: initializeModules
+        displayName: Initialize patched DSC modules
+        inputs:
+          filePath: ./build.ps1
+          arguments: -ResolveDependency -Tasks InitializeModuleFolder
+          pwsh: true
+      - task: PowerShell@2
+        name: deploy
+        displayName: Deploy DSC Configuration
+        inputs:
+          filePath: ./build.ps1
+          arguments: -Tasks startConfiguration
+          pwsh: false
+      variables:
+      - ${{ if eq(parameters.credentialDelivery, 'AzureDevOps') }}:
+        - group: M365DSC-${{ environment }}-Secrets
+      - name: M365DSC_CREDENTIAL_DELIVERY
+        value: ${{ parameters.credentialDelivery }}
+      - name: BuildEnvironment
+        value: ${{ environment }}

@@ -1,0 +1,302 @@
+BeforeAll {
+    Import-Module powershell-yaml -ErrorAction Stop
+    . "$PSScriptRoot\..\..\lab\Azure\PipelineConfiguration.ps1"
+}
+
+Describe 'Shared pipeline credential configuration' {
+    BeforeEach {
+        $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $pipelines = Join-Path $root 'pipelines'
+        New-Item -ItemType Directory -Path $pipelines -Force | Out-Null
+        Copy-Item -LiteralPath "$PSScriptRoot\..\..\pipelines\buildTemplate.yml" -Destination $pipelines
+        foreach ($name in 'build', 'export', 'push', 'reapply', 'test', 'deltaReport')
+        {
+            @'
+trigger: none
+parameters:
+- name: poolName
+  type: string
+  default: OriginalPool
+- name: environments
+  type: stringList
+  values: [Dev, Test]
+  default: [Dev]
+variables:
+  unrelated: preserved
+stages:
+- template: buildTemplate.yml
+  parameters:
+    poolName: ${{ parameters.poolName }}
+'@ | Set-Content -LiteralPath (Join-Path $pipelines "$name.yml")
+        }
+    }
+
+    It 'Uses configured choices and a literal pool without adding production to the default selection' {
+        Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test,Prod -PoolName ConfiguredPool -CredentialDelivery AzureDevOps
+        $yaml = Get-Content -LiteralPath (Join-Path $pipelines 'build.yml') -Raw | ConvertFrom-Yaml -Ordered
+        $parameter = @($yaml.parameters | Where-Object name -EQ environments)[0]
+        $parameter.values | Should -Be @('Dev','Test','Prod')
+        $parameter.default | Should -Be @('Dev')
+        ($yaml.parameters | Where-Object name -EQ poolName).default | Should -Be ConfiguredPool
+        $yaml.variables.unrelated | Should -Be preserved
+        $yaml.variables.M365DSC_CREDENTIAL_DELIVERY | Should -Be AzureDevOps
+        @($parameter.Keys)[0] | Should -Be name
+    }
+
+    It 'Keeps one workflow with scoped groups and conditionally initialized certificates for either delivery mode' {
+        Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test -PoolName Pool -CredentialDelivery KeyVault
+        $yaml = Get-Content -LiteralPath (Join-Path $pipelines 'buildTemplate.yml') -Raw | ConvertFrom-Yaml -Ordered
+        $job = $yaml.stages[0].jobs[0]['${{ each environment in parameters.environments }}'][0]
+        $job.steps[0].template | Should -Be credentialInitTemplate.yml
+        $job.steps[0].parameters.environmentName | Should -Be '${{ environment }}'
+        @($job.steps[0].Keys)[0] | Should -Be template
+        $groups = $job.variables[0]['${{ if eq(parameters.credentialDelivery, ''AzureDevOps'') }}']
+        $groups[0].group | Should -Be 'M365DSC-${{ environment }}-Secrets'
+        @($job.steps | Where-Object { $_.name -like 'displayEnvVariables*' }) | Should -HaveCount 0
+        ($job.steps | Where-Object name -EQ build).inputs.script | Should -Match '-Tasks build'
+        $job.pool.demands | Should -Contain 'buildEnvironment -equals $(BuildEnvironment)'
+    }
+
+    It 'Preserves legacy stage and deployment dependencies while excluding unselected predecessors' {
+        @'
+parameters:
+- name: poolName
+  type: string
+- name: buildEnvironments
+  type: object
+stages:
+- ${{ each buildEnvironment in parameters.buildEnvironments }}:
+  - stage: Deploy${{ buildEnvironment.Name }}
+    dependsOn:
+    - Build${{ buildEnvironment.Name }}
+    - ${{ if buildEnvironment.DependsOn }}:
+      - Test${{ buildEnvironment.DependsOn }}
+    jobs:
+    - deployment: ${{ buildEnvironment.Name }}
+      environment: ${{ buildEnvironment.Name }}
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - task: PowerShell@2
+              inputs:
+                arguments: -Tasks startConfiguration
+'@ | Set-Content -LiteralPath (Join-Path $pipelines 'buildTemplate.yml')
+        Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test,Prod -PoolName Pool -CredentialDelivery AzureDevOps
+        $yaml = Get-Content -LiteralPath (Join-Path $pipelines 'buildTemplate.yml') -Raw | ConvertFrom-Yaml -Ordered
+        $stage = $yaml.stages[0]['${{ each buildEnvironment in parameters.buildEnvironments }}'][0][
+            '${{ if containsValue(parameters.environments, buildEnvironment.Name) }}'][0]
+        $stage.stage | Should -Be 'Deploy${{ buildEnvironment.Name }}'
+        $stage.dependsOn[0] | Should -Be 'Build${{ buildEnvironment.Name }}'
+        @($stage.dependsOn[1].Keys)[0] | Should -Be '${{ if and(buildEnvironment.DependsOn, containsValue(parameters.environments, buildEnvironment.DependsOn)) }}'
+        $stage.jobs[0].environment | Should -Be '${{ buildEnvironment.Name }}'
+        $stage.jobs[0].strategy.runOnce.deploy.steps[0].template | Should -Be credentialInitTemplate.yml
+        $stage.jobs[0].strategy.runOnce.deploy.steps[0].parameters.environmentName |
+            Should -Be '${{ buildEnvironment.Name }}'
+    }
+
+    It 'Repairs existing credential calls and resolves export certificate names at compile time' {
+        $template = Get-Content "$PSScriptRoot\..\..\pipelines\credentialInitTemplate.yml" -Raw | ConvertFrom-Yaml
+        $download = $template.steps[0].Values[0][0]
+        $download.inputs.secureFile |
+            Should -BeExactly '${{ format(''M365DSC-{0}-Secrets.Export.pfx'', parameters.environmentName) }}'
+        $legacyCall = [ordered]@{
+            steps = @([ordered]@{
+                template = 'credentialInitTemplate.yml'
+                parameters = @{ credentialDelivery = '${{ parameters.credentialDelivery }}'; exportCertificate = $true }
+            })
+        }
+        Set-M365DscPipelineCredentialNodes -Node $legacyCall -EnvironmentExpression '${{ buildEnvironment.Name }}'
+        $legacyCall.steps | Should -HaveCount 1
+        $legacyCall.steps[0].parameters.environmentName | Should -Be '${{ buildEnvironment.Name }}'
+        $legacyCall.steps[0].parameters.exportCertificate | Should -BeTrue
+    }
+
+    It 'Is idempotent and refuses invalid environment aliases before modifying YAML' {
+        Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test -PoolName Pool -CredentialDelivery AzureDevOps
+        $before = Get-Content -LiteralPath (Join-Path $pipelines 'buildTemplate.yml') -Raw
+        Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test -PoolName Pool -CredentialDelivery AzureDevOps
+        Get-Content -LiteralPath (Join-Path $pipelines 'buildTemplate.yml') -Raw | Should -BeExactly $before
+        { Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName '../Prod' -PoolName Pool -CredentialDelivery AzureDevOps } |
+            Should -Throw '*valid environment alias*'
+    }
+}
+
+Describe 'Azure DevOps pipeline YAML preview' {
+    BeforeAll {
+        function New-DatumStructure { param($DefinitionFile) }
+        function Get-M365DscProjectSecrets { param($Datum, $CredentialType) }
+        function Set-VSTeamAccount { param($Account, $PersonalAccessToken) }
+        function Invoke-VSTeamRequest { param($Area, $Id, $Version, $ProjectName, $Method, $ContentType, $Body) }
+        $previewScript = "$PSScriptRoot\..\..\lab\Azure\21 Test Pipeline YAML.ps1"
+    }
+    BeforeEach {
+        $global:M365DscTestPreviews = [System.Collections.Generic.List[object]]::new()
+        Mock Import-Module {}
+        Mock New-DatumStructure { @{ Global = @{ ProjectSettings = @{ OrganizationName='Synthetic'; ProjectName='Workshop'; PersonalAccessToken='synthetic-pat' } } } }
+        Mock Get-M365DscProjectSecrets {}
+        Mock Set-VSTeamAccount {}
+        Mock Invoke-VSTeamRequest {
+            if ($Method -eq 'Get')
+            {
+                @{ value = @(foreach ($name in 'build','export','push','reapply','test','deltaReport') { @{ id=($name.Length + 1); name="M365DSC $name" } }) }
+            }
+            else
+            {
+                $Id | Should -Match '^\d+/preview$'
+                $ContentType | Should -BeExactly 'application/json'
+                $parsed = $Body | ConvertFrom-Json -AsHashtable
+                foreach ($value in $parsed.templateParameters.Values)
+                {
+                    $value | Should -BeOfType string
+                    $decoded = ConvertFrom-Json -InputObject $value -NoEnumerate
+                    Should -ActualValue $decoded -BeOfType array
+                }
+                $global:M365DscTestPreviews.Add($parsed)
+                @{ finalYaml = 'stages: []' }
+            }
+
+        }
+    }
+    AfterEach {
+        Remove-Variable M365DscTestPreviews -Scope Global -ErrorAction SilentlyContinue
+    }
+
+    It 'Requests actual service compilation on the selected branch for all and individual selections without queuing runs' {
+        & $previewScript -PipelineBranch feature/unified -EnvironmentName Dev,Prod
+        $global:M365DscTestPreviews | Should -HaveCount 16
+        foreach ($preview in $global:M365DscTestPreviews)
+        {
+            $preview.previewRun | Should -BeTrue
+            $preview.resources.repositories.self.refName | Should -Be refs/heads/feature/unified
+        }
+        @($global:M365DscTestPreviews | Where-Object { $_.templateParameters.environments -ceq '["Dev","Prod"]' }) | Should -HaveCount 5
+        @($global:M365DscTestPreviews | Where-Object { $_.templateParameters.environments -ceq '["Dev"]' }) | Should -HaveCount 5
+        @($global:M365DscTestPreviews | Where-Object { $_.templateParameters.environments -ceq '["Prod"]' }) | Should -HaveCount 5
+        @($global:M365DscTestPreviews | Where-Object { $_.templateParameters.Count -eq 0 }) | Should -HaveCount 1
+    }
+
+    It 'Does not report success if the service fails compilation or omits compiled YAML' {
+        Mock Invoke-VSTeamRequest { @{ error = 'invalid pipeline' } } -ParameterFilter { $Method -eq 'Post' }
+        { & $previewScript -PipelineBranch main -EnvironmentName Dev } | Should -Throw '*compiled YAML*'
+        Mock Invoke-VSTeamRequest { throw 'Synthetic YAML compile failure' } -ParameterFilter { $Method -eq 'Post' }
+        { & $previewScript -PipelineBranch main -EnvironmentName Dev } | Should -Throw '*Synthetic YAML compile failure*'
+    }
+}
+
+Describe 'Public pipeline configuration synchronization' {
+    BeforeEach {
+        $source = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $target = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $configurationDirectory = Join-Path $source 'source\Global'
+        New-Item -ItemType Directory -Path $configurationDirectory -Force | Out-Null
+        $settings = @{ PersonalAccessToken = '<from secret storage>'; BuildAgents = @{ Password = '<from secret storage>' } }
+        $azure = @{ Environments = @{ Dev = @{
+            AzTenantId = '01234567-89ab-cdef-0123-456789abcdef'
+            Identities = @(@{ ApplicationId = '22222222-2222-3333-4444-555555555555' })
+        } } }
+    }
+    It 'Copies current registered identifiers as public YAML without a metadata JSON resource' {
+        $settings | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'ProjectSettings.yml')
+        $azure | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'Azure.yml')
+        Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target
+        $copied = Get-Content (Join-Path $target 'source\Global\Azure.yml') -Raw | ConvertFrom-Yaml
+        $copied.Environments.Dev.Identities[0].ApplicationId | Should -Be $azure.Environments.Dev.Identities[0].ApplicationId
+        @(Get-ChildItem $target -Recurse -File) | Should -HaveCount 2
+    }
+    It 'Rejects plaintext <Field> before creating any target configuration' -ForEach @(
+        @{ Field = 'PAT' }, @{ Field = 'worker password' }, @{ Field = 'application secret' }
+    ) {
+        switch ($Field)
+        {
+            PAT { $settings.PersonalAccessToken = 'synthetic-plaintext' }
+            'worker password' { $settings.BuildAgents.Password = 'synthetic-plaintext' }
+            'application secret' { $azure.Environments.Dev.Identities[0].ApplicationSecret = 'synthetic-plaintext' }
+        }
+        $settings | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'ProjectSettings.yml')
+        $azure | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'Azure.yml')
+        { Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target } | Should -Throw '*must*'
+        Test-Path $target | Should -BeFalse
+    }
+}
+
+Describe 'Pipeline preview HTTP transport' {
+    BeforeAll {
+        Import-Module VSTeam -RequiredVersion 7.15.2 -ErrorAction Stop
+    }
+    BeforeEach {
+        $script:previousTeamPat = $env:TEAM_PAT
+        $script:previousTeamAccount = $env:TEAM_ACCT
+        $script:previousTeamToken = $env:TEAM_TOKEN
+        $script:previousTeamVersion = $env:TEAM_VERSION
+        $script:previousAccount = [vsteam_lib.Versions]::Account
+        $script:previousDefaults = $global:PSDefaultParameterValues
+        $env:TEAM_PAT = 'synthetic'
+        $global:PSDefaultParameterValues = @{ 'Invoke-VSTeamRequest:ContentType' = 'application/x-www-form-urlencoded' }
+        Mock _hasAccount -ModuleName VSTeam {}
+        Mock _getVSTeamAPIVersion -ModuleName VSTeam { 'VSTS' }
+        Mock Set-VSTeamAPIVersion -ModuleName VSTeam {}
+        Mock Clear-VSTeamDefaultProject -ModuleName VSTeam {}
+        Mock _invalidate -ModuleName VSTeam {}
+        Mock Invoke-RestMethod -ModuleName VSTeam {
+            param($Uri, $Method, $ContentType, $Body)
+            if ([string]$Uri -match '/_apis/projects\?')
+            {
+                return @{ count = 1; value = @(@{ id = '11111111-2222-3333-4444-555555555555'; name = 'Workshop'; state = 'wellFormed' }) }
+            }
+            $Uri | Should -BeExactly 'https://dev.azure.com/Synthetic/Workshop/_apis/pipelines/42/preview?api-version=7.1'
+            [string]$Method | Should -Be Post
+            $ContentType | Should -BeExactly application/json
+            $Body | Should -BeOfType string
+            $parsed = $Body | ConvertFrom-Json -AsHashtable
+            $parsed | Should -BeOfType hashtable
+            $parsed.previewRun | Should -BeTrue
+            $parsed.templateParameters.environments | Should -BeOfType string
+            $parsed.templateParameters.environments | Should -BeExactly '["Dev","Prod"]'
+            (ConvertFrom-Json -InputObject $parsed.templateParameters.environments -NoEnumerate) | Should -Be @('Dev', 'Prod')
+            $parsed.resources.repositories.self.refName | Should -Be refs/heads/feature/unified
+            @{ finalYaml = 'stages: []' }
+        }
+    }
+    AfterEach {
+        $env:TEAM_PAT = $script:previousTeamPat
+        $env:TEAM_ACCT = $script:previousTeamAccount
+        $env:TEAM_TOKEN = $script:previousTeamToken
+        $env:TEAM_VERSION = $script:previousTeamVersion
+        [vsteam_lib.Versions]::Account = $script:previousAccount
+        $global:PSDefaultParameterValues = $script:previousDefaults
+    }
+    It 'Sends a JSON object to the preview action through the installed VSTeam client despite conflicting defaults' {
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PSScriptRoot '..\..\lab\Azure\21 Test Pipeline YAML.ps1'), [ref]$tokens, [ref]$parseErrors)
+        $parseErrors | Should -BeNullOrEmpty
+        $request = $ast.Find({
+            param($node)
+            $node -is [Management.Automation.Language.CommandAst] -and
+            $node.GetCommandName() -eq 'Invoke-VSTeamRequest' -and
+            $node.Extent.Text -match '-Method Post'
+        }, $true)
+        $pipeline = @(@{ id = 42 })
+        $settings = @{ OrganizationName = 'Synthetic'; ProjectName = 'Workshop'; PersonalAccessToken = 'synthetic' }
+        $accountSetup = $ast.Find({
+            param($node)
+            $node -is [Management.Automation.Language.CommandAst] -and
+            $node.GetCommandName() -eq 'Set-VSTeamAccount'
+        }, $true)
+        $setupCommand = $accountSetup.Extent.Text -replace '^Set-VSTeamAccount', 'VSTeam\Set-VSTeamAccount'
+        & ([scriptblock]::Create($setupCommand))
+        $body = @{
+            previewRun = $true
+            templateParameters = @{ environments = ConvertTo-Json -InputObject @('Dev', 'Prod') -Compress }
+            resources = @{ repositories = @{ self = @{ refName = 'refs/heads/feature/unified' } } }
+        } | ConvertTo-Json -Depth 10 -Compress
+        $command = $request.Extent.Text -replace '^Invoke-VSTeamRequest', 'VSTeam\Invoke-VSTeamRequest'
+
+        $preview = & ([scriptblock]::Create($command))
+
+        $preview.finalYaml | Should -BeExactly 'stages: []'
+        Should -Invoke Invoke-RestMethod -ModuleName VSTeam -Times 1 -Exactly -ParameterFilter { [string]$Method -eq 'Post' }
+    }
+}

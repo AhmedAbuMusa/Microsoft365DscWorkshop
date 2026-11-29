@@ -1,0 +1,273 @@
+function Sync-M365DscPipelinePublicConfiguration
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SourceRoot,
+        [Parameter(Mandatory)][string]$TargetRoot
+    )
+
+    $settingsPath = Join-Path $SourceRoot 'source\Global\ProjectSettings.yml'
+    $azurePath = Join-Path $SourceRoot 'source\Global\Azure.yml'
+    $settings = Get-Content -LiteralPath $settingsPath -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
+    foreach ($value in $settings.PersonalAccessToken, $settings.BuildAgents.Password)
+    {
+        if ($value -and [string]$value -notmatch '^<.+>$')
+        {
+            throw 'Public ProjectSettings.yml must contain credential placeholders, not a PAT or worker password.'
+        }
+    }
+    $azure = Get-Content -LiteralPath $azurePath -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
+    foreach ($environment in $azure.Environments.Values)
+    {
+        foreach ($identity in $environment.Identities)
+        {
+            if ($identity.ApplicationSecret -and [string]$identity.ApplicationSecret -notmatch '^<.+>$')
+            {
+                throw 'Public Azure.yml must not contain application secrets.'
+            }
+        }
+    }
+    foreach ($relativePath in 'source\Global\ProjectSettings.yml', 'source\Global\Azure.yml')
+    {
+        $destination = Join-Path $TargetRoot $relativePath
+        New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force -ErrorAction Stop | Out-Null
+        Copy-Item -LiteralPath (Join-Path $SourceRoot $relativePath) -Destination $destination -Force -ErrorAction Stop
+    }
+}
+
+function Set-M365DscPipelineCredentialNodes
+{
+    param(
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()]$Node,
+        [string]$EnvironmentExpression = '${{ environment }}'
+    )
+
+    if ($Node -is [System.Collections.IDictionary])
+    {
+        if ($Node.Contains('job') -or $Node.Contains('deployment'))
+        {
+            $variables = [System.Collections.Generic.List[object]]::new()
+            if ($Node.variables -is [System.Collections.IDictionary])
+            {
+                foreach ($name in $Node.variables.Keys) { $variables.Add([ordered]@{ name = $name; value = $Node.variables[$name] }) }
+            }
+            else
+            {
+                foreach ($variable in @($Node.variables))
+                {
+                    if (-not $variable) { continue }
+                    if ($variable.name)
+                    {
+                        $namedVariable = [ordered]@{ name = $variable.name }
+                        foreach ($key in $variable.Keys) { if ($key -ne 'name') { $namedVariable[$key] = $variable[$key] } }
+                        $variables.Add($namedVariable)
+                    }
+                    else { $variables.Add($variable) }
+                }
+            }
+            if (-not @($variables | Where-Object name -EQ 'M365DSC_CREDENTIAL_DELIVERY').Count)
+            {
+                $variables.Add(@{
+                    '${{ if eq(parameters.credentialDelivery, ''AzureDevOps'') }}' = @(
+                        @{ group = "M365DSC-$EnvironmentExpression-Secrets" }
+                    )
+                })
+                $variables.Add([ordered]@{ name = 'M365DSC_CREDENTIAL_DELIVERY'; value = '${{ parameters.credentialDelivery }}' })
+            }
+            if (-not @($variables | Where-Object name -EQ 'BuildEnvironment').Count)
+            {
+                $variables.Add([ordered]@{ name = 'BuildEnvironment'; value = $EnvironmentExpression })
+            }
+            $Node.variables = $variables
+        }
+        foreach ($key in @($Node.Keys))
+        {
+            if ($key -eq 'jobs')
+            {
+                $jobs = [System.Collections.Generic.List[object]]::new()
+                foreach ($job in $Node[$key])
+                {
+                    if ($job -is [System.Collections.IDictionary] -and $job.job -and
+                        $job.strategy -and $job.strategy.Contains('matrix'))
+                    {
+                        $job.Remove('strategy')
+                        $job.job = "$($job.job)_`${{ environment }}"
+                        Set-M365DscPipelineCredentialNodes -Node $job
+                        $jobs.Add(@{ '${{ each environment in parameters.environments }}' = @($job) })
+                    }
+                    else
+                    {
+                        Set-M365DscPipelineCredentialNodes -Node $job -EnvironmentExpression $EnvironmentExpression
+                        $jobs.Add($job)
+                    }
+                }
+                $Node[$key] = $jobs
+            }
+            elseif ($key -eq 'steps')
+            {
+                $steps = [System.Collections.Generic.List[object]]::new()
+                $exportCertificate = $false
+                foreach ($step in $Node[$key])
+                {
+                    if ($step.name -like 'displayEnvVariables*' -and $step.inputs.script -match 'env:') { continue }
+                    if ($step.template -eq 'credentialInitTemplate.yml')
+                    {
+                        $step = [ordered]@{ template = $step.template; parameters = $step.parameters }
+                        if (-not $step.parameters) { $step.parameters = @{} }
+                        $step.parameters.environmentName = $EnvironmentExpression
+                    }
+                    if ($step.task -eq 'PowerShell@2' -and $step.inputs.arguments -match '(?i)-Tasks\s+export(?:\s|$)')
+                    {
+                        $exportCertificate = $true
+                        if (-not $step.env) { $step.env = [ordered]@{} }
+                        $step.env['${{ if eq(parameters.credentialDelivery, ''AzureDevOps'') }}'] = @{
+                            M365DSC_EXPORT_PFX_PATH = '$(pipelineExportCertificate.secureFilePath)'
+                            M365DSC_EXPORT_PFX_PASSWORD = '$(M365DSC_EXPORT_PFX_PASSWORD)'
+                        }
+                    }
+                    $steps.Add($step)
+                }
+                if (-not @($steps | Where-Object template -EQ 'credentialInitTemplate.yml').Count)
+                {
+                    $steps.Insert(0, [ordered]@{
+                        template = 'credentialInitTemplate.yml'
+                        parameters = @{
+                            credentialDelivery = '${{ parameters.credentialDelivery }}'
+                            exportCertificate = $exportCertificate
+                            environmentName = $EnvironmentExpression
+                        }
+                    })
+                }
+                $Node[$key] = $steps
+            }
+            elseif ([string]$key -match '^\$\{\{ each (\w+) in parameters\.buildEnvironments \}\}$')
+            {
+                $variable = $Matches[1]
+                $expression = '${{ ' + $variable + '.Name }}'
+                $selection = '${{ if containsValue(parameters.environments, ' + $variable + '.Name) }}'
+                if (-not @($Node[$key] | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.Contains($selection) }).Count)
+                {
+                    $Node[$key] = @(@{ $selection = $Node[$key] })
+                }
+                Set-M365DscPipelineCredentialNodes -Node $Node[$key] -EnvironmentExpression $expression
+            }
+            elseif ([string]$key -match '^\$\{\{ if (\w+)\.DependsOn \}\}$')
+            {
+                $variable = $Matches[1]
+                $replacement = '${{ if and(' + $variable + '.DependsOn, containsValue(parameters.environments, ' + $variable + '.DependsOn)) }}'
+                $Node[$replacement] = $Node[$key]
+                $Node.Remove($key)
+            }
+            elseif ($key -notin 'parameters', 'variables', 'env', 'inputs')
+            {
+                Set-M365DscPipelineCredentialNodes -Node $Node[$key] -EnvironmentExpression $EnvironmentExpression
+            }
+        }
+    }
+    elseif ($Node -is [System.Collections.IEnumerable] -and $Node -isnot [string])
+    {
+        foreach ($child in $Node)
+        {
+            if ($null -ne $child) { Set-M365DscPipelineCredentialNodes -Node $child -EnvironmentExpression $EnvironmentExpression }
+        }
+    }
+}
+
+function Set-M365DscPipelineConfiguration
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$RepositoryPath,
+        [Parameter(Mandatory)][string[]]$EnvironmentName,
+        [Parameter(Mandatory)][string]$PoolName,
+        [Parameter(Mandatory)][ValidateSet('KeyVault', 'AzureDevOps')][string]$CredentialDelivery,
+        [string[]]$TenantName
+    )
+
+    if (-not $EnvironmentName.Count -or @($EnvironmentName | Where-Object { $_ -notmatch '^[A-Za-z][A-Za-z0-9_]*$' }).Count)
+    {
+        throw 'Configure at least one valid environment alias in Azure.yml before configuring pipelines.'
+    }
+    $templates = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in 'build', 'export', 'push', 'reapply', 'test', 'deltaReport')
+    {
+        $path = Join-Path $RepositoryPath "pipelines\$name.yml"
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required shared pipeline '$path' is missing." }
+        $yaml = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Yaml -Ordered -ErrorAction Stop
+        if (-not $yaml.variables) { $yaml.variables = [ordered]@{} }
+        if ($yaml.variables -isnot [System.Collections.IDictionary]) { throw "Pipeline '$path' must declare named variables as a mapping." }
+        $yaml.variables['M365DSC_CREDENTIAL_DELIVERY'] = $CredentialDelivery
+        $parameters = [System.Collections.Generic.List[object]]::new()
+        $defaults = @()
+        foreach ($parameter in @($yaml.parameters))
+        {
+            if ($parameter.name -eq 'buildEnvironments') { $defaults = @($parameter.default | ForEach-Object Name); continue }
+            if ($parameter.name -eq 'environments') { $defaults = @($parameter.default); continue }
+            if ($parameter.name -eq 'poolName') { $parameter.default = $PoolName }
+            if ($parameter.name -eq 'sourceTenant' -and $TenantName.Count)
+            {
+                $parameter.values = @($TenantName)
+                if ($parameter.default -notin $TenantName) { $parameter.default = $TenantName[0] }
+            }
+            $namedParameter = [ordered]@{ name = $parameter.name }
+            foreach ($key in $parameter.Keys) { if ($key -ne 'name') { $namedParameter[$key] = $parameter[$key] } }
+            $parameters.Add($namedParameter)
+        }
+        if ($name -ne 'deltaReport')
+        {
+            $defaults = @($defaults | Where-Object { $_ -in $EnvironmentName })
+            if (-not $defaults.Count) { $defaults = @($EnvironmentName[0]) }
+            $parameters.Add([ordered]@{ name = 'environments'; displayName = 'Environments'; type = 'stringList'; values = @($EnvironmentName); default = $defaults })
+        }
+        $yaml.parameters = $parameters
+        $configured = @(
+            for ($index = 0; $index -lt $EnvironmentName.Count; $index++)
+            {
+                $environment = [ordered]@{ Name = $EnvironmentName[$index] }
+                if ($name -in 'build', 'push', 'reapply' -and $index -gt 0) { $environment.DependsOn = $EnvironmentName[$index - 1] }
+                $environment
+            }
+        )
+        foreach ($stage in @($yaml.stages))
+        {
+            if (-not $stage.template -or $stage.template -match 'environmentMatrixTemplate\.yml$') { continue }
+            $templatePath = Join-Path (Split-Path $path -Parent) $stage.template
+            if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) { throw "Pipeline stage template '$templatePath' is missing." }
+            [void]$templates.Add($templatePath)
+            if (-not $stage.parameters) { $stage.parameters = [ordered]@{} }
+            if ($stage.parameters.Contains('buildEnvironments')) { $stage.parameters.buildEnvironments = $configured }
+            $stage.parameters['environments'] = '${{ parameters.environments }}'
+            $stage.parameters['credentialDelivery'] = '${{ variables.M365DSC_CREDENTIAL_DELIVERY }}'
+        }
+        if ($name -eq 'deltaReport')
+        {
+            $yaml.steps = @($yaml.steps | Where-Object { -not ($_.name -like 'displayEnvVariables*' -and $_.inputs.script -match 'env:') })
+        }
+        $content = $yaml | ConvertTo-Yaml
+        if ((Get-Content -LiteralPath $path -Raw) -cne $content) { Set-Content -LiteralPath $path -Value $content -NoNewline -Encoding utf8 }
+    }
+    foreach ($path in $templates)
+    {
+        $yaml = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Yaml -Ordered -ErrorAction Stop
+        $parameters = [System.Collections.Generic.List[object]]::new()
+        foreach ($parameter in @($yaml.parameters))
+        {
+            if (-not $parameter) { continue }
+            $namedParameter = [ordered]@{ name = $parameter.name }
+            foreach ($key in $parameter.Keys) { if ($key -ne 'name') { $namedParameter[$key] = $parameter[$key] } }
+            $parameters.Add($namedParameter)
+        }
+        if (-not @($parameters | Where-Object name -EQ 'credentialDelivery').Count)
+        {
+            $parameters.Add([ordered]@{ name = 'credentialDelivery'; type = 'string'; default = 'KeyVault'; values = @('KeyVault', 'AzureDevOps') })
+        }
+        if (-not @($parameters | Where-Object name -EQ 'environments').Count)
+        {
+            $parameters.Add([ordered]@{ name = 'environments'; type = 'object'; default = @($EnvironmentName) })
+        }
+        $yaml.parameters = $parameters
+        Set-M365DscPipelineCredentialNodes -Node $yaml
+        $content = $yaml | ConvertTo-Yaml
+        if ((Get-Content -LiteralPath $path -Raw) -cne $content) { Set-Content -LiteralPath $path -Value $content -NoNewline -Encoding utf8 }
+    }
+}

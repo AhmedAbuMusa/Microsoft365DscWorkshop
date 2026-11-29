@@ -24,7 +24,7 @@ BeforeAll {
                 'Invoke-BootstrapStage',
                 'Update-BootstrapRepositoryCheckpoint',
                 'Update-BootstrapPipelineBranchCheckpoint',
-                'Update-BootstrapKdbxPipelineArtifactCheckpoint',
+                'Update-BootstrapPipelineCredentialCheckpoint',
                 'Get-BootstrapIdentityHash',
                 'Get-RequiredConfigurationValue',
                 'Update-BootstrapProjectRecoveryCheckpoint',
@@ -179,15 +179,15 @@ Describe 'Azure lab bootstrap checkpoint' {
         Update-BootstrapCheckpointSchema -Checkpoint $checkpoint | Should -BeFalse
     }
     It 'Rechecks KDBX pipeline delivery when development artifacts change while retaining tenant and machine provisioning' {
-        $script:BootstrapCheckpoint.KdbxPipelineArtifactRevision = 'previous-worker-artifacts'
+        $script:BootstrapCheckpoint.PipelineCredentialAssetRevision = 'previous-worker-artifacts'
         $script:BootstrapCheckpoint.CompletedStages = @('configure-devops','register-applications','test-connections','create-vms','configure-agents')
 
-        Update-BootstrapKdbxPipelineArtifactCheckpoint -Revision 'updated-worker-artifacts'
+        Update-BootstrapPipelineCredentialCheckpoint -Revision 'updated-worker-artifacts'
 
         $script:BootstrapCheckpoint.CompletedStages | Should -Not -Contain 'configure-devops'
         $script:BootstrapCheckpoint.CompletedStages | Should -Be @('register-applications','test-connections','create-vms','configure-agents')
         $script:BootstrapCheckpoint.CompletedStages += 'configure-devops'
-        Update-BootstrapKdbxPipelineArtifactCheckpoint -Revision 'updated-worker-artifacts'
+        Update-BootstrapPipelineCredentialCheckpoint -Revision 'updated-worker-artifacts'
         $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'configure-devops'
     }
 

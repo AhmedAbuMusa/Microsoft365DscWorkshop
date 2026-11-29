@@ -39,8 +39,10 @@ applications are not migrated or removed by selecting KDBX.
 - `lab/Secrets/KeyVault/PublicEndpoint.psm1`: public-only readiness guard.
 - `lab/Secrets/Kdbx/`: KDBX dependency restore, operator database, registration,
   protected worker certificate delivery, and native pipeline publishing.
-- `pipelines/`: existing Key Vault pipelines.
-- `pipelines/Kdbx/`: separate KDBX-delivery pipelines.
+- `pipelines/`: one set of build/export/deployment workflows for both backends.
+- `pipelines/credentialInitTemplate.yml` and
+  `pipelines/scripts/PipelineCredentials.psm1`: shared worker credential initialization;
+  these never open the operator database.
 
 Shared VM, agent installation, repository import, and lifecycle scripts call
 the neutral router. They do not duplicate the storage implementations.
@@ -69,27 +71,39 @@ workflows, not invoked automatically by this selection.
 ## KDBX mode
 
 KDBX is owned by the development checkout, not the GitHub pipeline source.
-Bootstrap validates its native-delivery YAML/templates and worker runtime files
-in development; the imported repository only needs the base build driver,
-build definition, dependency manifest, and Datum definition, plus its normal
-pipeline dependencies and DSC content. It need not contain `pipelines/Kdbx`.
+The imported repository supplies the normal `pipelines/build.yml`, `export.yml`,
+`push.yml`, `reapply.yml`, `test.yml`, and `deltaReport.yml` entry points, their
+templates, DSC content, build driver, and dependency manifest. There is no
+separate `pipelines/Kdbx` workflow family.
+If the imported branch lacks the normal `deltaReport.yml`, bootstrap publishes
+the development-owned default during setup. An existing tracked delta workflow
+is retained rather than replaced.
 
-During Azure DevOps project setup, `lab/Secrets/Kdbx/PipelineArtifacts.ps1`
-copies an explicit allowlist of development-owned worker files into the selected
-Azure DevOps branch and commits/pushes them before creating pipeline definitions.
-This includes the KDBX YAML/templates, `PipelineSecrets.psm1`, runtime preflight,
-and metadata-enabled build/export/delta-report hooks. Existing committed versions
-of these managed files are replaced by development versions; pre-existing local
-edits, untracked artifact files, and staged changes stop publication without being
-overwritten. Other imported pipelines, the root build driver, dependency pins,
-and local configuration are preserved. Pushes are never forced and the GitHub
-source is not changed.
+During project setup, `lab/Azure/PipelineCredentials.ps1` wires a small allowlist
+of shared credential assets and build hooks into the selected Azure DevOps branch.
+`lab/Azure/PipelineConfiguration.ps1` adapts the existing workflows without
+replacing their jobs, artifact operations, or deployment environments. Environment
+choices and literal pool names come from development YAML. Matrix workflows use
+compile-time environment jobs so each job can reference its own authorized secret
+group; older per-environment stages keep their stage names and dependencies.
+Pre-existing local edits, untracked credential assets, or staged changes stop
+publication rather than being overwritten. The root build driver and dependency
+pins remain pipeline-owned. Pushes are never forced; GitHub is not changed.
+Development edits are made only in the development checkout. The imported
+checkout is not manually prepared or committed during development; bootstrap
+performs the hosted-branch configuration when the operator runs it.
+
+After tenant registration, development public YAML is synchronized and committed
+to the hosted pipeline branch. Plaintext credential fields are rejected before
+copying. This supplies the newly discovered tenant/application identifiers without
+creating another metadata JSON configuration source.
 
 The database, encrypted backups, lock files, passphrases, store/initializer,
 and provisioning scripts are not part of that allowlist. Workers still receive
 only native Azure DevOps secret variables and approved Secure Files; they do not
-unlock KDBX. Changes to development-owned worker artifacts recheck pipeline
-configuration/secret delivery while retaining completed tenant, VM, and agent work.
+unlock KDBX. Shared credential changes recheck pipeline configuration, secret
+delivery, and Azure DevOps YAML previews while retaining completed tenant, VM,
+and agent work.
 
 ```powershell
 & '.\lab\Start Azure Lab.ps1'
@@ -210,25 +224,48 @@ The publisher reuses an already loaded Datum module rather than importing anothe
 installed version. If an earlier run loaded multiple Datum versions, restart
 PowerShell before resuming; the KDBX database and checkpoints are retained.
 Only explicitly
-trusted workshop pipeline IDs are authorized to use per-environment metadata,
-PFX Secure Files and password variables. Secure Files have a 10 MB size limit.
+trusted workshop pipeline IDs are authorized to use PFX Secure Files and password
+variables. Secure Files have a 10 MB size limit.
 Add production approvals/checks and restrict artifact retention/access.
 
 ```powershell
 & '.\lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1' -EnvironmentName Dev,Test
 ```
 
-Each environment uses the variable group `M365DSC-<alias>-Kdbx` and matching
-metadata/Export PFX Secure Files. Runtime tasks receive `BuildEnvironment`,
-`M365DSC_METADATA_PATH`, and the Export PFX path/password only where needed.
-Delta reports receive a JSON array of authorized metadata paths through
-`M365DSC_METADATA_PATHS`. Private agent-pool selection comes from the native
-group rather than being written into pipeline YAML.
+Each environment uses the variable group `M365DSC-<alias>-Secrets` and matching
+Export PFX Secure Files. Runtime tasks use `M365DSC_CREDENTIAL_DELIVERY` to select
+`AzureDevOps` or `KeyVault`, independently of the operator store.
+The export certificate resource name `M365DSC-<alias>-Secrets.Export.pfx` is
+constructed from the compile-time environment template parameter. Secure File
+authorization happens before agent execution; it must not depend on a runtime
+`$(...)` filename variable.
+Native export receives its PFX path/password only where needed. Tenant identifiers,
+workload flags, pool settings, and delta-report mappings come from public YAML.
 
 Workload flags in `source/Global/Azure.yml` must be unquoted YAML Booleans
-(`true` or `false`). The publisher converts Datum-annotated flags into plain JSON
-Booleans before serialization; source-file annotations are not published.
+(`true` or `false`). The publisher validates them but does not publish them or
+Datum source-file annotations.
 Missing or non-Boolean flags stop publication with the offending field name.
+
+Existing KDBX pipeline definitions migrate to the corresponding normal YAML
+paths using the same IDs and revision/secret-source safeguards. Legacy variable
+groups are renamed in place. Tracked fork YAML and its old worker module are
+retired only when clean; old Secure Files remain available for recovery/history
+but are no longer referenced. Older metadata readers remain compatibility APIs,
+not the configuration path of the shared workflows.
+
+Phase 11 completes only after Azure DevOps returns compiled YAML previews for
+every shared pipeline, with all configured selections and singleton selections.
+Preview requests do not queue runs or deploy resources. Service compilation
+failures stop the phase and retain its checkpoint for retry.
+The validator uses the dedicated Azure DevOps `pipelines/{id}/preview` endpoint
+with an explicit `application/json` request content type.
+The API's template-parameter map contains string values, so an environment list
+is encoded as a JSON-array string inside the request, including singleton lists.
+It is not sent as a nested JSON array in `templateParameters`.
+Its VSTeam account URL has no trailing slash: VSTeam appends the project path
+without trimming it. This avoids doubled slashes and request-body loss during
+URL canonicalization redirects.
 
 No runtime KDBX bundle is needed: jobs do not need the operator password.
 Azure DevOps job tokens remain preferable for supported pipeline operations;

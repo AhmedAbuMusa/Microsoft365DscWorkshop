@@ -40,7 +40,7 @@ param
 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\InteractiveInput.ps1"
-. "$PSScriptRoot\Secrets\Kdbx\PipelineArtifacts.ps1"
+. "$PSScriptRoot\Azure\PipelineCredentials.ps1"
 $script:BootstrapPhase = 0
 $script:BootstrapPhaseCount = 13
 $previousSecretBackend = $env:M365DSC_SECRET_BACKEND
@@ -370,14 +370,14 @@ function Update-BootstrapPipelineBranchCheckpoint
     Write-Host "Selected pipeline branch: $Branch. Pipeline configuration will be rechecked; completed tenant, VM, and agent provisioning are retained." -ForegroundColor Cyan
 }
 
-function Update-BootstrapKdbxPipelineArtifactCheckpoint
+function Update-BootstrapPipelineCredentialCheckpoint
 {
     param([Parameter(Mandatory)][string]$Revision)
-    if ($script:BootstrapCheckpoint['KdbxPipelineArtifactRevision'] -eq $Revision) { return }
+    if ($script:BootstrapCheckpoint['PipelineCredentialAssetRevision'] -eq $Revision) { return }
     $script:BootstrapCheckpoint.CompletedStages = @($script:BootstrapCheckpoint.CompletedStages | Where-Object { $_ -ne 'configure-devops' })
-    $script:BootstrapCheckpoint['KdbxPipelineArtifactRevision'] = $Revision
+    $script:BootstrapCheckpoint['PipelineCredentialAssetRevision'] = $Revision
     Save-BootstrapCheckpoint
-    Write-Host '[KDBX] Development-owned worker artifacts changed. Pipeline setup and native secret delivery will be rechecked; completed tenant, VM, and agent work is retained.' -ForegroundColor Cyan
+    Write-Host '[Credentials] Shared pipeline credential assets changed. Pipeline configuration and YAML previews will be rechecked; completed tenant, VM, and agent work is retained.' -ForegroundColor Cyan
 }
 
 function Get-BootstrapIdentityHash
@@ -714,9 +714,9 @@ function Get-ImportedAzureScriptIssues
     if ($env:M365DSC_SECRET_BACKEND -eq 'Kdbx')
     {
         $requiredBuildFiles += @{
-            Path        = 'pipelines\Kdbx\build.yml'
+            Path        = 'pipelines\build.yml'
             Pattern     = '(?m)^parameters:'
-            Description = 'KDBX pipeline parameters'
+            Description = 'Shared pipeline parameters'
         }
     }
     foreach ($buildFile in $requiredBuildFiles)
@@ -1082,19 +1082,18 @@ function Get-PipelineRepositoryIssues
         [Parameter(Mandatory)][ValidateSet('KeyVault', 'Kdbx')][string]$Backend,
         [string]$SourceRoot = $repositoryRoot
     )
-    if ($Backend -eq 'Kdbx')
-    {
-        Get-M365DscKdbxPipelineArtifactIssues -SourceRoot $SourceRoot
-        $paths = @('build.ps1', 'build.yaml', 'RequiredModules.psd1', 'source\Datum.yml')
-    }
-    else
-    {
-        $paths = @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') |
-            ForEach-Object { "pipelines\$_.yml" }
-        $paths += 'pipelines\Troubleshooting\winrmDiagnostics.yml'
-    }
+    Get-M365DscPipelineCredentialAssetIssues -SourceRoot $SourceRoot
+    $paths = @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') |
+        ForEach-Object { "pipelines\$_.yml" }
+    $paths += 'build.ps1', 'build.yaml', 'RequiredModules.psd1', 'source\Datum.yml'
+    if ($Backend -eq 'KeyVault') { $paths += 'pipelines\Troubleshooting\winrmDiagnostics.yml' }
     foreach ($relativePath in $paths)
     {
+        if ($relativePath -eq 'pipelines\deltaReport.yml' -and
+            (Test-Path -LiteralPath (Join-Path $SourceRoot $relativePath) -PathType Leaf))
+        {
+            continue
+        }
         if (-not (Test-Path -LiteralPath (Join-Path $RepositoryPath $relativePath) -PathType Leaf))
         {
             "Required pipeline input '$relativePath' is missing from '$RepositoryPath'."
@@ -1532,7 +1531,7 @@ try
     try
     {
         Invoke-BootstrapStage -Index 5 -Name 'verify-import' `
-            -Description 'Verify pipeline inputs and development-owned backend artifacts' `
+            -Description 'Verify pipeline inputs and shared credential assets' `
             -Action {
                 $pipelineIssues = @(Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend $SecretBackend -SourceRoot $repositoryRoot)
                 if ($pipelineIssues.Count -gt 0)
@@ -1541,19 +1540,21 @@ try
                 }
             }
 
-        if ($SecretBackend -eq 'Kdbx')
+                $artifactPaths = @(Get-M365DscPipelineCredentialAssetPaths) + @(
+                    'lab\Azure\PipelineCredentials.ps1', 'lab\Azure\PipelineConfiguration.ps1',
+                    'lab\Azure\20 Configure AzDo Project.ps1', 'lab\Azure\21 Test Pipeline YAML.ps1',
+                    'lab\Secrets\Kdbx\PipelineSecrets.psm1'
+                )
+        $artifactHashes = foreach ($relativePath in $artifactPaths)
         {
-            $artifactPaths = @(Get-M365DscKdbxPipelineArtifactPaths) + 'lab\Secrets\Kdbx\PipelineArtifacts.ps1'
-            $artifactHashes = foreach ($relativePath in $artifactPaths)
-            {
-                $hash = (Get-FileHash -LiteralPath (Join-Path $repositoryRoot $relativePath) -Algorithm SHA256 -ErrorAction Stop).Hash
-                "$relativePath`:$hash"
-            }
-            $artifactRevision = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
-                    [Text.Encoding]::UTF8.GetBytes($artifactHashes -join "`n")
-                )).ToLowerInvariant()
-            Update-BootstrapKdbxPipelineArtifactCheckpoint -Revision $artifactRevision
+            $hash = (Get-FileHash -LiteralPath (Join-Path $repositoryRoot $relativePath) -Algorithm SHA256 -ErrorAction Stop).Hash
+            "$relativePath`:$hash"
         }
+        $artifactRevision = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+                [Text.Encoding]::UTF8.GetBytes($artifactHashes -join "`n")
+            )).ToLowerInvariant()
+        Update-BootstrapPipelineCredentialCheckpoint -Revision $artifactRevision
+
 
         Invoke-BootstrapStage -Index 6 -Name 'prepare-machine' `
             -Description 'Prepare the Azure lab machine' `
@@ -1653,6 +1654,8 @@ try
                     Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1') `
                         -Arguments @{ EnvironmentName = $script:targetEnvironmentNames }
                 }
+                Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Azure\21 Test Pipeline YAML.ps1') `
+                    -Arguments @{ PipelineBranch = $selectedPipelineBranch; EnvironmentName = $script:targetEnvironmentNames }
             }
 
         Invoke-BootstrapStage -Index 12 -Name 'create-vms' `

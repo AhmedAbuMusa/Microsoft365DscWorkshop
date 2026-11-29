@@ -1,34 +1,47 @@
 parameters:
 - name: poolName
   type: string
-
+- name: credentialDelivery
+  type: string
+  default: KeyVault
+  values:
+  - KeyVault
+  - AzureDevOps
+- name: environments
+  type: object
+  default:
+  - Dev
+  - Test
+  - Prod
 stages:
 - stage: Initialize
   displayName: Initialize environments
   dependsOn: GenerateBuildEnvironmentMatrix
   jobs:
-  - job: Initialize
-    displayName: Initialize $(BuildEnvironment)
-    strategy:
-      matrix: $[ stageDependencies.GenerateBuildEnvironmentMatrix.CreateBuildEnvironmentMatrix.outputs['setMatrix.buildEnvironmentMatrix'] ]
-    pool:
-      name: ${{ parameters.poolName }}
-      demands:
-      - buildEnvironment -equals $(BuildEnvironment)
-    steps:
-    - task: PowerShell@2
-      name: displayEnvVariables
-      displayName: Display Environment Variables
-      inputs:
-        targetType: inline
-        pwsh: true
-        script: |
-          dir -Path env: | Format-Table -Property Name, Value -AutoSize | Out-String | Write-Host
-
-    - task: PowerShell@2
-      name: InitializeModuleFolder
-      displayName: Initialize Program Files Modules
-      inputs:
-        pwsh: true
-        filePath: ./build.ps1
-        arguments: -ResolveDependency -Tasks InitializeModuleFolder #-UseModuleFast
+  - ${{ each environment in parameters.environments }}:
+    - job: Initialize_${{ environment }}
+      displayName: Initialize $(BuildEnvironment)
+      pool:
+        name: ${{ parameters.poolName }}
+        demands:
+        - buildEnvironment -equals $(BuildEnvironment)
+      steps:
+      - template: credentialInitTemplate.yml
+        parameters:
+          environmentName: ${{ environment }}
+          credentialDelivery: ${{ parameters.credentialDelivery }}
+          exportCertificate: false
+      - task: PowerShell@2
+        name: InitializeModuleFolder
+        displayName: Initialize Program Files Modules
+        inputs:
+          pwsh: true
+          filePath: ./build.ps1
+          arguments: -ResolveDependency -Tasks InitializeModuleFolder
+      variables:
+      - ${{ if eq(parameters.credentialDelivery, 'AzureDevOps') }}:
+        - group: M365DSC-${{ environment }}-Secrets
+      - name: M365DSC_CREDENTIAL_DELIVERY
+        value: ${{ parameters.credentialDelivery }}
+      - name: BuildEnvironment
+        value: ${{ environment }}

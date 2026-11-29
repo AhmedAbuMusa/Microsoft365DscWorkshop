@@ -190,7 +190,7 @@ Describe 'Explicit Kdbx native pipeline delivery' {
         }
         BeforeEach {
             $script:savedEnvironment = @{}
-            foreach ($name in 'BuildEnvironment', 'M365DSC_SECRET_BACKEND', 'M365DSC_METADATA_PATH', 'M365DSC_EXPORT_PFX_PATH', 'M365DSC_EXPORT_PFX_PASSWORD')
+            foreach ($name in 'BuildEnvironment', 'M365DSC_CREDENTIAL_DELIVERY', 'M365DSC_SECRET_BACKEND', 'M365DSC_METADATA_PATH', 'M365DSC_EXPORT_PFX_PATH', 'M365DSC_EXPORT_PFX_PASSWORD')
             {
                 $script:savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
                 [Environment]::SetEnvironmentVariable($name, $null)
@@ -205,6 +205,7 @@ Describe 'Explicit Kdbx native pipeline delivery' {
                 Azure = @{ Environments = @{ Dev = @{ AzTenantId = '' }; Test = @{ AzTenantId = ''; AzTenantName = '<PublicTestTenant>' } } }
             } }
             Mock Import-Module {} -ParameterFilter { $Name -like '*PipelineSecrets.psm1' }
+            Mock Import-Module {} -ParameterFilter { $Name -like '*PipelineCredentials.psm1' }
             Mock Import-Module { throw 'Unexpected Key Vault import' } -ParameterFilter { $Name -like '*AzHelpers.psm1' -or $Name -like 'Az.*' }
             Mock Update-M365DscDatumFromKeyVault { throw 'Unexpected Key Vault access' }
         }
@@ -224,6 +225,48 @@ Describe 'Explicit Kdbx native pipeline delivery' {
             $global:azBuildParameters.Test.Identities | Should -HaveCount 2
             Should -Invoke Update-M365DscDatumFromKeyVault -Times 0
             Should -Invoke Import-Module -Times 0 -ParameterFilter { $Name -like '*AzHelpers.psm1' -or $Name -like 'Az.*' }
+        }
+
+        It 'Uses public YAML for native builds without metadata, Key Vault or database access' {
+            $env:M365DSC_CREDENTIAL_DELIVERY = 'AzureDevOps'
+            $env:M365DSC_METADATA_PATH = ''
+            $datum.Global.Azure.Environments.Dev = (New-TestMetadata).environments.Dev
+            Mock Get-M365DscKdbxProjectSettings { throw 'Unexpected database access' }
+            Mock Update-M365DscDatumFromKdbx { throw 'Unexpected database access' }
+
+            . $script:taskActions.ConfigDataPreparation
+
+            $global:azBuildParameters.Dev.AzTenantId | Should -Be '01234567-89ab-cdef-0123-456789abcdef'
+            Should -Invoke Update-M365DscDatumFromKeyVault -Times 0
+            Should -Invoke Get-M365DscKdbxProjectSettings -Times 0
+            Should -Invoke Update-M365DscDatumFromKdbx -Times 0
+        }
+
+        It 'Uses the YAML export identity and removes its imported certificate after a native export failure' {
+            $env:M365DSC_CREDENTIAL_DELIVERY = 'AzureDevOps'
+            $env:M365DSC_METADATA_PATH = ''
+            $env:M365DSC_EXPORT_PFX_PATH = "$TestDrive\export.pfx"
+            $env:M365DSC_EXPORT_PFX_PASSWORD = 'synthetic-password'
+            $datum.Global.Azure.Environments.Dev = (New-TestMetadata).environments.Dev
+            Mock Import-M365DscPipelineCertificate { @{ Imported = $true; Path = 'Cert:\CurrentUser\My\test'; Thumbprint = 'B' * 40 } }
+            Mock Remove-M365DscPipelineCertificate {}
+            Mock Export-M365DSCConfiguration { throw 'Synthetic native export failure' }
+
+            { . $script:taskActions.ExportTenantData } | Should -Throw '*Synthetic native export failure*'
+
+            Should -Invoke Import-M365DscPipelineCertificate -Times 1 -ParameterFilter { $ExpectedThumbprint -eq ('B' * 40) -and $Password -is [securestring] }
+            Should -Invoke Remove-M365DscPipelineCertificate -Times 1 -ParameterFilter { $Certificate.Imported }
+            Should -Invoke Update-M365DscDatumFromKeyVault -Times 0
+        }
+
+        It 'Does not fall back when native YAML or certificate delivery is incomplete' {
+            $env:M365DSC_CREDENTIAL_DELIVERY = 'AzureDevOps'
+            $env:M365DSC_METADATA_PATH = ''
+            $datum.Global.Azure.Environments.Dev = (New-TestMetadata).environments.Dev
+            $datum.Global.Azure.Environments.Dev.AzTenantId = ''
+            { . $script:taskActions.ConfigDataPreparation } | Should -Throw '*tenant identifiers*'
+            { . $script:taskActions.ExportTenantData } | Should -Throw '*Native export requires*'
+            Should -Invoke Update-M365DscDatumFromKeyVault -Times 0
         }
 
         It 'Fails closed if an environment or downloaded metadata file is missing' {
@@ -308,12 +351,12 @@ Describe 'Explicit Kdbx native pipeline delivery' {
                 param($Uri, $Method, $Headers, $Body, $InFile, $ContentType)
                 $script:requests += @{ Uri = $Uri; Method = $Method; Body = $Body }
                 if ($Uri -like '*_apis/projects/*') { return @{ id = 'project-id' } }
-                if ($Uri -like '*build/definitions/7?*') { return @{ process = @{ yamlFilename = 'pipelines/Kdbx/build.yml' } } }
-                if ($Uri -like '*build/definitions/8?*') { return @{ process = @{ yamlFilename = 'pipelines/Kdbx/export.yml' } } }
+                if ($Uri -like '*build/definitions/7?*') { return @{ process = @{ yamlFilename = 'pipelines/build.yml' } } }
+                if ($Uri -like '*build/definitions/8?*') { return @{ process = @{ yamlFilename = 'pipelines/export.yml' } } }
                 if ($Uri -like '*build/definitions*') {
                     return @{ value = @(
-                        @{ id = 7; name = 'M365DSC build'; process = @{ yamlFilename = 'pipelines/Kdbx/build.yml' } }
-                        @{ id = 8; name = 'M365DSC export'; process = @{ yamlFilename = 'pipelines/Kdbx/export.yml' } }
+                        @{ id = 7; name = 'M365DSC build'; process = @{ yamlFilename = 'pipelines/build.yml' } }
+                        @{ id = 8; name = 'M365DSC export'; process = @{ yamlFilename = 'pipelines/export.yml' } }
                         @{ id = 9; name = 'Untrusted pipeline' }
                     ) }
                 }
@@ -340,26 +383,23 @@ Describe 'Explicit Kdbx native pipeline delivery' {
             }
         }
 
-        It 'Uploads allowlisted metadata and binary PFX, masks passwords and revokes untrusted pipeline authorization' {
+        It 'Publishes only certificates and secret variables, leaving public configuration in YAML' {
             $result = Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev
 
-            $result.VariableGroup | Should -Be 'M365DSC-Dev-Kdbx'
+            $result.VariableGroup | Should -Be 'M365DSC-Dev-Secrets'
             $result.PipelineIds | Should -Be @(7, 8)
-            $script:uploads | Should -HaveCount 2
+            $script:uploads | Should -HaveCount 1
             $pfx = @($script:uploads | Where-Object Name -Like '*.pfx')[0]
             [Convert]::ToBase64String($pfx.Bytes) | Should -Be ([Convert]::ToBase64String($script:pfxBytes))
             $pfx.ContentType | Should -Be 'application/octet-stream'
-            $metadataText = [Text.Encoding]::UTF8.GetString(@($script:uploads | Where-Object Name -Like '*.json')[0].Bytes)
-            $metadataText | Should -Not -Match 'private-pat|private-vm-password|private-db-password|not-allowed-in-delivery|OrganizationName'
-            $uploadedMetadata = $metadataText | ConvertFrom-Json -AsHashtable
-            $uploadedMetadata.Keys.Count | Should -Be 2
-            $uploadedMetadata.environments.Keys | Should -Be @('Dev')
+            @($script:uploads | Where-Object Name -Like '*.json') | Should -HaveCount 0
             $group = @($script:requests | Where-Object { $_.Uri -like '*variablegroups*' -and $_.Method -eq 'Post' })[0].Body | ConvertFrom-Json -AsHashtable
             $group.variables.M365DSC_EXPORT_PFX_PASSWORD.isSecret | Should -BeTrue
             $group.variables.M365DSC_EXPORT_PFX_PASSWORD.value | Should -Be 'test-pfx-password'
             $group.variables.ContainsKey('M365DSC_LCM_PFX_PASSWORD') | Should -BeFalse
-            $group.variables.M365DSC_AGENT_POOL.value | Should -Be 'PrivatePool'
-            $group.variables.Keys.Count | Should -Be 4
+            $group.variables.Keys.Count | Should -Be 2
+            $group.variables.ContainsKey('M365DSC_METADATA_FILE') | Should -BeFalse
+            $group.variables.ContainsKey('M365DSC_AGENT_POOL') | Should -BeFalse
             foreach ($request in @($script:requests | Where-Object Method -EQ Patch))
             {
                 $permissions = $request.Body | ConvertFrom-Json -AsHashtable
@@ -370,7 +410,7 @@ Describe 'Explicit Kdbx native pipeline delivery' {
             Get-ChildItem -Path . -Directory -Filter '.kdbx-publish-*' | Should -BeNullOrEmpty
         }
 
-        It 'Publishes decorated workload flags as plain Booleans (Exchange: <Exchange>, SharePoint: <SharePoint>)' -ForEach @(
+        It 'Accepts decorated YAML workload flags without publishing them (Exchange: <Exchange>, SharePoint: <SharePoint>)' -ForEach @(
             @{ Exchange = $false; SharePoint = $true }
             @{ Exchange = $true; SharePoint = $false }
         ) {
@@ -387,13 +427,10 @@ Describe 'Explicit Kdbx native pipeline delivery' {
 
             Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev | Out-Null
 
-            $metadataText = [Text.Encoding]::UTF8.GetString(@($script:uploads | Where-Object Name -Like '*.json')[0].Bytes)
-            $uploadedEnvironment = ($metadataText | ConvertFrom-Json -AsHashtable).environments.Dev
-            $uploadedEnvironment.HasExchangeOnline | Should -BeOfType ([bool])
-            $uploadedEnvironment.HasExchangeOnline | Should -Be $Exchange
-            $uploadedEnvironment.HasSharePointOnline | Should -BeOfType ([bool])
-            $uploadedEnvironment.HasSharePointOnline | Should -Be $SharePoint
-            $metadataText | Should -Not -Match '__File'
+            $script:uploads | Should -HaveCount 1
+            $script:uploads[0].Name | Should -BeLike '*.pfx'
+            $environment.HasExchangeOnline | Should -Be $Exchange
+            $environment.HasSharePointOnline | Should -Be $SharePoint
         }
 
         It 'Rejects invalid workload flag <Flag> without coercing or uploading it' -ForEach @(
@@ -413,8 +450,8 @@ Describe 'Explicit Kdbx native pipeline delivery' {
             $script:uploads | Should -HaveCount 0
             $result = Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev -TrustedPipelineId 8 -IncludeLcmCertificate
             $result.PipelineIds | Should -Be @(8)
-            $result.SecureFiles | Should -Contain 'M365DSC-Dev-Kdbx.Lcm.pfx'
-            $script:uploads | Should -HaveCount 3
+            $result.SecureFiles | Should -Contain 'M365DSC-Dev-Secrets.Lcm.pfx'
+            $script:uploads | Should -HaveCount 2
         }
 
         It 'Cleans the local staging directory when native upload fails' {
@@ -423,11 +460,22 @@ Describe 'Explicit Kdbx native pipeline delivery' {
             Get-ChildItem -Path . -Directory -Filter '.kdbx-publish-*' | Should -BeNullOrEmpty
         }
 
-        It 'Refuses trusted names still pointing to Key Vault pipeline YAML' {
+        It 'Renames the legacy variable group using the same resource ID and removes public metadata variables' {
             Mock Invoke-RestMethod -ModuleName PipelineSecrets {
-                @{ process = @{ yamlFilename = 'pipelines/build.yml' } }
+                @{ value = @(@{ id = 84; name = 'M365DSC-Dev-Kdbx' }) }
+            } -ParameterFilter { $Uri -like '*variablegroups?groupName=M365DSC-Dev-Kdbx&*' }
+            Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev | Out-Null
+            $group = @($script:requests | Where-Object { $_.Method -eq 'Put' -and $_.Uri -like '*variablegroups/84?*' })[0].Body | ConvertFrom-Json -AsHashtable
+            $group.name | Should -Be 'M365DSC-Dev-Secrets'
+            $group.variables.ContainsKey('M365DSC_METADATA_FILE') | Should -BeFalse
+            $group.variables.M365DSC_EXPORT_PFX_PASSWORD.isSecret | Should -BeTrue
+        }
+
+        It 'Refuses trusted names pointing to an unrelated YAML entry point' {
+            Mock Invoke-RestMethod -ModuleName PipelineSecrets {
+                @{ process = @{ yamlFilename = 'pipelines/unrelated.yml' } }
             } -ParameterFilter { $Uri -like '*build/definitions/7?*' }
-            { Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev } | Should -Throw '*refusing to authorize*'
+            { Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev } | Should -Throw '*expected shared entry point*'
             $script:uploads | Should -HaveCount 0
         }
     }

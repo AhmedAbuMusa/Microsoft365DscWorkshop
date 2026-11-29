@@ -1,6 +1,15 @@
 task ConfigDataPreparation {
 
-    if ($env:M365DSC_METADATA_PATH)
+    if ($env:M365DSC_CREDENTIAL_DELIVERY -eq 'AzureDevOps')
+    {
+        if (-not $env:BuildEnvironment)
+        {
+            throw 'BuildEnvironment is required for native Azure DevOps credential delivery.'
+        }
+        Import-Module -Name (Join-Path $BuildRoot 'pipelines\scripts\PipelineCredentials.psm1') -Force -ErrorAction Stop
+        Get-M365DscPipelineEnvironment -Datum $datum -EnvironmentName $env:BuildEnvironment | Out-Null
+    }
+    elseif ($env:M365DSC_METADATA_PATH)
     {
         if (-not $env:BuildEnvironment)
         {

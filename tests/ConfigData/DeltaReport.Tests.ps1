@@ -91,7 +91,7 @@ Describe 'Kdbx delta report native metadata' {
         }
         BeforeEach {
             $script:savedDeltaEnvironment = @{}
-            foreach ($name in 'BuildEnvironment', 'M365DSC_SECRET_BACKEND', 'M365DSC_METADATA_PATH', 'M365DSC_METADATA_PATHS',
+            foreach ($name in 'BuildEnvironment', 'M365DSC_SECRET_BACKEND', 'M365DSC_CREDENTIAL_DELIVERY', 'M365DSC_METADATA_PATH', 'M365DSC_METADATA_PATHS',
                 'DeltaReportInputDirectory', 'DeltaReportOutputDirectory', 'DeltaReportSourceTenant', 'DeltaReportAnonymizeTenantIdentifiers')
             {
                 $script:savedDeltaEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -150,6 +150,30 @@ Describe 'Kdbx delta report native metadata' {
             $env:M365DSC_SECRET_BACKEND = 'Kdbx'
             $env:M365DSC_METADATA_PATHS = ''
             { . $script:deltaTask } | Should -Throw '*Kdbx delta anonymization requires*'
+            Should -Invoke Import-Module -Times 0 -ParameterFilter { $Name -like 'Az.*' -or $Name -like '*AzHelpers.psm1' }
+        }
+
+        It 'Uses public YAML for shared native delivery and ignores unexported unprovisioned environments' {
+            $actualRoot = $ProjectPath
+            $ProjectPath = Join-Path $TestDrive 'shared-native'
+            $scriptDirectory = Join-Path $ProjectPath 'pipelines\scripts'
+            $globalDirectory = Join-Path $ProjectPath 'source\Global'
+            New-Item -ItemType Directory -Path $scriptDirectory, $globalDirectory -Force | Out-Null
+            Copy-Item (Join-Path $actualRoot 'pipelines\scripts\PipelineCredentials.psm1') $scriptDirectory
+            $publicAzure = @{ Environments = @{
+                Dev = (Get-Content $dev -Raw | ConvertFrom-Json -AsHashtable).environments.Dev
+                Test = (Get-Content $test -Raw | ConvertFrom-Json -AsHashtable).environments.Test
+                Prod = @{ AzTenantName = 'unprovisioned.example.com' }
+            } }
+            $publicAzure | ConvertTo-Yaml | Set-Content (Join-Path $globalDirectory 'Azure.yml')
+            $env:M365DSC_CREDENTIAL_DELIVERY = 'AzureDevOps'
+            $env:M365DSC_METADATA_PATHS = ''
+
+            . $script:deltaTask
+
+            Get-Content (Join-Path $env:DeltaReportOutputDirectory 'DeltaReport-Dev-vs-Test.html') -Raw |
+                Should -Be 'Dev Dev Test Test'
+            Get-ChildItem $env:DeltaReportOutputDirectory -Filter '*.ps1' | Should -BeNullOrEmpty
             Should -Invoke Import-Module -Times 0 -ParameterFilter { $Name -like 'Az.*' -or $Name -like '*AzHelpers.psm1' }
         }
     }

@@ -1,18 +1,10 @@
-function Get-M365DscKdbxPipelineArtifactPaths
+function Get-M365DscPipelineCredentialAssetPaths
 {
     @(
-        'pipelines\Kdbx\build.yml'
-        'pipelines\Kdbx\buildTemplate.yml'
-        'pipelines\Kdbx\deltaReport.yml'
-        'pipelines\Kdbx\deploymentTemplate.yml'
-        'pipelines\Kdbx\export.yml'
-        'pipelines\Kdbx\exportTemplate.yml'
-        'pipelines\Kdbx\initTemplate.yml'
-        'pipelines\Kdbx\push.yml'
-        'pipelines\Kdbx\reapply.yml'
-        'pipelines\Kdbx\test.yml'
+        'pipelines\credentialInitTemplate.yml'
+        'pipelines\deltaReport.yml'
+        'pipelines\scripts\PipelineCredentials.psm1'
         'pipelines\scripts\TestBuildRuntime.ps1'
-        'lab\Secrets\Kdbx\PipelineSecrets.psm1'
         '.build\ConfigDataPreparation.ps1'
         '.build\Export\ExportTenantData.ps1'
         '.build\Export\DeltaReport.ps1'
@@ -20,19 +12,19 @@ function Get-M365DscKdbxPipelineArtifactPaths
     )
 }
 
-function Get-M365DscKdbxPipelineArtifactIssues
+function Get-M365DscPipelineCredentialAssetIssues
 {
     param([Parameter(Mandatory)][string]$SourceRoot)
-    foreach ($relativePath in Get-M365DscKdbxPipelineArtifactPaths)
+    foreach ($relativePath in Get-M365DscPipelineCredentialAssetPaths)
     {
         if (-not (Test-Path -LiteralPath (Join-Path $SourceRoot $relativePath) -PathType Leaf))
         {
-            "Development-owned KDBX worker artifact '$relativePath' is missing from '$SourceRoot'."
+            "Shared pipeline credential asset '$relativePath' is missing from '$SourceRoot'."
         }
     }
 }
 
-function Sync-M365DscKdbxPipelineArtifacts
+function Sync-M365DscPipelineCredentialAssets
 {
     [CmdletBinding()]
     param(
@@ -47,7 +39,7 @@ function Sync-M365DscKdbxPipelineArtifacts
     {
         throw 'KDBX worker artifacts must be published outside the development checkout.'
     }
-    $issues = @(Get-M365DscKdbxPipelineArtifactIssues -SourceRoot $source)
+    $issues = @(Get-M365DscPipelineCredentialAssetIssues -SourceRoot $source)
     if ($issues.Count) { throw ($issues -join ' ') }
     $gitRoot = git -C $target rev-parse --show-toplevel
     if ($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath([string]$gitRoot).TrimEnd('\') -ne $target)
@@ -59,7 +51,17 @@ function Sync-M365DscKdbxPipelineArtifacts
     {
         throw "The pipeline checkout must be on selected branch '$Branch' before publishing KDBX worker artifacts."
     }
-    $paths = @(Get-M365DscKdbxPipelineArtifactPaths)
+    $existingDeltaReport = @(git -C $target ls-files -- 'pipelines/deltaReport.yml')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the imported delta report workflow.' }
+    $paths = @(Get-M365DscPipelineCredentialAssetPaths | Where-Object {
+        $_ -ne 'pipelines\deltaReport.yml' -or -not $existingDeltaReport.Count
+    })
+    $retiredPaths = @(
+        'pipelines\Kdbx\build.yml', 'pipelines\Kdbx\buildTemplate.yml', 'pipelines\Kdbx\deltaReport.yml',
+        'pipelines\Kdbx\deploymentTemplate.yml', 'pipelines\Kdbx\export.yml', 'pipelines\Kdbx\exportTemplate.yml',
+        'pipelines\Kdbx\initTemplate.yml', 'pipelines\Kdbx\push.yml', 'pipelines\Kdbx\reapply.yml',
+        'pipelines\Kdbx\test.yml', 'lab\Secrets\Kdbx\PipelineSecrets.psm1'
+    )
     foreach ($relativePath in $paths)
     {
         $destination = Join-Path $target $relativePath
@@ -77,7 +79,8 @@ function Sync-M365DscKdbxPipelineArtifacts
     $staged = @(git -C $target diff --cached --name-only)
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged pipeline changes.' }
     if ($staged.Count) { throw 'Commit or unstage existing pipeline checkout changes before publishing KDBX worker artifacts.' }
-    $changes = @(git -C $target status --porcelain --untracked-files=all -- $gitPaths)
+    $retiredGitPaths = @($retiredPaths | ForEach-Object { $_.Replace('\', '/') })
+    $changes = @(git -C $target status --porcelain --untracked-files=all -- $gitPaths $retiredGitPaths)
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect local KDBX worker artifact changes.' }
     if ($changes.Count) { throw 'Commit or stash existing KDBX worker artifact edits before publishing development-owned copies.' }
     $tracked = @(git -C $target ls-files -- $gitPaths)
@@ -90,6 +93,13 @@ function Sync-M365DscKdbxPipelineArtifacts
             throw "Untracked KDBX artifact '$relativePath' already exists. It will not be overwritten."
         }
     }
+    $retiredTracked = @(git -C $target ls-files -- $retiredGitPaths)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect retired pipeline artifacts.' }
+    if ($retiredTracked.Count)
+    {
+        git -C $target rm -- $retiredTracked | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not retire the tracked KDBX pipeline fork.' }
+    }
     foreach ($relativePath in $paths)
     {
         $destination = Join-Path $target $relativePath
@@ -98,14 +108,16 @@ function Sync-M365DscKdbxPipelineArtifacts
     }
     git -C $target add -- $gitPaths
     if ($LASTEXITCODE -ne 0) { throw 'Could not stage the development-owned KDBX worker artifacts.' }
-    $staged = @(git -C $target diff --cached --name-only -- $gitPaths)
+    $commitPaths = @($gitPaths) + @($retiredTracked)
+    $staged = @(git -C $target diff --cached --name-only -- $commitPaths)
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged KDBX worker artifacts.' }
     if ($staged.Count)
     {
-        git -C $target commit --only -m 'Provision development-owned KDBX pipeline runtime' -- $gitPaths | Out-Null
+        git -C $target commit --only -m 'Initialize shared pipeline credential delivery and retire the KDBX workflow fork' `
+            -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>' -- $commitPaths | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Could not commit the KDBX worker artifacts; inspect the pipeline checkout before retrying.' }
     }
     git -C $target push --no-force origin "HEAD:refs/heads/$Branch"
     if ($LASTEXITCODE -ne 0) { throw 'Could not push KDBX worker artifacts. The commit remains local; synchronize the selected branch and retry.' }
-    Write-Host "[KDBX] Development-owned worker YAML, templates, and runtime hooks are published on '$Branch'. No database or operator provisioning files were copied."
+    Write-Host "[Credentials] Shared credential initialization and runtime hooks are published on '$Branch'. Existing pipeline workflows are not replaced. No database or operator provisioning files were copied."
 }

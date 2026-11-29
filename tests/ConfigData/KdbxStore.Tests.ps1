@@ -1,16 +1,27 @@
 BeforeAll {
     Import-Module $PSScriptRoot\..\..\lab\Secrets\Kdbx\Store.psm1 -Force
+    function New-TestKdbxCheckout {
+        $root = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))
+        $null = New-Item -Path $root -ItemType Directory
+        git -C $root init --quiet
+        if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the synthetic Git checkout.' }
+        [IO.File]::WriteAllText((Join-Path $root '.gitignore'), "/.local/`n")
+        & (Get-Module Store) { param($Root) $script:RepositoryRoot = $Root } $root
+        return $root
+    }
 }
 Describe 'Separate KDBX operator storage' {
     BeforeEach {
         $path = Join-Path $TestDrive "$([Guid]::NewGuid().ToString('N'))\operator.kdbx"
         $password = ConvertTo-SecureString 'synthetic-long-passphrase' -AsPlainText -Force
         $previousPath = $env:M365DSC_SECRET_STORE
+        $previousRoot = & (Get-Module Store) { $script:RepositoryRoot }
     }
     AfterEach {
         Close-M365DscSecretStore
         $password.Dispose()
         $env:M365DSC_SECRET_STORE = $previousPath
+        & (Get-Module Store) { param($Root) $script:RepositoryRoot = $Root } $previousRoot
     }
     It 'Opens a copied encrypted database with only the password, rejects a wrong password and coexists with Azure modules' {
         Open-M365DscSecretStore -Path $path -Password $password -Create
@@ -36,9 +47,42 @@ Describe 'Separate KDBX operator storage' {
         finally { $restored.Dispose() }
         [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($copy)) | Should -Not -Match 'synthetic-secret-value'
     }
-    It 'Rejects Git checkout paths without creating any database' {
+    It 'Rejects non-ignored Git checkout directories even when the database extension is ignored' {
         { Open-M365DscSecretStore -Path "$PSScriptRoot\operator.kdbx" -Password $password -Create } |
-            Should -Throw '*outside every Git checkout*'
+            Should -Throw '*entire KDBX directory must be ignored*'
+        Test-Path -LiteralPath "$PSScriptRoot\operator.kdbx" | Should -BeFalse
+    }
+    It 'Creates and reopens the repo-relative default independently of the current directory and ignores all recovery files' {
+        $root = New-TestKdbxCheckout
+        $env:M365DSC_SECRET_STORE = $null
+        Push-Location -LiteralPath $TestDrive
+        try {
+            Open-M365DscSecretStore -Password $password -Create
+            $expectedPath = Join-Path $root '.local\Secrets\operator.kdbx'
+            $env:M365DSC_SECRET_STORE | Should -Be $expectedPath
+            $deployment = Get-M365DscDeploymentId
+            Set-M365DscSecret -Name test -Value $password
+            $ignored = @(git -C $root check-ignore -- '.local/Secrets/operator.kdbx' '.local/Secrets/operator.kdbx.bak' `
+                    '.local/Secrets/operator.kdbx.lock' '.local/Secrets/operator.kdbx.synthetic.tmp')
+            $LASTEXITCODE | Should -Be 0
+            $ignored | Should -HaveCount 4
+            @(git -C $root ls-files --others --exclude-standard) | Should -Not -Match 'operator\.kdbx'
+            Close-M365DscSecretStore
+            Open-M365DscSecretStore -Path '.local\Secrets\operator.kdbx' -Password $password
+            Get-M365DscDeploymentId | Should -Be $deployment
+        } finally { Pop-Location }
+    }
+    It 'Refuses a force-tracked database even inside an ignored private directory' {
+        $root = New-TestKdbxCheckout
+        $directory = Join-Path $root '.local\Secrets[1]'
+        $null = New-Item -Path $directory -ItemType Directory
+        $trackedPath = Join-Path $directory 'operator.kdbx'
+        [IO.File]::WriteAllText($trackedPath, 'synthetic-tracked-file')
+        git -C $root --literal-pathspecs add --force -- '.local/Secrets[1]/operator.kdbx'
+        $LASTEXITCODE | Should -Be 0
+        { Open-M365DscSecretStore -Path '.local\Secrets[1]\operator.kdbx' -Password $password } |
+            Should -Throw '*contains tracked files*'
+        [IO.File]::ReadAllText($trackedPath) | Should -Be 'synthetic-tracked-file'
     }
     It 'Retries incorrect and empty interactive passphrases without changing the saved database' {
         Open-M365DscSecretStore -Path $path -Password $password -Create
@@ -49,26 +93,109 @@ Describe 'Separate KDBX operator storage' {
         $answers.Enqueue((ConvertTo-SecureString 'synthetic-incorrect' -AsPlainText -Force))
         $answers.Enqueue([securestring]::new())
         $answers.Enqueue($password.Copy())
-        Mock Read-Host -ModuleName Store { $answers.Dequeue() }
+        Mock Read-Host -ModuleName Store { '' }
+        Mock Read-Host -ModuleName Store { $answers.Dequeue() } -ParameterFilter { $AsSecureString }
         Mock Write-Warning -ModuleName Store {}
         Open-M365DscSecretStore -Path $path
         Get-M365DscDeploymentId | Should -Be $deploymentId
         (Get-FileHash -LiteralPath $path).Hash | Should -Be $hash
         Should -Invoke Read-Host -ModuleName Store -Times 3 -Exactly -ParameterFilter { $AsSecureString }
+        Should -Invoke Read-Host -ModuleName Store -Times 3 -Exactly -ParameterFilter { $Prompt -like 'KDBX database:*' }
         Should -Invoke Write-Warning -ModuleName Store -Times 2 -Exactly -ParameterFilter { $Message -like '*Ctrl+C*' }
     }
     It 'Does not prompt again for a locked database or an explicit incorrect password' {
         Open-M365DscSecretStore -Path $path -Password $password -Create
         Close-M365DscSecretStore
-        Mock Read-Host -ModuleName Store { $password.Copy() }
+        Mock Read-Host -ModuleName Store { '' }
+        Mock Read-Host -ModuleName Store { $password.Copy() } -ParameterFilter { $AsSecureString }
         $lock = [IO.File]::Open("$path.lock", [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
         try { { Open-M365DscSecretStore -Path $path } | Should -Throw '*Could not open*' }
         finally { $lock.Dispose() }
-        Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly
+        Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly -ParameterFilter { $AsSecureString }
         $wrong = ConvertTo-SecureString 'synthetic-incorrect' -AsPlainText -Force
         try { { Open-M365DscSecretStore -Path $path -Password $wrong } | Should -Throw '*Could not open*' }
         finally { $wrong.Dispose() }
-        Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly
+        Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly -ParameterFilter { $AsSecureString }
+    }
+    It 'Offers creation again after a wrong passphrase and creates a separate database without changing the original' {
+        Open-M365DscSecretStore -Path $path -Password $password -Create
+        $oldDeployment = Get-M365DscDeploymentId
+        Close-M365DscSecretStore
+        $oldHash = (Get-FileHash -LiteralPath $path).Hash
+        $newPath = Join-Path $TestDrive 'fresh\operator.kdbx'
+        $choices = [Collections.Generic.Queue[string]]::new()
+        $choices.Enqueue('1')
+        $choices.Enqueue('2')
+        $secrets = [Collections.Generic.Queue[securestring]]::new()
+        foreach ($value in 'incorrect-synthetic-passphrase','synthetic-new-passphrase','synthetic-new-passphrase') {
+            $secrets.Enqueue((ConvertTo-SecureString $value -AsPlainText -Force))
+        }
+        Mock Read-Host -ModuleName Store { $choices.Dequeue() } -ParameterFilter { $Prompt -like 'KDBX database:*' }
+        Mock Read-Host -ModuleName Store { $newPath } -ParameterFilter { $Prompt -like 'New KDBX database path*' }
+        Mock Read-Host -ModuleName Store { $secrets.Dequeue() } -ParameterFilter { $AsSecureString }
+        Mock Write-Warning -ModuleName Store {}
+        Open-M365DscSecretStore -Path $path
+        Get-M365DscDeploymentId | Should -Not -Be $oldDeployment
+        $env:M365DSC_SECRET_STORE | Should -Be $newPath
+        Test-M365DscSecret ProjectSettings | Should -BeFalse
+        (Get-FileHash -LiteralPath $path).Hash | Should -Be $oldHash
+        Should -Invoke Read-Host -ModuleName Store -Times 2 -Exactly -ParameterFilter {
+            $Prompt -like 'KDBX database:*' -and $Prompt -match '\[2\] Create a new database from scratch'
+        }
+        Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly -ParameterFilter { $Prompt -eq 'Confirm KDBX passphrase' }
+        Close-M365DscSecretStore
+        Open-M365DscSecretStore -Path $path -Password $password
+        Get-M365DscDeploymentId | Should -Be $oldDeployment
+    }
+    It 'Rejects invalid choices and occupied creation paths without overwriting or asking for a passphrase first' {
+        Open-M365DscSecretStore -Path $path -Password $password -Create
+        $deployment = Get-M365DscDeploymentId
+        Close-M365DscSecretStore
+        $hash = (Get-FileHash -LiteralPath $path).Hash
+        $choices = [Collections.Generic.Queue[string]]::new()
+        foreach ($choice in 'invalid','2','1') { $choices.Enqueue($choice) }
+        Mock Read-Host -ModuleName Store { $choices.Dequeue() } -ParameterFilter { $Prompt -like 'KDBX database:*' }
+        Mock Read-Host -ModuleName Store { $path } -ParameterFilter { $Prompt -like 'New KDBX database path*' }
+        Mock Read-Host -ModuleName Store { $password.Copy() } -ParameterFilter { $AsSecureString }
+        Mock Write-Warning -ModuleName Store {}
+        Open-M365DscSecretStore -Path $path
+        Get-M365DscDeploymentId | Should -Be $deployment
+        (Get-FileHash -LiteralPath $path).Hash | Should -Be $hash
+        Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly -ParameterFilter { $AsSecureString }
+        Should -Invoke Write-Warning -ModuleName Store -Times 1 -Exactly -ParameterFilter { $Message -like '*already exists*' }
+        Should -Invoke Write-Warning -ModuleName Store -Times 1 -Exactly -ParameterFilter { $Message -like '*No database was selected*' }
+    }
+    It 'Creates a new database in a unique ignored repo-relative directory when its path prompt is left empty' {
+        Open-M365DscSecretStore -Path $path -Password $password -Create
+        Close-M365DscSecretStore
+        $root = New-TestKdbxCheckout
+        Mock Read-Host -ModuleName Store { '2' } -ParameterFilter { $Prompt -like 'KDBX database:*' }
+        Mock Read-Host -ModuleName Store { '' } -ParameterFilter { $Prompt -like 'New KDBX database path*' }
+        Mock Read-Host -ModuleName Store { $password.Copy() } -ParameterFilter { $AsSecureString }
+        Mock Write-Warning -ModuleName Store {}
+        Open-M365DscSecretStore -Path $path
+        $env:M365DSC_SECRET_STORE | Should -BeLike "$root\.local\Secrets-*\operator.kdbx"
+        Test-Path -LiteralPath $env:M365DSC_SECRET_STORE | Should -BeTrue
+        Test-Path -LiteralPath $path | Should -BeTrue
+    }
+    It 'Requires matching new passphrases before creating a database' {
+        $answers = [Collections.Generic.Queue[securestring]]::new()
+        $answers.Enqueue($password.Copy())
+        $answers.Enqueue((ConvertTo-SecureString 'synthetic-other-passphrase' -AsPlainText -Force))
+        Mock Read-Host -ModuleName Store { $answers.Dequeue() } -ParameterFilter { $AsSecureString }
+        { Open-M365DscSecretStore -Path $path -Create } | Should -Throw '*passphrases do not match*'
+        Test-Path -LiteralPath $path | Should -BeFalse
+        Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly -ParameterFilter { $Prompt -eq 'Confirm KDBX passphrase' }
+    }
+    It 'Never overwrites a file that appears after the initial new-database path check' {
+        $null = New-Item -Path (Split-Path $path -Parent) -ItemType Directory
+        Mock Read-Host -ModuleName Store { $password.Copy() } -ParameterFilter { $AsSecureString }
+        Mock Read-Host -ModuleName Store {
+            [IO.File]::WriteAllText($path, 'synthetic-concurrent-file')
+            $password.Copy()
+        } -ParameterFilter { $Prompt -eq 'Confirm KDBX passphrase' }
+        { Open-M365DscSecretStore -Path $path -Create } | Should -Throw '*Could not open*'
+        [IO.File]::ReadAllText($path) | Should -Be 'synthetic-concurrent-file'
     }
     It 'Hydrates only credentials and reads environment metadata from YAML-backed Datum without Key Vault access' {
         Import-Module $PSScriptRoot\..\..\lab\Secrets\SecretBackend.psm1 -Force
@@ -250,9 +377,10 @@ Describe 'Separate KDBX operator storage' {
         $bytes[$bytes.Length - 20] = $bytes[$bytes.Length - 20] -bxor 1
         [IO.File]::WriteAllBytes($path, $bytes)
         { Open-M365DscSecretStore -Path $path -Password $password } | Should -Throw '*Could not open*'
-        Mock Read-Host -ModuleName Store { $password.Copy() }
+        Mock Read-Host -ModuleName Store { '' }
+        Mock Read-Host -ModuleName Store { $password.Copy() } -ParameterFilter { $AsSecureString }
         { Open-M365DscSecretStore -Path $path } | Should -Throw '*Could not open*'
-        Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly
+        Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly -ParameterFilter { $AsSecureString }
     }
     It 'Recovers the encrypted PFX attachment with its original private key' {
         Open-M365DscSecretStore -Path $path -Password $password -Create

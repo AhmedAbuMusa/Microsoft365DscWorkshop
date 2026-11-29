@@ -49,6 +49,7 @@ Describe 'KDBX initialization from available project YAML settings' {
             $Uri -eq 'https://dev.azure.com/synthetic-org/_apis/projects?api-version=7.1'
         }
         (Get-Content -LiteralPath $configPath -Raw) | Should -Be $before
+        Should -Invoke Open-M365DscSecretStore -Times 1 -Exactly -ParameterFilter { $Create -and -not $Password }
     }
     It 'Rejects missing or placeholder non-secret settings without prompting for private replacements' {
         $config.ProjectName = '<ProjectName>'
@@ -68,11 +69,13 @@ Describe 'KDBX initialization from available project YAML settings' {
     }
     It 'Migrates existing records against current YAML without asking for credentials again' {
         Mock Test-M365DscSecret { $true }
+        Set-Content -LiteralPath $databasePath -Value 'synthetic-test-placeholder'
         $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
         $azurePath = Join-Path $TestDrive 'Azure.yml'
         & $initializer -Path $databasePath -ProjectSettingsPath $configPath -AzureSettingsPath $azurePath
         Should -Invoke Read-Host -Times 0 -ParameterFilter { $Prompt -like '*PAT*' -or $Prompt -like '*Worker*' -or -not $AsSecureString }
         Should -Invoke Set-M365DscSecretJson -Times 0
+        Should -Invoke Open-M365DscSecretStore -Times 1 -Exactly -ParameterFilter { -not $Create -and -not $Password }
         Should -Invoke Move-M365DscKdbxEnvironmentConfiguration -Times 1 -Exactly -ParameterFilter { $Path -eq $azurePath }
         Should -Invoke Get-M365DscKdbxProjectSettings -Times 1 -Exactly -ParameterFilter {
             $Datum.Global.ProjectSettings.GitHubRepositoryUrl -eq $config.GitHubRepositoryUrl

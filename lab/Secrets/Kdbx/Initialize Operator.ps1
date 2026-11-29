@@ -7,22 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 & "$PSScriptRoot\Restore Dependencies.ps1"
 Import-Module $PSScriptRoot\Store.psm1 -ErrorAction Stop
-if (-not $Path) { $Path = Join-Path $env:LOCALAPPDATA 'Microsoft365DscWorkshop\Secrets\operator.kdbx' }
-if (Test-Path -LiteralPath $Path) { Open-M365DscSecretStore -Path $Path }
-else
-{
-    $password = Read-Host 'New KDBX passphrase (at least 16 characters)' -AsSecureString
-    $confirmation = Read-Host 'Confirm KDBX passphrase' -AsSecureString
-    try
-    {
-        if ([Net.NetworkCredential]::new('', $password).Password -cne [Net.NetworkCredential]::new('', $confirmation).Password)
-        {
-            throw 'The passphrases do not match.'
-        }
-        Open-M365DscSecretStore -Path $Path -Password $password -Create
-    }
-    finally { $password.Dispose(); $confirmation.Dispose() }
-}
+$Path = Resolve-M365DscKdbxPath -Path $Path
+Open-M365DscSecretStore -Path $Path -Create:(-not (Test-Path -LiteralPath $Path))
 Import-Module powershell-yaml -ErrorAction Stop
 $configuredSettings = Get-Content -LiteralPath $ProjectSettingsPath -Raw -ErrorAction Stop |
     ConvertFrom-Yaml -ErrorAction Stop

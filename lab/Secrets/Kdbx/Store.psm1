@@ -2,6 +2,7 @@
     Justification = 'Source and imported checkouts share one explicitly closed operator session.')]
 param()
 $ErrorActionPreference = 'Stop'
+$script:RepositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 
 function ConvertTo-M365DscKdbxSecureString
 {
@@ -49,16 +50,33 @@ function Import-KdbxLibrary
     [Microsoft365DscWorkshop.KdbxAssemblyLoader]::new($assemblies.ToArray()).LoadLibrary($library)
 }
 
-function Assert-KdbxExternalPath
+function Resolve-M365DscKdbxPath
+{
+    param([string]$Path = $env:M365DSC_SECRET_STORE)
+    if ([string]::IsNullOrWhiteSpace($Path)) { $Path = '.local\Secrets\operator.kdbx' }
+    return [IO.Path]::GetFullPath($Path, $script:RepositoryRoot)
+}
+
+function Assert-KdbxPath
 {
     param([Parameter(Mandatory)][string]$Path)
-    $fullPath = [IO.Path]::GetFullPath($Path)
+    $fullPath = Resolve-M365DscKdbxPath -Path $Path
+    $storeDirectory = Split-Path $fullPath -Parent
     $directory = [IO.DirectoryInfo]::new((Split-Path $fullPath -Parent))
     while ($directory)
     {
         if (Test-Path -LiteralPath (Join-Path $directory.FullName '.git'))
         {
-            throw 'KDBX databases and backups must be outside every Git checkout.'
+            $relativeDirectory = [IO.Path]::GetRelativePath($directory.FullName, $storeDirectory).Replace('\', '/')
+            git -C $directory.FullName check-ignore --quiet --no-index -- "$relativeDirectory/"
+            if ($LASTEXITCODE -eq 1)
+            {
+                throw 'Inside a Git checkout, the entire KDBX directory must be ignored. Use the repo-relative .local\Secrets directory.'
+            }
+            if ($LASTEXITCODE -ne 0) { throw 'Could not verify Git ignore rules for the KDBX directory.' }
+            $trackedFiles = @(git -C $directory.FullName --literal-pathspecs ls-files -- "$relativeDirectory/")
+            if ($LASTEXITCODE -ne 0) { throw 'Could not verify tracked files in the KDBX directory.' }
+            if ($trackedFiles.Count) { throw 'The KDBX directory contains tracked files. Remove them from Git tracking before using it.' }
         }
         if ($directory.Exists -and ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint))
         {
@@ -91,12 +109,11 @@ function Open-M365DscSecretStore
 {
     [CmdletBinding()]
     param(
-        [string]$Path = $(if ($env:M365DSC_SECRET_STORE) { $env:M365DSC_SECRET_STORE }
-            else { Join-Path $env:LOCALAPPDATA 'Microsoft365DscWorkshop\Secrets\operator.kdbx' }),
+        [string]$Path = $(Resolve-M365DscKdbxPath),
         [securestring]$Password,
         [switch]$Create
     )
-    $path = Assert-KdbxExternalPath $Path
+    $path = Assert-KdbxPath $Path
     $exists = Test-Path -LiteralPath $path
     if ($Create -and $exists) { throw 'The operator database already exists; refusing to overwrite it.' }
     if ($global:M365DscKdbxStore)
@@ -109,12 +126,60 @@ function Open-M365DscSecretStore
     $ownsPassword = -not $Password
     while ($true)
     {
-        if ($ownsPassword) { $Password = Read-Host 'KDBX database passphrase' -AsSecureString }
+        if ($ownsPassword -and -not $Create)
+        {
+            $prompt = @(
+                'KDBX database:'
+                "  Current: $path"
+                '  [1] Unlock the existing database'
+                '  [2] Create a new database from scratch (keep the existing one)'
+                ''
+                '  Default: 1 (press Enter)'
+                ''
+                'Select an option'
+            ) -join [Environment]::NewLine
+            $choice = (Read-Host -Prompt $prompt).Trim()
+            if ($choice -in '2','New')
+            {
+                $defaultPath = ".local\Secrets-$([Guid]::NewGuid().ToString('N'))\operator.kdbx"
+                $newPath = Read-Host -Prompt "New KDBX database path (press Enter for '$defaultPath')"
+                if ([string]::IsNullOrWhiteSpace($newPath)) { $newPath = $defaultPath }
+                $newPath = Assert-KdbxPath $newPath
+                if (Test-Path -LiteralPath $newPath)
+                {
+                    Write-Warning 'That path already exists. Choose a new database path; existing databases are never overwritten.'
+                    continue
+                }
+                $path = $newPath
+                $Create = $true
+                Write-Warning 'A new database starts a separate deployment identity with no saved credentials. Existing databases and Azure resources are not deleted.'
+            }
+            elseif ($choice -notin '','1','Unlock')
+            {
+                Write-Warning 'Choose 1/Unlock or 2/New. No database was selected.'
+                continue
+            }
+        }
         $lock = $null
         $database = $null
         $bytes = $null
+        $confirmation = $null
+        $passwordValidated = $false
+        if ($ownsPassword) { $Password = $null }
         try
         {
+            if ($ownsPassword)
+            {
+                $Password = Read-Host -Prompt $(if ($Create) { 'New KDBX passphrase (at least 16 characters)' } else { 'KDBX database passphrase' }) -AsSecureString
+                if ($Create)
+                {
+                    $confirmation = Read-Host 'Confirm KDBX passphrase' -AsSecureString
+                    if ([Net.NetworkCredential]::new('', $Password).Password -cne [Net.NetworkCredential]::new('', $confirmation).Password)
+                    {
+                        throw 'The passphrases do not match.'
+                    }
+                }
+            }
             if ($ownsPassword -and -not $Create -and $Password.Length -eq 0)
             {
                 Write-Warning 'The KDBX passphrase cannot be empty. Try again, or press Ctrl+C to cancel.'
@@ -124,6 +189,7 @@ function Open-M365DscSecretStore
             {
                 throw 'A new KDBX database requires a passphrase of at least 16 characters.'
             }
+            $passwordValidated = $true
             $directory = Split-Path $path -Parent
             $null = New-Item -Path $directory -ItemType Directory -Force
             $unexpectedFiles = @(Get-ChildItem -LiteralPath $directory -Force | Where-Object {
@@ -151,11 +217,16 @@ function Open-M365DscSecretStore
                 $database.KdfParameters = $kdf.GetDefaultParameters()
             }
             else { $database.Open($connection, $key, $null) }
-            $global:M365DscKdbxStore = @{ Path = $path; Database = $database; Lock = $lock }
+            $global:M365DscKdbxStore = @{ Path = $path; Database = $database; Lock = $lock; Creating = [bool]$Create }
             $env:M365DSC_SECRET_STORE = $path
             if ($Create) { Set-M365DscSecretJson -Name '__manifest' -Value @{ SchemaVersion = 1; DeploymentId = [Guid]::NewGuid().ToString('N') } }
             $manifest = Get-KdbxJson '__manifest'
             if ($manifest.SchemaVersion -ne 1 -or -not $manifest.DeploymentId) { throw 'Unsupported or incomplete operator database manifest.' }
+            if ($Create)
+            {
+                Write-Host "Created KDBX database: $path"
+                Write-Host "This session uses the new database. To reuse it in another session, pass -SecretStorePath '$path' to the bootstrap."
+            }
             return
         }
         catch
@@ -163,6 +234,7 @@ function Open-M365DscSecretStore
             Close-M365DscSecretStore
             if ($database) { $database.Close() }
             if ($lock) { $lock.Dispose() }
+            if ($ownsPassword -and -not $passwordValidated) { throw }
             $exception = $_.Exception
             while ($exception -and $exception -isnot [KeePassLib.Keys.InvalidCompositeKeyException])
             {
@@ -178,7 +250,8 @@ function Open-M365DscSecretStore
         finally
         {
             if ($bytes) { [Array]::Clear($bytes, 0, $bytes.Length) }
-            if ($ownsPassword) { $Password.Dispose() }
+            if ($confirmation) { $confirmation.Dispose() }
+            if ($ownsPassword -and $Password) { $Password.Dispose() }
         }
     }
 }
@@ -203,7 +276,12 @@ function Save-KdbxStore
         $state.Database.SaveAs($connection, $false, $null)
         $verify.Open($connection, $state.Database.MasterKey, $null)
         $verify.Close()
-        if (Test-Path -LiteralPath $state.Path)
+        if ($state.Creating)
+        {
+            [IO.File]::Move($temporaryPath, $state.Path)
+            $state.Creating = $false
+        }
+        elseif (Test-Path -LiteralPath $state.Path)
         {
             [IO.File]::Replace($temporaryPath, $state.Path, "$($state.Path).bak")
         }
@@ -432,4 +510,4 @@ function Get-M365DscStoredCertificate
     finally { if ($certificate) { $certificate.Dispose() } }
 }
 
-Export-ModuleMember -Function Open-M365DscSecretStore,Close-M365DscSecretStore,Get-M365DscSecret,Set-M365DscSecret,Test-M365DscSecret,Set-M365DscSecretJson,Get-M365DscDeploymentId,Get-M365DscKdbxProjectSettings,Save-M365DscKdbxEnvironmentConfiguration,Move-M365DscKdbxEnvironmentConfiguration,Update-M365DscDatumFromKdbx,Get-M365DscStoredCertificate
+Export-ModuleMember -Function Resolve-M365DscKdbxPath,Open-M365DscSecretStore,Close-M365DscSecretStore,Get-M365DscSecret,Set-M365DscSecret,Test-M365DscSecret,Set-M365DscSecretJson,Get-M365DscDeploymentId,Get-M365DscKdbxProjectSettings,Save-M365DscKdbxEnvironmentConfiguration,Move-M365DscKdbxEnvironmentConfiguration,Update-M365DscDatumFromKdbx,Get-M365DscStoredCertificate

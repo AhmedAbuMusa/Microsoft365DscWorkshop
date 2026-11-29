@@ -2,6 +2,7 @@ output
 lab/testResults.xml
 /ProjectSettings.private.yml
 /source/Global/Azure.private.yml
+/.local/
 # Portable recovery databases and exportable private-key containers never belong in Git.
 *.kdbx
 *.kdbx.bak

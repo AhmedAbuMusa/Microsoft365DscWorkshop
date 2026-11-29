@@ -76,12 +76,20 @@ workflows, not invoked automatically by this selection.
 The default database path is:
 
 ```text
-%LOCALAPPDATA%\Microsoft365DscWorkshop\Secrets\operator.kdbx
+.local\Secrets\operator.kdbx
 ```
 
-Select another dedicated external directory with `-SecretStorePath` or the
-non-secret `M365DSC_SECRET_STORE` path environment variable. Git checkout paths,
-symbolic links/junctions, and directories containing unrelated files are refused.
+Relative paths resolve against the development checkout, not the current working
+directory. The whole `.local` directory is ignored by Git, including databases,
+encrypted backups, lock files, and temporary save files. Inside any Git checkout,
+the store refuses directories that are not entirely ignored or contain tracked
+files. Never force-add the database or its recovery files to Git.
+Password encryption reduces risk but does not make publishing credentials safe:
+stolen databases permit offline passphrase guessing, and deletion of the checkout
+also removes its local database. Keep a separate encrypted recovery backup.
+Select another dedicated directory with `-SecretStorePath` or the non-secret
+`M365DSC_SECRET_STORE` path environment variable; absolute external paths still work.
+Symbolic links/junctions and directories containing unrelated files are refused.
 The directory ACL is restricted to the current Windows user and SYSTEM.
 
 Configure all non-secret project and worker settings in `ProjectSettings.yml`.
@@ -95,6 +103,20 @@ is accepted for compatibility; prefer leaving a placeholder in YAML.
 Only the PAT and VM password are saved in the project credential record.
 Existing databases are unlocked without re-prompting for saved credentials,
 never overwritten or populated from Key Vault.
+Before every interactive existing-database passphrase attempt, choose **1 / Unlock**
+(the Enter default) or **2 / New** to create a database from scratch instead.
+The new-database option asks for an unused path, then a new passphrase and confirmation.
+Enter accepts a unique repo-relative `.local\Secrets-<id>` directory.
+Existing databases and Azure resources are never deleted or overwritten.
+A fresh database receives a new deployment identity and collects fresh project
+credentials during initialization; it does not reuse the old database's checkpoints.
+The selected path is displayed and used for the rest of the session. In a later
+session, reuse it with `-SecretStorePath` or `M365DSC_SECRET_STORE`.
+Existing databases are not automatically moved from the old `%LOCALAPPDATA%`
+default. To keep using one, select its absolute path explicitly; to relocate it,
+close the store and copy the database and encrypted backup into a dedicated ignored
+directory. Do not initialize a fresh database when intending to recover the old one.
+Already unlocked stores and calls with an explicit `-Password` do not prompt.
 An incorrect or empty passphrase at the existing-database prompt is retried in
 the same phase; press Ctrl+C to cancel. Lock, permission, and database-integrity
 errors still stop explicitly. Calls supplying `-Password` fail without prompting.

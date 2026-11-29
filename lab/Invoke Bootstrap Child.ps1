@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$LogPath
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\InteractiveInput.ps1"
 Import-Module "$PSScriptRoot\BootstrapLogging.psm1" -ErrorAction Stop
 $arguments = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($EncodedArguments)) |
     ConvertFrom-Json -AsHashtable -ErrorAction Stop
@@ -15,6 +16,11 @@ try
 }
 catch
 {
+    if (Test-M365DscInputCancellation -ErrorRecord $_)
+    {
+        'Input cancelled: bootstrap child stopped at the operator request.' | Write-M365DscBootstrapOutput -LogPath $LogPath
+        exit 130
+    }
     $_ | Write-M365DscBootstrapOutput -LogPath $LogPath
     exit 1
 }

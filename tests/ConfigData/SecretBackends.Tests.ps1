@@ -33,7 +33,8 @@ Describe 'Explicit side-by-side backend routing' {
         Select-M365DscSecretBackend -Datum $datum | Should -Be 'Kdbx'
         Should -Invoke -ModuleName SecretBackend Read-Host -Times 2 -Exactly -ParameterFilter { $Prompt -like '*Default: Kdbx*' }
         Mock -ModuleName SecretBackend Read-Host { 'invalid' }
-        { Select-M365DscSecretBackend -Datum $datum } | Should -Throw '*No backend was selected*'
+        Mock -ModuleName SecretBackend Read-Host { '2' } -ParameterFilter { $Prompt -like 'Input retry:*' }
+        { Select-M365DscSecretBackend -Datum $datum } | Should -Throw '*cancelled*'
     }
     It 'Always prompts at bootstrap startup even when the legacy SecretBackend argument is supplied' {
         $tokens = $null
@@ -41,10 +42,11 @@ Describe 'Explicit side-by-side backend routing' {
         $ast = [Management.Automation.Language.Parser]::ParseFile(
             "$PSScriptRoot\..\..\lab\Start Azure Lab.ps1", [ref]$tokens, [ref]$errors)
         $errors | Should -BeNullOrEmpty
-        $selection = $ast.EndBlock.Statements | Where-Object {
-            $_ -is [Management.Automation.Language.AssignmentStatementAst] -and
-            $_.Extent.Text -match '^\$SecretBackend = Select-M365DscSecretBackend'
-        }
+        $selection = $ast.Find({
+            param($Node)
+            $Node -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $Node.Extent.Text -match '^\$SecretBackend = Select-M365DscSecretBackend'
+        }, $true)
         $selection | Should -Not -BeNullOrEmpty
         $SecretBackend = 'KeyVault'
         Mock Select-M365DscSecretBackend {

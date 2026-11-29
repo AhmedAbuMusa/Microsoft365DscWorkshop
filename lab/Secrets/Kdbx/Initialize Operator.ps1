@@ -5,6 +5,7 @@ param(
     [string]$AzureSettingsPath = "$PSScriptRoot\..\..\..\source\Global\Azure.yml"
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\..\..\InteractiveInput.ps1"
 & "$PSScriptRoot\Restore Dependencies.ps1"
 Import-Module $PSScriptRoot\Store.psm1 -ErrorAction Stop
 $Path = Resolve-M365DscKdbxPath -Path $Path
@@ -46,30 +47,26 @@ if (Test-M365DscSecret 'ProjectSettings')
     return
 }
 $settings = [ordered]@{ BuildAgents = @{} }
-$pat = Read-Host 'Short-lived bootstrap Azure DevOps PAT' -AsSecureString
+$pat = $null
 $vmPassword = $null
 try
 {
+    $pat = Read-M365DscValidatedInput -Prompt 'Short-lived bootstrap Azure DevOps PAT' -AsSecureString `
+        -Rules "Non-empty, unexpired PAT for '$($configuredSettings.OrganizationName)', with permission to list projects and the permissions needed by the workshop." `
+        -Validate { param($Value) Get-M365DscAzureDevOpsPatValidationError -OrganizationName $configuredSettings.OrganizationName -PersonalAccessToken $Value }
     $configuredPassword = [string]$configuredWorker.Password
-    if ([string]::IsNullOrWhiteSpace($configuredPassword) -or $configuredPassword -match '^\s*<.*>\s*$')
+    $initialPassword = $null
+    if (-not [string]::IsNullOrWhiteSpace($configuredPassword) -and $configuredPassword -notmatch '^\s*<.*>\s*$')
     {
-        $vmPassword = Read-Host 'Worker VM administrator password' -AsSecureString
+        $initialPassword = [securestring]::new()
+        foreach ($character in $configuredPassword.ToCharArray()) { $initialPassword.AppendChar($character) }
+        $initialPassword.MakeReadOnly()
     }
-    else
-    {
-        $vmPassword = [securestring]::new()
-        foreach ($character in $configuredPassword.ToCharArray()) { $vmPassword.AppendChar($character) }
-        $vmPassword.MakeReadOnly()
-    }
+    $vmPassword = Read-M365DscValidatedInput -Prompt 'Worker VM administrator password' -AsSecureString -InitialValue $initialPassword `
+        -Rules 'At least 12 characters; include at least three of uppercase letters, lowercase letters, digits, and symbols.' `
+        -Validate { param($Value) Get-M365DscBuildAgentPasswordValidationError -Password $Value }
     $plainPassword = [Net.NetworkCredential]::new('', $vmPassword).Password
-    $classes = @([bool]($plainPassword -cmatch '[A-Z]'), [bool]($plainPassword -cmatch '[a-z]'),
-        [bool]($plainPassword -match '\d'), [bool]($plainPassword -match '[^A-Za-z0-9]')).Where({ $_ }).Count
-    if ($vmPassword.Length -lt 12 -or $classes -lt 3) { throw 'Use a VM password of at least 12 characters with three character classes.' }
-    if (-not $pat.Length) { throw 'A non-empty bootstrap PAT is required.' }
     $plainToken = [Net.NetworkCredential]::new('', $pat).Password
-    $authorization = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(":$plainToken"))
-    Invoke-RestMethod -Uri "https://dev.azure.com/$($configuredSettings.OrganizationName)/_apis/projects?api-version=7.1" `
-        -Headers @{ Authorization = "Basic $authorization" } -TimeoutSec 30 -ErrorAction Stop | Out-Null
     $settings.PersonalAccessToken = $plainToken
     $settings.BuildAgents.Password = $plainPassword
     Set-M365DscSecretJson -Name 'ProjectSettings' -Value $settings
@@ -77,7 +74,7 @@ try
 }
 finally
 {
-    $pat.Dispose()
+    if ($pat) { $pat.Dispose() }
     if ($vmPassword) { $vmPassword.Dispose() }
     $configuredPassword = $null
     $configuredSettings = $null

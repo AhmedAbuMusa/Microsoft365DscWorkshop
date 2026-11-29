@@ -1,4 +1,5 @@
 BeforeAll {
+    . "$PSScriptRoot\..\..\lab\InteractiveInput.ps1"
     Import-Module "$PSScriptRoot\..\..\lab\BootstrapLogging.psm1" -Force
     $bootstrapPath = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Start Azure Lab.ps1'
     $tokens = $null
@@ -339,6 +340,27 @@ Describe 'Azure lab bootstrap checkpoint' {
         $script:PhaseMessages | Where-Object { $_ -like '*finished:*' } |
             Should -Match 'Phase 01/13 finished: .*Status: Skipped.*Elapsed: [0-9.,]+s'
         $script:PhaseMessages | Should -Contain 'Skipping phase 01/13: all required dependency versions are already installed.'
+        $script:BootstrapPhaseTimer.IsRunning | Should -BeFalse
+    }
+    It 'Marks operator cancellation as cancelled and leaves the interrupted stage resumable' {
+        $script:BootstrapLogPath = Join-Path $TestDrive 'input-cancellation.log'
+        $script:BootstrapCheckpoint.CompletedStages = @('import-repository')
+        { Invoke-BootstrapStage -Index 9 -Name register-applications -Description 'Registration' -Action {
+                throw [OperationCanceledException]::new('Input cancelled by the operator.')
+            } } | Should -Throw '*Input cancelled*'
+        $saved = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json -AsHashtable
+        $saved.CompletedStages | Should -Be @('import-repository')
+        $saved.CurrentStage | Should -Be 'register-applications'
+        ($script:PhaseMessages -join "`n") | Should -Match 'Status: Cancelled'
+        ($script:PhaseMessages -join "`n") | Should -Not -Match 'Status: Failed'
+        (Get-Content -LiteralPath $script:BootstrapLogPath -Raw) | Should -Not -Match '\[Error\]'
+    }
+    It 'Stops phase 2 cleanly on input cancellation rather than reporting a failure' {
+        $repositoryRoot = $TestDrive
+        Mock Import-Module { throw [OperationCanceledException]::new('Input cancelled by the operator.') }
+        . ($script:InitialPhaseActions[2])
+        ($script:PhaseMessages -join "`n") | Should -Match 'Phase 02/13 finished: .*Status: Cancelled'
+        ($script:PhaseMessages -join "`n") | Should -Not -Match 'Status: Failed'
         $script:BootstrapPhaseTimer.IsRunning | Should -BeFalse
     }
 

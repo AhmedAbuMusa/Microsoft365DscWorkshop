@@ -121,7 +121,20 @@ else
         Write-Host "  Run details  : $buildUrl" -ForegroundColor DarkCyan
     }
 
-    $selection = Read-Host 'Enter the build ID(s) to requeue, separated by commas, or press Enter to cancel'
+    $selection = Read-M365DscValidatedInput -Prompt 'Enter the build ID(s) to requeue, separated by commas, or press Enter to cancel' `
+        -Rules 'Enter one or more numeric build IDs from the displayed list, separated by commas. Enter queues nothing.' -AllowEmpty `
+        -Validate {
+            param($Value)
+            if (-not $Value) { return }
+            foreach ($part in ($Value -split ','))
+            {
+                $id = 0
+                if (-not [int]::TryParse($part.Trim(), [ref]$id) -or $id -notin $canceledBuilds.id)
+                {
+                    return 'Enter only numeric build IDs from the displayed list, separated by commas; do not leave empty items.'
+                }
+            }
+        }
     if ([string]::IsNullOrWhiteSpace($selection))
     {
         Write-Host 'No runs selected; nothing was queued.'
@@ -130,24 +143,9 @@ else
 
     $selectedIds = @(
         $selection -split ',' |
-            ForEach-Object { $_.Trim() } |
-                Where-Object { $_ } |
-                    ForEach-Object {
-                        $parsedId = 0
-                        if (-not [int]::TryParse($_, [ref]$parsedId))
-                        {
-                            throw "Invalid build ID '$($_)'. Enter numeric IDs separated by commas."
-                        }
-
-                        $parsedId
-                    } |
-                        Select-Object -Unique
+            ForEach-Object { [int]$_.Trim() } |
+                Select-Object -Unique
     )
-    $unknownBuildIds = @($selectedIds | Where-Object { $_ -notin $canceledBuilds.id })
-    if ($unknownBuildIds.Count -gt 0)
-    {
-        throw "Build ID(s) were not listed as recent canceled M365DSC runs: $($unknownBuildIds -join ', ')."
-    }
 
     $selectedBuilds = @($canceledBuilds | Where-Object { $_.id -in $selectedIds })
 }

@@ -2,6 +2,7 @@
     Justification = 'Source and imported checkouts share one explicitly closed operator session.')]
 param()
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\..\..\InteractiveInput.ps1"
 $script:RepositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 
 function ConvertTo-M365DscKdbxSecureString
@@ -138,26 +139,35 @@ function Open-M365DscSecretStore
                 ''
                 'Select an option'
             ) -join [Environment]::NewLine
-            $choice = (Read-Host -Prompt $prompt).Trim()
+            $choice = Read-M365DscValidatedInput -Prompt $prompt -DefaultValue '1' `
+                -Rules 'Choose 1/Unlock or 2/New; Enter unlocks the existing database.' `
+                -Validate { param($Value) if ($Value -notin '1','2','Unlock','New') { 'Choose 1/Unlock or 2/New. No database was selected.' } }
             if ($choice -in '2','New')
             {
                 $defaultPath = ".local\Secrets-$([Guid]::NewGuid().ToString('N'))\operator.kdbx"
-                $newPath = Read-Host -Prompt "New KDBX database path (press Enter for '$defaultPath')"
-                if ([string]::IsNullOrWhiteSpace($newPath)) { $newPath = $defaultPath }
+                $newPath = Read-M365DscValidatedInput -Prompt "New KDBX database path (press Enter for '$defaultPath')" -DefaultValue $defaultPath `
+                    -Rules 'Use an unused file in a dedicated directory containing no unrelated files. Relative paths start at the development root. In-repo directories must be entirely Git-ignored and untracked; no symbolic links/junctions.' `
+                    -Validate {
+                        param($Value)
+                        try
+                        {
+                            $candidate = Assert-KdbxPath $Value
+                            if (Test-Path -LiteralPath $candidate) { return 'That path already exists. Existing databases are never overwritten.' }
+                            $parent = Split-Path $candidate -Parent
+                            if ((Test-Path -LiteralPath $parent) -and @(Get-ChildItem -LiteralPath $parent -Force).Count)
+                            {
+                                return 'Use an empty dedicated directory for the new database.'
+                            }
+                        }
+                        catch [ArgumentException], [IO.IOException], [Management.Automation.RuntimeException]
+                        {
+                            return $_.Exception.Message
+                        }
+                    }
                 $newPath = Assert-KdbxPath $newPath
-                if (Test-Path -LiteralPath $newPath)
-                {
-                    Write-Warning 'That path already exists. Choose a new database path; existing databases are never overwritten.'
-                    continue
-                }
                 $path = $newPath
                 $Create = $true
                 Write-Warning 'A new database starts a separate deployment identity with no saved credentials. Existing databases and Azure resources are not deleted.'
-            }
-            elseif ($choice -notin '','1','Unlock')
-            {
-                Write-Warning 'Choose 1/Unlock or 2/New. No database was selected.'
-                continue
             }
         }
         $lock = $null
@@ -170,20 +180,15 @@ function Open-M365DscSecretStore
         {
             if ($ownsPassword)
             {
-                $Password = Read-Host -Prompt $(if ($Create) { 'New KDBX passphrase (at least 16 characters)' } else { 'KDBX database passphrase' }) -AsSecureString
+                $Password = Read-M365DscValidatedInput -Prompt $(if ($Create) { 'New KDBX passphrase (at least 16 characters)' } else { 'KDBX database passphrase' }) -AsSecureString `
+                    -Rules $(if ($Create) { 'At least 16 characters. Use a strong, unique passphrase; confirmation must match exactly.' } else { 'Enter the non-empty passphrase for this database.' }) `
+                    -Validate { param($Value) if ($Create -and $Value.Length -lt 16) { 'A new KDBX database requires at least 16 characters.' } }
                 if ($Create)
                 {
-                    $confirmation = Read-Host 'Confirm KDBX passphrase' -AsSecureString
-                    if ([Net.NetworkCredential]::new('', $Password).Password -cne [Net.NetworkCredential]::new('', $confirmation).Password)
-                    {
-                        throw 'The passphrases do not match.'
-                    }
+                    $confirmation = Read-M365DscValidatedInput -Prompt 'Confirm KDBX passphrase' -AsSecureString `
+                        -Rules 'Enter exactly the same passphrase, including capitalization and spaces.' `
+                        -Validate { param($Value) if ([Net.NetworkCredential]::new('', $Password).Password -cne [Net.NetworkCredential]::new('', $Value).Password) { 'The passphrases do not match.' } }
                 }
-            }
-            if ($ownsPassword -and -not $Create -and $Password.Length -eq 0)
-            {
-                Write-Warning 'The KDBX passphrase cannot be empty. Try again, or press Ctrl+C to cancel.'
-                continue
             }
             if ($Password.Length -eq 0 -or ($Create -and $Password.Length -lt 16))
             {
@@ -242,7 +247,12 @@ function Open-M365DscSecretStore
             }
             if ($ownsPassword -and -not $Create -and $exception)
             {
-                Write-Warning 'The KDBX passphrase was not accepted. Try again, or press Ctrl+C to cancel.'
+                Confirm-M365DscInputRetry -Message 'The KDBX passphrase was not accepted. Retry to unlock or create a different database.'
+                continue
+            }
+            if ($ownsPassword)
+            {
+                Confirm-M365DscInputRetry -Message 'Could not open/create the KDBX database. Check its path, integrity, permissions and lock before retrying.'
                 continue
             }
             throw [InvalidOperationException]::new('Could not open the KDBX database. Check its passphrase, integrity, permissions and lock.', $_.Exception)

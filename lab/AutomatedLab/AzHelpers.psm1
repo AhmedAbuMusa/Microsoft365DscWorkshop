@@ -1,4 +1,5 @@
 Import-Module -Name $PSScriptRoot\CertHelpers.psm1 -Force
+. "$PSScriptRoot\..\InteractiveInput.ps1"
 
 function Get-M365DscAgentResourceGroupName
 {
@@ -897,14 +898,9 @@ function Connect-M365DscEnvironmentContext
             Write-Host ("[{0}] {1} ({2})" -f ($index + 1), $subscriptions[$index].Name, $subscriptions[$index].Id)
         }
 
-        $selection = Read-Host -Prompt 'Subscription number'
-        $selectionNumber = 0
-        if (-not [int]::TryParse($selection, [ref]$selectionNumber) -or
-            $selectionNumber -lt 1 -or
-            $selectionNumber -gt $subscriptions.Count)
-        {
-            throw "The subscription selection '$selection' is invalid."
-        }
+        $selection = Read-M365DscValidatedInput -Prompt 'Subscription number' -Rules "Choose a whole number from 1 to $($subscriptions.Count)." `
+            -Validate { param($Value) $number = 0; if (-not [int]::TryParse($Value, [ref]$number) -or $number -lt 1 -or $number -gt $subscriptions.Count) { "Choose a number from 1 to $($subscriptions.Count)." } }
+        $selectionNumber = [int]$selection
         $selectedSubscription = @($subscriptions[$selectionNumber - 1])
     }
     elseif ($subscriptions.Count -gt 1)

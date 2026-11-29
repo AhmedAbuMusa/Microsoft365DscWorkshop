@@ -118,8 +118,21 @@ close the store and copy the database and encrypted backup into a dedicated igno
 directory. Do not initialize a fresh database when intending to recover the old one.
 Already unlocked stores and calls with an explicit `-Password` do not prompt.
 An incorrect or empty passphrase at the existing-database prompt is retried in
-the same phase; press Ctrl+C to cancel. Lock, permission, and database-integrity
-errors still stop explicitly. Calls supplying `-Password` fail without prompting.
+the same phase with **Retry / Cancel** choices; press Ctrl+C to cancel.
+Interactive lock, permission, and database-integrity failures explain what to
+check and offer retry/cancel without replacing the database. Calls supplying
+`-Password` still fail without prompting.
+New passphrases require at least 16 characters; confirmation must match exactly,
+including capitalization and spaces. Invalid confirmation retries confirmation,
+not the already-entered passphrase.
+Worker passwords require at least 12 characters and at least three of uppercase
+letters, lowercase letters, digits, and symbols. Invalid worker passwords retry
+only that prompt, retaining the validated PAT. The PAT must be non-empty,
+unexpired, and accepted by the selected Azure DevOps organization with permission
+to list projects; later workshop actions require their corresponding permissions.
+PAT validation failures explain token/access or connectivity problems and offer
+retry/cancel without printing the token. Project credentials are persisted only
+after both the PAT and worker password validate.
 Keep credential placeholders in YAML. Tenant domains and workload flags, plus
 discovered tenant/subscription IDs and application/certificate identifiers, live
 in `source/Global/Azure.yml`. Registration updates discovered identifiers there

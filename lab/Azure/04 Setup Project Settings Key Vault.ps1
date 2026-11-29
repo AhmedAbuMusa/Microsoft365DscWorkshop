@@ -16,23 +16,7 @@ Import-Module -Name Az.Resources -RequiredVersion $requiredModuleVersions['Az.Re
 Import-Module -Name Datum -ErrorAction Stop
 Import-Module -Name Datum.ProtectedData -ErrorAction Stop
 Import-Module -Name $PSScriptRoot\AzHelpers.psm1 -Force -ErrorAction Stop
-
-function Get-HttpStatusCode
-{
-    param
-    (
-        [Parameter(Mandatory)]
-        [System.Management.Automation.ErrorRecord]$ErrorRecord
-    )
-
-    $response = $ErrorRecord.Exception.Response
-    if ($response -and $response.StatusCode)
-    {
-        return [int]$response.StatusCode
-    }
-
-    return 0
-}
+. "$PSScriptRoot\..\InteractiveInput.ps1"
 
 function Test-AzureDevOpsPersonalAccessToken
 {
@@ -45,61 +29,9 @@ function Test-AzureDevOpsPersonalAccessToken
         [securestring]$PersonalAccessToken
     )
 
-    $plainToken = ConvertTo-M365DscPlainText -Value $PersonalAccessToken
-    $authorization = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(":$plainToken"))
-    $uri = "https://dev.azure.com/$OrganizationName/_apis/projects?api-version=7.1"
-    try
-    {
-        Invoke-RestMethod `
-            -Uri $uri `
-            -Method Get `
-            -Headers @{ Authorization = "Basic $authorization" } `
-            -TimeoutSec 30 `
-            -ErrorAction Stop | Out-Null
-        return $true
-    }
-    catch
-    {
-        $statusCode = Get-HttpStatusCode -ErrorRecord $_
-        if ($statusCode -eq 401)
-        {
-            return $false
-        }
-        if ($statusCode -eq 403)
-        {
-            throw "The PAT is recognized by Azure DevOps organization '$OrganizationName' but lacks permission to list projects. Create a PAT with the permissions required by this workshop."
-        }
-        throw "Could not validate the PAT against Azure DevOps organization '$OrganizationName' (HTTP status $statusCode). $($_.Exception.Message)"
-    }
-}
-
-function Assert-BuildAgentPassword
-{
-    param
-    (
-        [Parameter(Mandatory)]
-        [securestring]$Password
-    )
-
-    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password)
-    try
-    {
-        $plainPassword = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
-        $characterClassCount = @(
-            [bool]($plainPassword -cmatch '[A-Z]')
-            [bool]($plainPassword -cmatch '[a-z]')
-            [bool]($plainPassword -match '\d')
-            [bool]($plainPassword -match '[^A-Za-z0-9]')
-        ).Where({ $_ }).Count
-        if ($plainPassword.Length -lt 12 -or $characterClassCount -lt 3)
-        {
-            throw 'The build-agent password must be at least 12 characters and include at least three of uppercase, lowercase, numeric, and special characters.'
-        }
-    }
-    finally
-    {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
-    }
+    $validationError = Get-M365DscAzureDevOpsPatValidationError @PSBoundParameters
+    if ($validationError) { Write-Warning $validationError; return $false }
+    return $true
 }
 
 $datum = New-DatumStructure -DefinitionFile (Join-Path -Path $repositoryRoot -ChildPath 'source\Datum.yml')
@@ -181,15 +113,9 @@ try
         $tokenPage = "https://dev.azure.com/$organizationName/_usersSettings/tokens"
         Write-Host "Opening the PAT management page for Azure DevOps organization '$organizationName'." -ForegroundColor Cyan
         Start-Process -FilePath $tokenPage -ErrorAction Stop
-        $personalAccessToken = Read-Host -Prompt "Create a PAT for '$organizationName', then paste it here" -AsSecureString
-        if ($personalAccessToken.Length -eq 0)
-        {
-            throw 'A non-empty Azure DevOps PAT is required.'
-        }
-        if (-not (Test-AzureDevOpsPersonalAccessToken -OrganizationName $organizationName -PersonalAccessToken $personalAccessToken))
-        {
-            throw "The supplied PAT was rejected by Azure DevOps organization '$organizationName'. Check the token and its expiration, then rerun the bootstrap."
-        }
+        $personalAccessToken = Read-M365DscValidatedInput -Prompt "Create a PAT for '$organizationName', then paste it here" -AsSecureString `
+            -Rules "Non-empty, unexpired PAT for '$organizationName', with permission to list projects and the permissions needed by the workshop." `
+            -Validate { param($Value) Get-M365DscAzureDevOpsPatValidationError -OrganizationName $organizationName -PersonalAccessToken $Value }
 
         Set-M365DscKeyVaultSecret `
             -VaultName $vault.VaultName `
@@ -203,17 +129,25 @@ try
     if (Test-M365DscKeyVaultSecret -VaultName $vault.VaultName -Name $passwordSecretName)
     {
         $buildAgentPassword = Get-M365DscKeyVaultSecret -VaultName $vault.VaultName -Name $passwordSecretName
-        Assert-BuildAgentPassword -Password $buildAgentPassword
+        $validationError = Get-M365DscBuildAgentPasswordValidationError -Password $buildAgentPassword
+        if ($validationError)
+        {
+            Write-Warning "The stored worker password is invalid. $validationError"
+            $buildAgentPassword.Dispose()
+            $buildAgentPassword = $null
+        }
     }
-    else
+    if (-not $buildAgentPassword)
     {
-        $buildAgentPassword = Read-Host -Prompt 'Enter the build-agent password to store in Key Vault' -AsSecureString
-        Assert-BuildAgentPassword -Password $buildAgentPassword
+        $buildAgentPassword = Read-M365DscValidatedInput -Prompt 'Enter the build-agent password to store in Key Vault' -AsSecureString `
+            -Rules 'At least 12 characters; include at least three of uppercase letters, lowercase letters, digits, and symbols.' `
+            -Validate { param($Value) Get-M365DscBuildAgentPasswordValidationError -Password $Value }
         Set-M365DscKeyVaultSecret `
             -VaultName $vault.VaultName `
             -Name $passwordSecretName `
             -SecretValue $buildAgentPassword `
             -ContentType 'text/plain' `
+            -Overwrite `
             -ErrorAction Stop
     }
 

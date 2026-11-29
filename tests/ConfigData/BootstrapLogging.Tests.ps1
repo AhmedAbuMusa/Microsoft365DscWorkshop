@@ -109,6 +109,12 @@ Describe 'Bootstrap detailed output routing' {
         $console = [Collections.Generic.List[string]]::new()
         Mock Write-Host -ModuleName BootstrapLogging { $console.Add([string]$Object) }
     }
+    It 'Displays validation rules and cancellation notices rather than hiding them with routine output' {
+        @('Input rules: At least 12 characters; three character classes.', 'Input cancelled: bootstrap stopped.') |
+            Write-M365DscBootstrapOutput -LogPath $logPath
+        ($console -join "`n") | Should -Match 'Input rules: At least 12 characters'
+        ($console -join "`n") | Should -Match 'Input cancelled:'
+    }
     It 'Keeps routine streams in the detailed log while displaying milestones, warnings and errors' {
         @(
             'native routine output'
@@ -270,6 +276,7 @@ Write-Host '[Environment: Dev] Child completed'
     }
     It 'Keeps child failure exits nonzero and records their diagnostic details' -ForEach @(
         @{ Body = "throw 'Synthetic child failure'"; ExpectedExit = 1 }
+        @{ Body = "Write-Host 'child exited deliberately'; exit 2"; ExpectedExit = 2 }
         @{ Body = "Write-Host 'child exited deliberately'; exit 7"; ExpectedExit = 7 }
     ) {
         $path = Join-Path $TestDrive 'failed child.ps1'
@@ -278,5 +285,14 @@ Write-Host '[Environment: Dev] Child completed'
         $result = Invoke-LoggingChildForTest -ScriptPath $path -LogPath $logPath
         $result.ExitCode | Should -Be $ExpectedExit
         (Get-Content -LiteralPath $logPath -Raw) | Should -Match 'Synthetic child failure|child exited deliberately'
+    }
+    It 'Distinguishes child input cancellation from failure without logging an error stack' {
+        $path = Join-Path $TestDrive 'cancelled child.ps1'
+        $logPath = Join-Path $TestDrive 'cancelled child.log'
+        "throw [OperationCanceledException]::new('Input cancelled by the operator.')" | Set-Content -LiteralPath $path
+        $result = Invoke-LoggingChildForTest -ScriptPath $path -LogPath $logPath
+        $result.ExitCode | Should -Be 130
+        $result.Output | Should -Match 'Input cancelled:'
+        (Get-Content -LiteralPath $logPath -Raw) | Should -Not -Match '\[Error\]|ScriptStackTrace'
     }
 }

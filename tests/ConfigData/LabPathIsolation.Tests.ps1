@@ -1,4 +1,5 @@
 BeforeAll {
+    . "$PSScriptRoot\..\..\lab\InteractiveInput.ps1"
     $bootstrapPath = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Start Azure Lab.ps1'
     $tokens = $null
     $parseErrors = $null
@@ -867,11 +868,12 @@ Describe 'GitHub to Azure DevOps synchronization' {
         $answers.Enqueue('999')
         $answers.Enqueue($Selection)
         Mock Read-Host { $answers.Dequeue() }
+        Mock Read-Host { '1' } -ParameterFilter { $Prompt -like 'Input retry:*' }
         Mock Write-Warning {}
 
         Select-GitHubRepositoryBranch -RepositoryUrl $githubPath | Should -Be 'feature/pipelines'
 
-        Should -Invoke Read-Host -Times 2 -Exactly
+        Should -Invoke Read-Host -Times 2 -Exactly -ParameterFilter { $Prompt -like 'Select pipeline branch*' }
         Should -Invoke Write-Warning -Times 1 -Exactly
         { Select-GitHubRepositoryBranch -RepositoryUrl $githubPath -RequestedBranch 'missing' } |
             Should -Throw "*branch 'missing' is not available*"
@@ -1024,7 +1026,7 @@ Describe 'Project settings credential bootstrap' {
 
         $parseErrors | Should -BeNullOrEmpty
         $content | Should -Match 'Start-Process -FilePath \$tokenPage'
-        $content | Should -Match 'Read-Host .* -AsSecureString'
+        $content | Should -Match 'Read-M365DscValidatedInput .* -AsSecureString'
         $content | Should -Match 'Test-AzureDevOpsPersonalAccessToken'
         $content | Should -Match 'Set-M365DscKeyVaultSecret'
         $content | Should -Not -Match '(?im)^\s*(Set-Content|Out-File)\b'

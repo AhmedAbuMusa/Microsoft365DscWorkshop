@@ -94,4 +94,50 @@ Describe 'KDBX initialization from available project YAML settings' {
         Should -Invoke Read-Host -Times 0 -ParameterFilter { -not $AsSecureString }
         Should -Invoke Set-M365DscSecretJson -Times 0
     }
+    It 'Retries only the invalid VM password while retaining the validated PAT and displaying concrete rules' {
+        $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
+        $answers = [Collections.Generic.Queue[string]]::new()
+        foreach ($value in 'Short-1!','abcdefghijkl12','Synthetic-Valid-Password-123!') { $answers.Enqueue($value) }
+        Mock Read-Host { ConvertTo-SecureString ($answers.Dequeue()) -AsPlainText -Force } -ParameterFilter {
+            $Prompt -eq 'Worker VM administrator password' -and $AsSecureString
+        }
+        Mock Read-Host { '1' } -ParameterFilter { $Prompt -like 'Input retry:*' }
+        $promptMessages = [Collections.Generic.List[string]]::new()
+        Mock Write-Host { $promptMessages.Add([string]$Object) }
+        Mock Write-Warning {}
+        & $initializer -Path $databasePath -ProjectSettingsPath $configPath
+        $capture.Settings.BuildAgents.Password | Should -Be 'Synthetic-Valid-Password-123!'
+        $capture.Settings.PersonalAccessToken | Should -Be 'synthetic-prompt-pat'
+        Should -Invoke Read-Host -Times 3 -Exactly -ParameterFilter { $Prompt -eq 'Worker VM administrator password' -and $AsSecureString }
+        Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like '*PAT*' -and $AsSecureString }
+        Should -Invoke Invoke-RestMethod -Times 1 -Exactly
+        ($promptMessages -join "`n") | Should -Match '12 characters.*uppercase.*lowercase.*digits.*symbols'
+        ($promptMessages -join "`n") | Should -Not -Match 'Short-1!|abcdefghijkl12|Synthetic-Valid-Password-123!'
+    }
+    It 'Cancels an invalid VM password without saving partial project credentials' {
+        $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
+        Mock Read-Host { ConvertTo-SecureString 'Short-1!' -AsPlainText -Force } -ParameterFilter { $Prompt -eq 'Worker VM administrator password' }
+        Mock Read-Host { '2' } -ParameterFilter { $Prompt -like 'Input retry:*' }
+        { & $initializer -Path $databasePath -ProjectSettingsPath $configPath } | Should -Throw '*Input cancelled*'
+        Should -Invoke Set-M365DscSecretJson -Times 0
+        Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like '*PAT*' -and $AsSecureString }
+    }
+    It 'Retries a rejected PAT before asking for a VM password or saving credentials' {
+        $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
+        $answers = [Collections.Generic.Queue[string]]::new()
+        $answers.Enqueue('synthetic-expired-pat')
+        $answers.Enqueue('synthetic-prompt-pat')
+        Mock Read-Host { ConvertTo-SecureString ($answers.Dequeue()) -AsPlainText -Force } -ParameterFilter { $Prompt -like '*PAT*' }
+        Mock Read-Host { '1' } -ParameterFilter { $Prompt -like 'Input retry:*' }
+        Mock Invoke-RestMethod {
+            $token = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Headers.Authorization.Substring(6)))
+            if ($token -eq ':synthetic-expired-pat') {
+                throw [Net.Http.HttpRequestException]::new('Synthetic unauthorized response', $null, [Net.HttpStatusCode]::Unauthorized)
+            }
+        }
+        & $initializer -Path $databasePath -ProjectSettingsPath $configPath
+        $capture.Settings.PersonalAccessToken | Should -Be 'synthetic-prompt-pat'
+        Should -Invoke Invoke-RestMethod -Times 2 -Exactly
+        Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -eq 'Worker VM administrator password' }
+    }
 }

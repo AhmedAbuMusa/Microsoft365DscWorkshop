@@ -455,27 +455,20 @@ function Select-GitHubRepositoryBranch
         Write-Host "Selected pipeline branch: $RequestedBranch" -ForegroundColor Cyan
         return $RequestedBranch
     }
-    while ($true)
-    {
-        $answer = (Read-Host "Select pipeline branch by number or exact name (Enter: '$suggestedBranch')").Trim()
-        $selectedBranch = $null
-        if (-not $answer) { $selectedBranch = $suggestedBranch }
-        elseif ($branches -ccontains $answer) { $selectedBranch = $answer }
-        else
-        {
+    $answer = Read-M365DscValidatedInput -Prompt "Select pipeline branch by number or exact name (Enter: '$suggestedBranch')" `
+        -Rules "Choose a number from 1 to $($branches.Count), or an exact case-sensitive branch name. Enter selects '$suggestedBranch'; use its number for a branch named q/quit/exit." `
+        -DefaultValue $suggestedBranch -Validate {
+            param($Value)
+            if ($branches -ccontains $Value) { return }
             $number = 0
-            if ([int]::TryParse($answer, [ref]$number) -and $number -ge 1 -and $number -le $branches.Count)
+            if (-not [int]::TryParse($Value, [ref]$number) -or $number -lt 1 -or $number -gt $branches.Count)
             {
-                $selectedBranch = $branches[$number - 1]
+                "Choose a number from 1 to $($branches.Count) or an exact branch name from the list."
             }
         }
-        if ($selectedBranch)
-        {
-            Write-Host "Selected pipeline branch: $selectedBranch" -ForegroundColor Cyan
-            return $selectedBranch
-        }
-        Write-Warning "Choose a number from 1 to $($branches.Count) or an exact branch name from the list."
-    }
+    $selectedBranch = if ($branches -ccontains $answer) { $answer } else { $branches[[int]$answer - 1] }
+    Write-Host "Selected pipeline branch: $selectedBranch" -ForegroundColor Cyan
+    return $selectedBranch
 }
 
 function Sync-GitHubRepository

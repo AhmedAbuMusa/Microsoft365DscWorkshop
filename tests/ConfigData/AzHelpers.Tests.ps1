@@ -1841,6 +1841,35 @@ Describe 'Azure lab authentication reuse' {
                 Should -Invoke Read-Host -Times 0 -Exactly
             }
         }
+        It 'Retries an invalid subscription selection and applies only the valid displayed number' {
+            InModuleScope -ModuleName AzHelpers {
+                Mock Get-AzSubscription {
+                    [pscustomobject]@{ Id = 'subscription-one'; Name = 'One'; State = 'Enabled' }
+                    [pscustomobject]@{ Id = 'subscription-two'; Name = 'Two'; State = 'Enabled' }
+                }
+                $script:AuthTestReplies = [Collections.Generic.Queue[string]]::new()
+                $script:AuthTestReplies.Enqueue('3')
+                $script:AuthTestReplies.Enqueue('2')
+                Mock Read-Host { $script:AuthTestReplies.Dequeue() } -ParameterFilter { $Prompt -eq 'Subscription number' }
+                Mock Read-Host { '1' } -ParameterFilter { $Prompt -like 'Input retry:*' }
+                $context = Connect-M365DscEnvironmentContext -TenantName 'dev.example'
+                $context.Subscription.Id | Should -Be 'subscription-two'
+                Should -Invoke Read-Host -Times 2 -Exactly -ParameterFilter { $Prompt -eq 'Subscription number' }
+                Should -Invoke Set-AzContext -Times 1 -Exactly -ParameterFilter { $SubscriptionId -eq 'subscription-two' }
+            }
+        }
+        It 'Cancels an invalid subscription choice without applying a default or saving a selected context' {
+            InModuleScope -ModuleName AzHelpers {
+                Mock Get-AzSubscription {
+                    [pscustomobject]@{ Id = 'subscription-one'; Name = 'One'; State = 'Enabled' }
+                    [pscustomobject]@{ Id = 'subscription-two'; Name = 'Two'; State = 'Enabled' }
+                }
+                Mock Read-Host { 'invalid' } -ParameterFilter { $Prompt -eq 'Subscription number' }
+                Mock Read-Host { '2' } -ParameterFilter { $Prompt -like 'Input retry:*' }
+                { Connect-M365DscEnvironmentContext -TenantName 'dev.example' } | Should -Throw '*Input cancelled*'
+                Should -Invoke Set-AzContext -Times 0
+            }
+        }
 
         It 'Does not hide a cached-token network failure by starting another sign-in' {
             InModuleScope -ModuleName AzHelpers {

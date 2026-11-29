@@ -39,6 +39,7 @@ param
 )
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\InteractiveInput.ps1"
 $script:BootstrapPhase = 0
 $script:BootstrapPhaseCount = 13
 $previousSecretBackend = $env:M365DSC_SECRET_BACKEND
@@ -104,6 +105,7 @@ function Invoke-BootstrapChildScript
     {
         $process.WaitForExit()
         $script:LASTEXITCODE = $process.ExitCode
+        if ($process.ExitCode -eq 130) { throw [OperationCanceledException]::new('Input cancelled in the bootstrap child process.') }
     }
     finally { $process.Dispose() }
 }
@@ -138,13 +140,13 @@ function Complete-BootstrapPhase
     param
     (
         [Parameter(Mandatory)]
-        [ValidateSet('Completed', 'Failed', 'Skipped')]
+        [ValidateSet('Completed', 'Failed', 'Skipped', 'Cancelled')]
         [string]$Status
     )
 
     $script:BootstrapPhaseTimer.Stop()
     $finishedAt = [DateTimeOffset]::Now
-    $color = if ($Status -eq 'Failed') { 'Red' } elseif ($Status -eq 'Skipped') { 'DarkGray' } else { 'Green' }
+    $color = if ($Status -eq 'Failed') { 'Red' } elseif ($Status -eq 'Skipped') { 'DarkGray' } elseif ($Status -eq 'Cancelled') { 'Yellow' } else { 'Green' }
     Write-BootstrapStatus -Message ('Phase {0:D2}/{1:D2} finished: {2} | Status: {3} | Elapsed: {4:F3}s' -f
         $script:BootstrapPhase, $script:BootstrapPhaseCount, $finishedAt.ToString('yyyy-MM-dd HH:mm:ss.fff zzz'),
         $Status, $script:BootstrapPhaseTimer.Elapsed.TotalSeconds) -Color $color
@@ -153,6 +155,7 @@ function Complete-BootstrapPhase
         Completed { $script:BootstrapPhaseNarrative.Success }
         Skipped { 'Previously satisfied; no work repeated.' }
         Failed { "Not completed: $script:BootstrapPhaseFailureMessage Rerun bootstrap to retry; see the detailed log." }
+        Cancelled { 'Cancelled by the operator. Completed checkpoints are retained; rerun bootstrap when ready.' }
     }
     Write-BootstrapStatus -Message "Result: $summary" -Color $color
 }
@@ -282,7 +285,12 @@ function Invoke-BootstrapStage
     catch
     {
         $script:BootstrapPhaseFailureMessage = $_.Exception.Message
-        Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message "$($_ | Out-String)`n$($_.Exception)`n$($_.ScriptStackTrace)" -Level Error
+        if (Test-M365DscInputCancellation -ErrorRecord $_)
+        {
+            $phaseStatus = 'Cancelled'
+            Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message 'Input cancelled by the operator.' -Level Phase
+        }
+        else { Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message "$($_ | Out-String)`n$($_.Exception)`n$($_.ScriptStackTrace)" -Level Error }
         throw
     }
     finally
@@ -670,7 +678,9 @@ function Confirm-AzureDevOpsCloneRefresh
         [int]$Ahead
     )
 
-    $approval = Read-Host -Prompt "Local clone is $Behind commit(s) behind and $Ahead commit(s) ahead of '$Upstream'. Refresh it from the latest Azure DevOps version? Tracked local changes and commits will be overwritten except source/Global/ProjectSettings.yml and source/Global/Azure.yml, which are preserved. Untracked files will remain. [y/N]"
+    $approval = Read-M365DscValidatedInput -Prompt "Local clone is $Behind commit(s) behind and $Ahead commit(s) ahead of '$Upstream'. Refresh it from the latest Azure DevOps version? Tracked local changes and commits will be overwritten except source/Global/ProjectSettings.yml and source/Global/Azure.yml, which are preserved. Untracked files will remain. [y/N]" `
+        -Rules 'Enter y/yes to approve or n/no to decline. Enter declines.' -DefaultValue 'n' `
+        -Validate { param($Value) if ($Value -notin 'y','yes','n','no') { 'Choose y/yes or n/no.' } }
     return $approval -match '^(?i:y|yes)$'
 }
 
@@ -1055,7 +1065,19 @@ if ($PSBoundParameters.ContainsKey('SecretBackend'))
 {
     Write-Warning '-SecretBackend no longer bypasses the startup question. Choose the backend at the prompt; Enter selects KDBX.'
 }
-$SecretBackend = Select-M365DscSecretBackend
+try
+{
+    $SecretBackend = Select-M365DscSecretBackend
+}
+catch
+{
+    if (Test-M365DscInputCancellation -ErrorRecord $_)
+    {
+        Write-BootstrapStatus -Message 'Input cancelled: bootstrap was not started.' -Color Yellow
+        return
+    }
+    throw
+}
 
 $script:pwshCommand = Get-Command -Name pwsh -ErrorAction SilentlyContinue
 if (-not $pwshCommand)
@@ -1119,7 +1141,14 @@ try
 catch
 {
     $script:BootstrapPhaseFailureMessage = $_.Exception.Message
-    Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message "$($_ | Out-String)`n$($_.Exception)`n$($_.ScriptStackTrace)" -Level Error
+    $cancelled = Test-M365DscInputCancellation -ErrorRecord $_
+    if ($cancelled)
+    {
+        $phaseStatus = 'Cancelled'
+        Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message 'Input cancelled by the operator.' -Level Phase
+    }
+    else { Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message "$($_ | Out-String)`n$($_.Exception)`n$($_.ScriptStackTrace)" -Level Error }
+    if ($cancelled) { return }
     throw
 }
 finally
@@ -1308,10 +1337,17 @@ try
 catch
 {
     $script:BootstrapPhaseFailureMessage = $_.Exception.Message
-    Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message "$($_ | Out-String)`n$($_.Exception)`n$($_.ScriptStackTrace)" -Level Error
+    $cancelled = Test-M365DscInputCancellation -ErrorRecord $_
+    if ($cancelled)
+    {
+        $phaseStatus = 'Cancelled'
+        Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message 'Input cancelled by the operator.' -Level Phase
+    }
+    else { Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message "$($_ | Out-String)`n$($_.Exception)`n$($_.ScriptStackTrace)" -Level Error }
     if (Get-Command Close-M365DscSecretStore -ErrorAction SilentlyContinue) { Close-M365DscSecretStore }
     $env:M365DSC_SECRET_BACKEND = $previousSecretBackend
     $env:M365DSC_KEYVAULT_PUBLIC_ONLY = $previousPublicOnly
+    if ($cancelled) { return }
     throw
 }
 finally
@@ -1566,6 +1602,11 @@ try
 }
 catch
 {
+    if (Test-M365DscInputCancellation -ErrorRecord $_)
+    {
+        Write-BootstrapStatus -Message "Input cancelled: bootstrap stopped during phase $($script:BootstrapPhase)/$($script:BootstrapPhaseCount). Completed checkpoints are retained." -Color Yellow
+        return
+    }
     Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message ($_ | Out-String) -Level Error
     Write-Host "Bootstrap stopped during phase $($script:BootstrapPhase)/$($script:BootstrapPhaseCount). Detailed log: $script:BootstrapLogPath" -ForegroundColor Red
     throw

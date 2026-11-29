@@ -53,7 +53,9 @@ foreach ($environmentName in $environments)
     $environment = $datum.Global.Azure.Environments[$environmentName]
     if ([string]::IsNullOrWhiteSpace([string]$environment.AzTenantName))
     {
-        $environment.AzTenantName = Read-Host -Prompt "Tenant domain for environment '$environmentName'"
+        $environment.AzTenantName = Read-M365DscValidatedInput -Prompt "Tenant domain for environment '$environmentName'" `
+            -Rules 'Enter a tenant domain, such as example.onmicrosoft.com; no URL, spaces, or path.' `
+            -Validate { param($Value) if ($Value -notmatch '^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$') { 'Enter a valid tenant domain, such as example.onmicrosoft.com.' } }
     }
     if ([string]::IsNullOrWhiteSpace([string]$environment.AzTenantName))
     {

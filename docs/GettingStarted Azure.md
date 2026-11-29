@@ -57,6 +57,16 @@ The standalone import script also displays the branch menu. For explicit, nonint
 & '.\lab\Start Azure Lab.ps1' -SecretStorePath 'C:\PrivateWorkshop\Secrets\operator.kdbx'
 ```
 
+Interactive lab prompts display their validation rules before reading a value.
+If a value is invalid, the prompt explains why and offers **1 / Retry** (Enter)
+or **2 / Cancel**. Text prompts also accept `q`, `quit`, or `exit`; secure prompts
+can be cancelled with Ctrl+C or the retry menu. Cancelling stops bootstrap cleanly
+with **Cancelled**, retains completed checkpoints, and releases the operator store.
+An invalid VM password does not repeat an already validated PAT prompt.
+Explicit noninteractive arguments, invalid YAML configuration, and unrelated
+provisioning errors still stop with actionable errors rather than being hidden
+in input retry loops. Authentication-provider dialogs retain their own controls.
+
 The credential bootstrap can also be run separately with `lab/Azure/04 Setup Project Settings Key Vault.ps1`. Run it before the import-and-clone step so the PAT and build-agent password are already in Key Vault. The import-and-clone stage can then be run with `lab/Azure/05 Import GitHub Repository.ps1`; it loads the PAT from Key Vault, imports the GitHub repository into Azure DevOps, and creates the configured local checkout without continuing to tenant or VM setup. Restore the source checkout dependencies first:
 
 If the deterministic Key Vault name is soft-deleted or identifies a vault using legacy access policies, setup does not recover, reuse, or modify that vault. It generates the next deterministic name, creates a new, empty vault, and records the selected name as a tag on the dedicated credentials resource group so later scripts continue to find it. Re-enter or recreate credentials that existed only in the old vault. The setup also grants `Reader` on that resource group to principals that need to resolve the name; this does not grant access to the vault's secrets.

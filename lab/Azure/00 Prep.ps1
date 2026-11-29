@@ -42,6 +42,8 @@ param
     [string]$ProjectName
 )
 
+. "$PSScriptRoot\..\InteractiveInput.ps1"
+
 function Restore-DefaultModulePath
 {
     <#
@@ -369,13 +371,15 @@ if (-not (Get-Module -Name Az.Accounts))
 
 if (-not (git config --get user.email))
 {
-    $emailAddress = Read-Host -Prompt 'The git user email is not set. Please enter your email address'
+    $emailAddress = Read-M365DscValidatedInput -Prompt 'The git user email is not set. Please enter your email address' `
+        -Rules 'Enter one email address, such as name@example.com.' `
+        -Validate { param($Value) try { if ([Net.Mail.MailAddress]::new($Value).Address -ne $Value) { 'Enter a single email address without a display name.' } } catch [FormatException] { 'Enter a valid email address.' } }
     git config user.email $emailAddress
 }
 
 if (-not (git config --get user.name))
 {
-    $yourName = Read-Host -Prompt 'The git user name is not set. Please enter your / a name'
+    $yourName = Read-M365DscValidatedInput -Prompt 'The git user name is not set. Please enter your / a name' -Rules 'Enter a non-empty Git author name.'
     git config user.name $yourName
 }
 else

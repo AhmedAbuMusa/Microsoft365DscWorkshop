@@ -1,3 +1,5 @@
+. "$PSScriptRoot\..\InteractiveInput.ps1"
+
 function Get-M365DscSecretBackend
 {
     param([object]$Datum)
@@ -70,7 +72,9 @@ function Select-M365DscSecretBackend
         ''
         'Select an option'
     ) -join [Environment]::NewLine
-    $answer = Read-Host -Prompt $prompt
+    $answer = Read-M365DscValidatedInput -Prompt $prompt -DefaultValue $default `
+        -Rules 'Choose 1/KeyVault or 2/Kdbx; Enter selects Kdbx.' `
+        -Validate { param($Value) if ($Value -notin '1','2','KeyVault','Kdbx') { 'Choose 1/KeyVault or 2/Kdbx. No backend was selected.' } }
     switch ($answer.Trim())
     {
         '' { return $default }
@@ -78,7 +82,6 @@ function Select-M365DscSecretBackend
         '2' { return 'Kdbx' }
         'KeyVault' { return 'KeyVault' }
         'Kdbx' { return 'Kdbx' }
-        default { throw 'Choose 1/KeyVault or 2/Kdbx. No backend was selected.' }
     }
 }
 

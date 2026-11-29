@@ -165,37 +165,27 @@ $PipelineBranch = [string]$checkoutBranch
 # ----------------------------------------------------------
 if ($datum.Global.ProjectSettings.OrganizationName -eq '<OrganizationName>' -or $null -eq $datum.Global.ProjectSettings.OrganizationName)
 {
-    $datum.Global.ProjectSettings.OrganizationName = Read-Host -Prompt 'Enter the name of your Azure DevOps organization'
+    $datum.Global.ProjectSettings.OrganizationName = Read-M365DscValidatedInput -Prompt 'Enter the name of your Azure DevOps organization' `
+        -Rules 'Enter the organization name, not a URL; letters, digits, periods, underscores, and hyphens only.' `
+        -Validate { param($Value) if ($Value -notmatch '^[A-Za-z0-9._-]+$') { 'Enter an organization name using letters, digits, periods, underscores, and hyphens.' } }
     $datum.Global.ProjectSettings | ConvertTo-Yaml | Out-File $PSScriptRoot\..\..\source\Global\ProjectSettings.yml
 }
 
 if ($datum.Global.ProjectSettings.ProjectName -eq '<ProjectName>' -or $null -eq $datum.Global.ProjectSettings.ProjectName)
 {
     $guessedProjectName = $PSScriptRoot.Split('\')[-3]
-    $choice = Read-Host -Prompt "Enter the name of your Azure DevOps project or press <Enter> to use the default ($guessedProjectName)"
-    if ($choice -eq '')
-    {
-        $datum.Global.ProjectSettings.ProjectName = $guessedProjectName
-    }
-    else
-    {
-        $datum.Global.ProjectSettings.ProjectName = $choice
-    }
+    $choice = Read-M365DscValidatedInput -Prompt "Enter the name of your Azure DevOps project or press <Enter> to use the default ($guessedProjectName)" `
+        -Rules "Enter a non-empty project name; Enter uses '$guessedProjectName'." -DefaultValue $guessedProjectName
+    $datum.Global.ProjectSettings.ProjectName = $choice
     $datum.Global.ProjectSettings | ConvertTo-Yaml | Out-File $PSScriptRoot\..\..\source\Global\ProjectSettings.yml
 }
 
 if ($datum.Global.ProjectSettings.AgentPoolName -eq '<AgentPoolName>' -or $null -eq $datum.Global.ProjectSettings.AgentPoolName)
 {
     $proposedAgentPoolName = "$($datum.Global.ProjectSettings.ProjectName)DSC"
-    $choice = Read-Host -Prompt "Enter the name of your Azure DevOps agent pool or press <Enter> to use the default ($proposedAgentPoolName)"
-    if ($choice -eq '')
-    {
-        $datum.Global.ProjectSettings.AgentPoolName = $proposedAgentPoolName
-    }
-    else
-    {
-        $datum.Global.ProjectSettings.AgentPoolName = $choice
-    }
+    $choice = Read-M365DscValidatedInput -Prompt "Enter the name of your Azure DevOps agent pool or press <Enter> to use the default ($proposedAgentPoolName)" `
+        -Rules "Enter a non-empty agent pool name; Enter uses '$proposedAgentPoolName'." -DefaultValue $proposedAgentPoolName
+    $datum.Global.ProjectSettings.AgentPoolName = $choice
     $datum.Global.ProjectSettings | ConvertTo-Yaml | Out-File $PSScriptRoot\..\..\source\Global\ProjectSettings.yml
 }
 

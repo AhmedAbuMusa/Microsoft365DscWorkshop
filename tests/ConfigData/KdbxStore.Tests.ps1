@@ -100,16 +100,17 @@ Describe 'Separate KDBX operator storage' {
         Get-M365DscDeploymentId | Should -Be $deploymentId
         (Get-FileHash -LiteralPath $path).Hash | Should -Be $hash
         Should -Invoke Read-Host -ModuleName Store -Times 3 -Exactly -ParameterFilter { $AsSecureString }
-        Should -Invoke Read-Host -ModuleName Store -Times 3 -Exactly -ParameterFilter { $Prompt -like 'KDBX database:*' }
-        Should -Invoke Write-Warning -ModuleName Store -Times 2 -Exactly -ParameterFilter { $Message -like '*Ctrl+C*' }
+        Should -Invoke Read-Host -ModuleName Store -Times 2 -Exactly -ParameterFilter { $Prompt -like 'KDBX database:*' }
+        Should -Invoke Write-Warning -ModuleName Store -Times 2 -Exactly
     }
     It 'Does not prompt again for a locked database or an explicit incorrect password' {
         Open-M365DscSecretStore -Path $path -Password $password -Create
         Close-M365DscSecretStore
         Mock Read-Host -ModuleName Store { '' }
         Mock Read-Host -ModuleName Store { $password.Copy() } -ParameterFilter { $AsSecureString }
+        Mock Read-Host -ModuleName Store { '2' } -ParameterFilter { $Prompt -like 'Input retry:*' }
         $lock = [IO.File]::Open("$path.lock", [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-        try { { Open-M365DscSecretStore -Path $path } | Should -Throw '*Could not open*' }
+        try { { Open-M365DscSecretStore -Path $path } | Should -Throw '*cancelled*' }
         finally { $lock.Dispose() }
         Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly -ParameterFilter { $AsSecureString }
         $wrong = ConvertTo-SecureString 'synthetic-incorrect' -AsPlainText -Force
@@ -133,6 +134,7 @@ Describe 'Separate KDBX operator storage' {
         Mock Read-Host -ModuleName Store { $choices.Dequeue() } -ParameterFilter { $Prompt -like 'KDBX database:*' }
         Mock Read-Host -ModuleName Store { $newPath } -ParameterFilter { $Prompt -like 'New KDBX database path*' }
         Mock Read-Host -ModuleName Store { $secrets.Dequeue() } -ParameterFilter { $AsSecureString }
+        Mock Read-Host -ModuleName Store { '1' } -ParameterFilter { $Prompt -like 'Input retry:*' }
         Mock Write-Warning -ModuleName Store {}
         Open-M365DscSecretStore -Path $path
         Get-M365DscDeploymentId | Should -Not -Be $oldDeployment
@@ -157,11 +159,16 @@ Describe 'Separate KDBX operator storage' {
         Mock Read-Host -ModuleName Store { $choices.Dequeue() } -ParameterFilter { $Prompt -like 'KDBX database:*' }
         Mock Read-Host -ModuleName Store { $path } -ParameterFilter { $Prompt -like 'New KDBX database path*' }
         Mock Read-Host -ModuleName Store { $password.Copy() } -ParameterFilter { $AsSecureString }
+        $retryAnswers = [Collections.Generic.Queue[string]]::new()
+        $retryAnswers.Enqueue('1')
+        $retryAnswers.Enqueue('2')
+        Mock Read-Host -ModuleName Store { $retryAnswers.Dequeue() } -ParameterFilter { $Prompt -like 'Input retry:*' }
         Mock Write-Warning -ModuleName Store {}
-        Open-M365DscSecretStore -Path $path
+        { Open-M365DscSecretStore -Path $path } | Should -Throw '*cancelled*'
+        Open-M365DscSecretStore -Path $path -Password $password
         Get-M365DscDeploymentId | Should -Be $deployment
         (Get-FileHash -LiteralPath $path).Hash | Should -Be $hash
-        Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly -ParameterFilter { $AsSecureString }
+        Should -Invoke Read-Host -ModuleName Store -Times 0 -Exactly -ParameterFilter { $AsSecureString }
         Should -Invoke Write-Warning -ModuleName Store -Times 1 -Exactly -ParameterFilter { $Message -like '*already exists*' }
         Should -Invoke Write-Warning -ModuleName Store -Times 1 -Exactly -ParameterFilter { $Message -like '*No database was selected*' }
     }
@@ -183,7 +190,8 @@ Describe 'Separate KDBX operator storage' {
         $answers.Enqueue($password.Copy())
         $answers.Enqueue((ConvertTo-SecureString 'synthetic-other-passphrase' -AsPlainText -Force))
         Mock Read-Host -ModuleName Store { $answers.Dequeue() } -ParameterFilter { $AsSecureString }
-        { Open-M365DscSecretStore -Path $path -Create } | Should -Throw '*passphrases do not match*'
+        Mock Read-Host -ModuleName Store { '2' } -ParameterFilter { $Prompt -like 'Input retry:*' }
+        { Open-M365DscSecretStore -Path $path -Create } | Should -Throw '*cancelled*'
         Test-Path -LiteralPath $path | Should -BeFalse
         Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly -ParameterFilter { $Prompt -eq 'Confirm KDBX passphrase' }
     }
@@ -194,8 +202,22 @@ Describe 'Separate KDBX operator storage' {
             [IO.File]::WriteAllText($path, 'synthetic-concurrent-file')
             $password.Copy()
         } -ParameterFilter { $Prompt -eq 'Confirm KDBX passphrase' }
-        { Open-M365DscSecretStore -Path $path -Create } | Should -Throw '*Could not open*'
+        Mock Read-Host -ModuleName Store { '2' } -ParameterFilter { $Prompt -like 'Input retry:*' }
+        { Open-M365DscSecretStore -Path $path -Create } | Should -Throw '*cancelled*'
         [IO.File]::ReadAllText($path) | Should -Be 'synthetic-concurrent-file'
+    }
+    It 'Retries a short new passphrase and mismatched confirmation without creating the database early' {
+        $answers = [Collections.Generic.Queue[string]]::new()
+        foreach ($value in 'short','1234567890123456','mismatched-confirmation','1234567890123456') { $answers.Enqueue($value) }
+        Mock Read-Host -ModuleName Store {
+            Test-Path -LiteralPath $path | Should -BeFalse
+            ConvertTo-SecureString ($answers.Dequeue()) -AsPlainText -Force
+        } -ParameterFilter { $AsSecureString }
+        Mock Read-Host -ModuleName Store { '1' } -ParameterFilter { $Prompt -like 'Input retry:*' }
+        Open-M365DscSecretStore -Path $path -Create
+        Test-Path -LiteralPath $path | Should -BeTrue
+        Should -Invoke Read-Host -ModuleName Store -Times 2 -Exactly -ParameterFilter { $Prompt -eq 'Confirm KDBX passphrase' }
+        Should -Invoke Read-Host -ModuleName Store -Times 2 -Exactly -ParameterFilter { $Prompt -like 'Input retry:*' }
     }
     It 'Hydrates only credentials and reads environment metadata from YAML-backed Datum without Key Vault access' {
         Import-Module $PSScriptRoot\..\..\lab\Secrets\SecretBackend.psm1 -Force
@@ -379,7 +401,8 @@ Describe 'Separate KDBX operator storage' {
         { Open-M365DscSecretStore -Path $path -Password $password } | Should -Throw '*Could not open*'
         Mock Read-Host -ModuleName Store { '' }
         Mock Read-Host -ModuleName Store { $password.Copy() } -ParameterFilter { $AsSecureString }
-        { Open-M365DscSecretStore -Path $path } | Should -Throw '*Could not open*'
+        Mock Read-Host -ModuleName Store { '2' } -ParameterFilter { $Prompt -like 'Input retry:*' }
+        { Open-M365DscSecretStore -Path $path } | Should -Throw '*cancelled*'
         Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly -ParameterFilter { $AsSecureString }
     }
     It 'Recovers the encrypted PFX attachment with its original private key' {

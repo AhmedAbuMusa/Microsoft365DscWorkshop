@@ -384,12 +384,15 @@ if (-not (Test-LabHostRemoting))
     return
 }
 
+. "$PSScriptRoot\..\InteractiveInput.ps1"
 if ($null -eq (git config --global user.email))
 {
-    $emailAddress = Read-Host -Prompt 'The git user email is not set. Please enter your email address'
+    $emailAddress = Read-M365DscValidatedInput -Prompt 'The git user email is not set. Please enter your email address' `
+        -Rules 'Enter one email address, such as name@example.com.' `
+        -Validate { param($Value) try { if ([Net.Mail.MailAddress]::new($Value).Address -ne $Value) { 'Enter a single email address without a display name.' } } catch [FormatException] { 'Enter a valid email address.' } }
     git config --global user.email $emailAddress
 
-    $yourName = Read-Host -Prompt 'The git user name is not set. Please enter your / a name'
+    $yourName = Read-M365DscValidatedInput -Prompt 'The git user name is not set. Please enter your / a name' -Rules 'Enter a non-empty Git author name.'
     git config --global user.name $yourName
 }
 else

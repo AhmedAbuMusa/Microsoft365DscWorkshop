@@ -68,6 +68,29 @@ workflows, not invoked automatically by this selection.
 
 ## KDBX mode
 
+KDBX is owned by the development checkout, not the GitHub pipeline source.
+Bootstrap validates its native-delivery YAML/templates and worker runtime files
+in development; the imported repository only needs the base build driver,
+build definition, dependency manifest, and Datum definition, plus its normal
+pipeline dependencies and DSC content. It need not contain `pipelines/Kdbx`.
+
+During Azure DevOps project setup, `lab/Secrets/Kdbx/PipelineArtifacts.ps1`
+copies an explicit allowlist of development-owned worker files into the selected
+Azure DevOps branch and commits/pushes them before creating pipeline definitions.
+This includes the KDBX YAML/templates, `PipelineSecrets.psm1`, runtime preflight,
+and metadata-enabled build/export/delta-report hooks. Existing committed versions
+of these managed files are replaced by development versions; pre-existing local
+edits, untracked artifact files, and staged changes stop publication without being
+overwritten. Other imported pipelines, the root build driver, dependency pins,
+and local configuration are preserved. Pushes are never forced and the GitHub
+source is not changed.
+
+The database, encrypted backups, lock files, passphrases, store/initializer,
+and provisioning scripts are not part of that allowlist. Workers still receive
+only native Azure DevOps secret variables and approved Secure Files; they do not
+unlock KDBX. Changes to development-owned worker artifacts recheck pipeline
+configuration/secret delivery while retaining completed tenant, VM, and agent work.
+
 ```powershell
 & '.\lab\Start Azure Lab.ps1'
 # Press Enter at the backend prompt to select KDBX.
@@ -87,8 +110,10 @@ files. Never force-add the database or its recovery files to Git.
 Password encryption reduces risk but does not make publishing credentials safe:
 stolen databases permit offline passphrase guessing, and deletion of the checkout
 also removes its local database. Keep a separate encrypted recovery backup.
-Select another dedicated directory with `-SecretStorePath` or the non-secret
-`M365DSC_SECRET_STORE` path environment variable; absolute external paths still work.
+Initialization saves the selected path as non-secret `SecretStorePath` in
+`ProjectSettings.yml`, using a repo-relative path for in-repo databases.
+Later runs use that setting unless overridden by `-SecretStorePath` or
+`M365DSC_SECRET_STORE`; absolute external paths still work.
 Symbolic links/junctions and directories containing unrelated files are refused.
 The directory ACL is restricted to the current Windows user and SYSTEM.
 
@@ -110,8 +135,11 @@ Enter accepts a unique repo-relative `.local\Secrets-<id>` directory.
 Existing databases and Azure resources are never deleted or overwritten.
 A fresh database receives a new deployment identity and collects fresh project
 credentials during initialization; it does not reuse the old database's checkpoints.
-The selected path is displayed and used for the rest of the session. In a later
-session, reuse it with `-SecretStorePath` or `M365DSC_SECRET_STORE`.
+The selected path is displayed and remembered in YAML, including when subsequent
+credential collection is cancelled. Selecting **New** still starts empty; it never
+copies credentials from another database. For databases created before path
+remembering was added, select the previously displayed path once with
+`-SecretStorePath`; initialization then remembers it.
 Existing databases are not automatically moved from the old `%LOCALAPPDATA%`
 default. To keep using one, select its absolute path explicitly; to relocate it,
 close the store and copy the database and encrypted backup into a dedicated ignored
@@ -131,8 +159,10 @@ only that prompt, retaining the validated PAT. The PAT must be non-empty,
 unexpired, and accepted by the selected Azure DevOps organization with permission
 to list projects; later workshop actions require their corresponding permissions.
 PAT validation failures explain token/access or connectivity problems and offer
-retry/cancel without printing the token. Project credentials are persisted only
-after both the PAT and worker password validate.
+retry/cancel without printing the token. Each credential is saved immediately
+after its validation succeeds. Cancelling or failing the worker-password prompt
+keeps the saved PAT. The next initialization unlocks the same database and
+requests only missing credentials; it does not treat a PAT-only record as complete.
 Keep credential placeholders in YAML. Tenant domains and workload flags, plus
 discovered tenant/subscription IDs and application/certificate identifiers, live
 in `source/Global/Azure.yml`. Registration updates discovered identifiers there

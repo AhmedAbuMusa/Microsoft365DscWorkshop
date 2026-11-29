@@ -72,6 +72,28 @@ Describe 'Separate KDBX operator storage' {
             Get-M365DscDeploymentId | Should -Be $deployment
         } finally { Pop-Location }
     }
+    It 'Reopens the YAML-selected database across sessions while honoring explicit and environment overrides' {
+        $root = New-TestKdbxCheckout
+        $settingsDirectory = Join-Path $root 'source\Global'
+        $null = New-Item $settingsDirectory -ItemType Directory -Force
+        Set-Content (Join-Path $settingsDirectory 'ProjectSettings.yml') "SecretStorePath: '.local\Secrets-selected\operator.kdbx'"
+        $selectedPath = Join-Path $root '.local\Secrets-selected\operator.kdbx'
+        Open-M365DscSecretStore -Path $selectedPath -Password $password -Create
+        Set-M365DscSecretJson -Name ProjectSettings -Value @{ PersonalAccessToken = 'synthetic-saved-pat' }
+        $deployment = Get-M365DscDeploymentId
+        Close-M365DscSecretStore
+        $env:M365DSC_SECRET_STORE = $null
+        Push-Location $TestDrive
+        try {
+            Open-M365DscSecretStore -Password $password
+            Get-M365DscDeploymentId | Should -Be $deployment
+            (Get-M365DscKdbxProjectCredentials).PersonalAccessToken | Should -Be 'synthetic-saved-pat'
+            $env:M365DSC_SECRET_STORE = '.local\Secrets-override\operator.kdbx'
+            Resolve-M365DscKdbxPath | Should -Be (Join-Path $root '.local\Secrets-override\operator.kdbx')
+            Resolve-M365DscKdbxPath -Path '.local\Secrets-explicit\operator.kdbx' |
+                Should -Be (Join-Path $root '.local\Secrets-explicit\operator.kdbx')
+        } finally { Pop-Location }
+    }
     It 'Refuses a force-tracked database even inside an ignored private directory' {
         $root = New-TestKdbxCheckout
         $directory = Join-Path $root '.local\Secrets[1]'

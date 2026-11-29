@@ -4,6 +4,8 @@ param(
     [string]$PipelineBranch
 )
 
+. "$PSScriptRoot\..\Secrets\Kdbx\PipelineArtifacts.ps1"
+
 function Resolve-AzureDevOpsPipelineRepository
 {
     param(
@@ -159,6 +161,11 @@ if ($PipelineBranch -and $checkoutBranch -cne $PipelineBranch)
     throw "The pipeline checkout is on '$checkoutBranch', not selected branch '$PipelineBranch'."
 }
 $PipelineBranch = [string]$checkoutBranch
+if ($secretBackend -eq 'Kdbx')
+{
+    $artifactIssues = @(Get-M365DscKdbxPipelineArtifactIssues -SourceRoot $sourceRepositoryRoot)
+    if ($artifactIssues.Count) { throw ($artifactIssues -join ' ') }
+}
 
 # ----------------------------------------------------------
 #            Setting project parameters
@@ -498,6 +505,12 @@ if ($secretBackend -eq 'KeyVault')
         Write-Host 'No changes to commit, no pipeline was changed.'
     }
 
+}
+
+if ($secretBackend -eq 'Kdbx')
+{
+    Sync-M365DscKdbxPipelineArtifacts -SourceRoot $sourceRepositoryRoot `
+        -TargetRoot $PipelineRepositoryPath -Branch $PipelineBranch
 }
 
 # ----------------------------------------------------------

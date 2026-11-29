@@ -162,6 +162,12 @@ Describe 'Bootstrap detailed output routing' {
 
         $console | Should -Contain $message
     }
+    It 'Displays KDBX database selection and credential persistence without exposing credential values' {
+        @('[KDBX] Using the selected database.', '[KDBX] Validated PAT saved immediately in the selected database.') |
+            Write-M365DscBootstrapOutput -LogPath $logPath
+        $console | Should -Contain '[KDBX] Using the selected database.'
+        $console | Should -Contain '[KDBX] Validated PAT saved immediately in the selected database.'
+    }
     It 'Logs all native stderr progress records without mislabeling them as errors' {
         & (Get-Command pwsh).Source -NoLogo -NoProfile -Command '
             [Console]::Error.WriteLine("Synthetic fetch progress");

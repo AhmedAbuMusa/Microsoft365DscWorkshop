@@ -40,6 +40,7 @@ param
 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\InteractiveInput.ps1"
+. "$PSScriptRoot\Secrets\Kdbx\PipelineArtifacts.ps1"
 $script:BootstrapPhase = 0
 $script:BootstrapPhaseCount = 13
 $previousSecretBackend = $env:M365DSC_SECRET_BACKEND
@@ -67,7 +68,7 @@ function Get-BootstrapPhaseNarrative
             }
         }
         4 { @{ Intent = 'Select a GitHub pipeline branch and synchronize it into Azure DevOps and the local clone while preserving local configuration.'; Success = 'The selected GitHub branch is integrated; Azure DevOps and the local clone are synchronized.' } }
-        5 { @{ Intent = 'Verify the imported checkout contains the selected pipeline entry points.'; Success = 'The imported pipeline entry points are available.' } }
+        5 { @{ Intent = 'Verify pipeline inputs and development-owned backend worker artifacts.'; Success = 'Pipeline inputs and backend worker artifacts are available.' } }
         6 { @{ Intent = 'Prepare machine-wide tooling and Git settings required by the Azure lab.'; Success = 'Machine preparation completed.' } }
         7 { @{ Intent = 'Copy development-owned non-secret configuration into the pipeline checkout.'; Success = 'Pipeline checkout configuration is synchronized.' } }
         8 { @{ Intent = 'Run development-owned Azure build initialization to prepare provisioning configuration data.'; Success = 'Development Azure build initialization completed.' } }
@@ -330,6 +331,16 @@ function Update-BootstrapPipelineBranchCheckpoint
     $script:BootstrapCheckpoint['PipelineBranch'] = $Branch
     Save-BootstrapCheckpoint
     Write-Host "Selected pipeline branch: $Branch. Pipeline configuration will be rechecked; completed tenant, VM, and agent provisioning are retained." -ForegroundColor Cyan
+}
+
+function Update-BootstrapKdbxPipelineArtifactCheckpoint
+{
+    param([Parameter(Mandatory)][string]$Revision)
+    if ($script:BootstrapCheckpoint['KdbxPipelineArtifactRevision'] -eq $Revision) { return }
+    $script:BootstrapCheckpoint.CompletedStages = @($script:BootstrapCheckpoint.CompletedStages | Where-Object { $_ -ne 'configure-devops' })
+    $script:BootstrapCheckpoint['KdbxPipelineArtifactRevision'] = $Revision
+    Save-BootstrapCheckpoint
+    Write-Host '[KDBX] Development-owned worker artifacts changed. Pipeline setup and native secret delivery will be rechecked; completed tenant, VM, and agent work is retained.' -ForegroundColor Cyan
 }
 
 function Get-BootstrapIdentityHash
@@ -1031,20 +1042,25 @@ function Get-PipelineRepositoryIssues
 {
     param(
         [Parameter(Mandatory)][string]$RepositoryPath,
-        [Parameter(Mandatory)][ValidateSet('KeyVault', 'Kdbx')][string]$Backend
+        [Parameter(Mandatory)][ValidateSet('KeyVault', 'Kdbx')][string]$Backend,
+        [string]$SourceRoot = $repositoryRoot
     )
-    $pipelineDirectory = if ($Backend -eq 'Kdbx') { 'pipelines\Kdbx' } else { 'pipelines' }
-    $paths = @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') |
-        ForEach-Object { Join-Path $pipelineDirectory "$_.yml" }
-    if ($Backend -eq 'KeyVault')
+    if ($Backend -eq 'Kdbx')
     {
+        Get-M365DscKdbxPipelineArtifactIssues -SourceRoot $SourceRoot
+        $paths = @('build.ps1', 'build.yaml', 'RequiredModules.psd1', 'source\Datum.yml')
+    }
+    else
+    {
+        $paths = @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') |
+            ForEach-Object { "pipelines\$_.yml" }
         $paths += 'pipelines\Troubleshooting\winrmDiagnostics.yml'
     }
     foreach ($relativePath in $paths)
     {
         if (-not (Test-Path -LiteralPath (Join-Path $RepositoryPath $relativePath) -PathType Leaf))
         {
-            "Required pipeline '$relativePath' is missing from '$RepositoryPath'."
+            "Required pipeline input '$relativePath' is missing from '$RepositoryPath'."
         }
     }
 }
@@ -1479,14 +1495,28 @@ try
     try
     {
         Invoke-BootstrapStage -Index 5 -Name 'verify-import' `
-            -Description 'Verify the imported pipeline entry points' `
+            -Description 'Verify pipeline inputs and development-owned backend artifacts' `
             -Action {
-                $pipelineIssues = @(Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend $SecretBackend)
+                $pipelineIssues = @(Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend $SecretBackend -SourceRoot $repositoryRoot)
                 if ($pipelineIssues.Count -gt 0)
                 {
-                    throw "The imported pipeline repository is incomplete: $($pipelineIssues -join ' ')"
+                    throw "Pipeline inputs are incomplete: $($pipelineIssues -join ' ')"
                 }
             }
+
+        if ($SecretBackend -eq 'Kdbx')
+        {
+            $artifactPaths = @(Get-M365DscKdbxPipelineArtifactPaths) + 'lab\Secrets\Kdbx\PipelineArtifacts.ps1'
+            $artifactHashes = foreach ($relativePath in $artifactPaths)
+            {
+                $hash = (Get-FileHash -LiteralPath (Join-Path $repositoryRoot $relativePath) -Algorithm SHA256 -ErrorAction Stop).Hash
+                "$relativePath`:$hash"
+            }
+            $artifactRevision = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+                    [Text.Encoding]::UTF8.GetBytes($artifactHashes -join "`n")
+                )).ToLowerInvariant()
+            Update-BootstrapKdbxPipelineArtifactCheckpoint -Revision $artifactRevision
+        }
 
         Invoke-BootstrapStage -Index 6 -Name 'prepare-machine' `
             -Description 'Prepare the Azure lab machine' `

@@ -1,0 +1,111 @@
+function Get-M365DscKdbxPipelineArtifactPaths
+{
+    @(
+        'pipelines\Kdbx\build.yml'
+        'pipelines\Kdbx\buildTemplate.yml'
+        'pipelines\Kdbx\deltaReport.yml'
+        'pipelines\Kdbx\deploymentTemplate.yml'
+        'pipelines\Kdbx\export.yml'
+        'pipelines\Kdbx\exportTemplate.yml'
+        'pipelines\Kdbx\initTemplate.yml'
+        'pipelines\Kdbx\push.yml'
+        'pipelines\Kdbx\reapply.yml'
+        'pipelines\Kdbx\test.yml'
+        'pipelines\scripts\TestBuildRuntime.ps1'
+        'lab\Secrets\Kdbx\PipelineSecrets.psm1'
+        '.build\ConfigDataPreparation.ps1'
+        '.build\Export\ExportTenantData.ps1'
+        '.build\Export\DeltaReport.ps1'
+        '.build\Export\DeltaReport.Helpers.ps1'
+    )
+}
+
+function Get-M365DscKdbxPipelineArtifactIssues
+{
+    param([Parameter(Mandatory)][string]$SourceRoot)
+    foreach ($relativePath in Get-M365DscKdbxPipelineArtifactPaths)
+    {
+        if (-not (Test-Path -LiteralPath (Join-Path $SourceRoot $relativePath) -PathType Leaf))
+        {
+            "Development-owned KDBX worker artifact '$relativePath' is missing from '$SourceRoot'."
+        }
+    }
+}
+
+function Sync-M365DscKdbxPipelineArtifacts
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SourceRoot,
+        [Parameter(Mandatory)][string]$TargetRoot,
+        [Parameter(Mandatory)][string]$Branch
+    )
+    $source = (Resolve-Path -LiteralPath $SourceRoot -ErrorAction Stop).Path.TrimEnd('\')
+    $target = (Resolve-Path -LiteralPath $TargetRoot -ErrorAction Stop).Path.TrimEnd('\')
+    if ($target.Equals($source, [StringComparison]::OrdinalIgnoreCase) -or
+        $target.StartsWith("$source\", [StringComparison]::OrdinalIgnoreCase))
+    {
+        throw 'KDBX worker artifacts must be published outside the development checkout.'
+    }
+    $issues = @(Get-M365DscKdbxPipelineArtifactIssues -SourceRoot $source)
+    if ($issues.Count) { throw ($issues -join ' ') }
+    $gitRoot = git -C $target rev-parse --show-toplevel
+    if ($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath([string]$gitRoot).TrimEnd('\') -ne $target)
+    {
+        throw 'The KDBX pipeline target must be the root of a Git checkout.'
+    }
+    $currentBranch = git -C $target symbolic-ref --short HEAD
+    if ($LASTEXITCODE -ne 0 -or $currentBranch -cne $Branch)
+    {
+        throw "The pipeline checkout must be on selected branch '$Branch' before publishing KDBX worker artifacts."
+    }
+    $paths = @(Get-M365DscKdbxPipelineArtifactPaths)
+    foreach ($relativePath in $paths)
+    {
+        $destination = Join-Path $target $relativePath
+        $item = [IO.FileInfo]::new($destination)
+        while ($item)
+        {
+            if ($item.Exists -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))
+            {
+                throw "KDBX artifact destination '$destination' cannot traverse symbolic links or junctions."
+            }
+            $item = if ($item -is [IO.FileInfo]) { $item.Directory } else { $item.Parent }
+        }
+    }
+    $gitPaths = @($paths | ForEach-Object { $_.Replace('\', '/') })
+    $staged = @(git -C $target diff --cached --name-only)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged pipeline changes.' }
+    if ($staged.Count) { throw 'Commit or unstage existing pipeline checkout changes before publishing KDBX worker artifacts.' }
+    $changes = @(git -C $target status --porcelain --untracked-files=all -- $gitPaths)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect local KDBX worker artifact changes.' }
+    if ($changes.Count) { throw 'Commit or stash existing KDBX worker artifact edits before publishing development-owned copies.' }
+    $tracked = @(git -C $target ls-files -- $gitPaths)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect tracked KDBX worker artifacts.' }
+    foreach ($relativePath in $paths)
+    {
+        if ((Test-Path -LiteralPath (Join-Path $target $relativePath)) -and
+            $relativePath.Replace('\', '/') -notin $tracked)
+        {
+            throw "Untracked KDBX artifact '$relativePath' already exists. It will not be overwritten."
+        }
+    }
+    foreach ($relativePath in $paths)
+    {
+        $destination = Join-Path $target $relativePath
+        $null = New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force
+        Copy-Item -LiteralPath (Join-Path $source $relativePath) -Destination $destination -Force -ErrorAction Stop
+    }
+    git -C $target add -- $gitPaths
+    if ($LASTEXITCODE -ne 0) { throw 'Could not stage the development-owned KDBX worker artifacts.' }
+    $staged = @(git -C $target diff --cached --name-only -- $gitPaths)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged KDBX worker artifacts.' }
+    if ($staged.Count)
+    {
+        git -C $target commit --only -m 'Provision development-owned KDBX pipeline runtime' -- $gitPaths | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not commit the KDBX worker artifacts; inspect the pipeline checkout before retrying.' }
+    }
+    git -C $target push --no-force origin "HEAD:refs/heads/$Branch"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not push KDBX worker artifacts. The commit remains local; synchronize the selected branch and retry.' }
+    Write-Host "[KDBX] Development-owned worker YAML, templates, and runtime hooks are published on '$Branch'. No database or operator provisioning files were copied."
+}

@@ -24,6 +24,7 @@ BeforeAll {
                 'Invoke-BootstrapStage',
                 'Update-BootstrapRepositoryCheckpoint',
                 'Update-BootstrapPipelineBranchCheckpoint',
+                'Update-BootstrapKdbxPipelineArtifactCheckpoint',
                 'Get-BootstrapIdentityHash',
                 'Get-RequiredConfigurationValue',
                 'Update-BootstrapProjectRecoveryCheckpoint',
@@ -176,6 +177,18 @@ Describe 'Azure lab bootstrap checkpoint' {
         $checkpoint.CompletedStages | Should -Be @('import-repository')
         $checkpoint.CurrentStage | Should -Be 'restore-target-dependencies'
         Update-BootstrapCheckpointSchema -Checkpoint $checkpoint | Should -BeFalse
+    }
+    It 'Rechecks KDBX pipeline delivery when development artifacts change while retaining tenant and machine provisioning' {
+        $script:BootstrapCheckpoint.KdbxPipelineArtifactRevision = 'previous-worker-artifacts'
+        $script:BootstrapCheckpoint.CompletedStages = @('configure-devops','register-applications','test-connections','create-vms','configure-agents')
+
+        Update-BootstrapKdbxPipelineArtifactCheckpoint -Revision 'updated-worker-artifacts'
+
+        $script:BootstrapCheckpoint.CompletedStages | Should -Not -Contain 'configure-devops'
+        $script:BootstrapCheckpoint.CompletedStages | Should -Be @('register-applications','test-connections','create-vms','configure-agents')
+        $script:BootstrapCheckpoint.CompletedStages += 'configure-devops'
+        Update-BootstrapKdbxPipelineArtifactCheckpoint -Revision 'updated-worker-artifacts'
+        $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'configure-devops'
     }
 
     It 'Migrates imported-checkout setup to development-owned provisioning without repeating tenant work' -ForEach @(

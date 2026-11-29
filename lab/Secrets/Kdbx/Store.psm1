@@ -54,6 +54,17 @@ function Import-KdbxLibrary
 function Resolve-M365DscKdbxPath
 {
     param([string]$Path = $env:M365DSC_SECRET_STORE)
+    if ([string]::IsNullOrWhiteSpace($Path))
+    {
+        $settingsPath = Join-Path $script:RepositoryRoot 'source\Global\ProjectSettings.yml'
+        if (Test-Path -LiteralPath $settingsPath -PathType Leaf)
+        {
+            Import-Module powershell-yaml -ErrorAction Stop
+            $configuration = Get-Content -LiteralPath $settingsPath -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
+            if ($configuration -isnot [Collections.IDictionary]) { throw 'ProjectSettings.yml must contain a settings mapping.' }
+            $Path = [string]$configuration.SecretStorePath
+        }
+    }
     if ([string]::IsNullOrWhiteSpace($Path)) { $Path = '.local\Secrets\operator.kdbx' }
     return [IO.Path]::GetFullPath($Path, $script:RepositoryRoot)
 }
@@ -359,6 +370,27 @@ function Get-M365DscDeploymentId
     return (Get-KdbxJson '__manifest').DeploymentId
 }
 
+function Get-M365DscKdbxProjectCredentials
+{
+    $settings = Get-KdbxJson 'ProjectSettings'
+    if ($settings -isnot [Collections.IDictionary] -or
+        ($null -ne $settings.BuildAgents -and $settings.BuildAgents -isnot [Collections.IDictionary]))
+    {
+        throw 'The KDBX project credential record must contain a settings mapping and an optional BuildAgents mapping.'
+    }
+    $credentials = @{
+        PersonalAccessToken = $settings.PersonalAccessToken
+        BuildAgents = @{ Password = $settings.BuildAgents.Password }
+    }
+    if (@($settings.Keys | Where-Object { $_ -notin 'PersonalAccessToken','BuildAgents' }).Count -or
+        ($null -ne $settings.BuildAgents -and @($settings.BuildAgents.Keys | Where-Object { $_ -ne 'Password' }).Count))
+    {
+        Set-M365DscSecretJson -Name ProjectSettings -Value $credentials
+        Write-Host 'Removed legacy non-secret project settings from KDBX; ProjectSettings.yml is authoritative.'
+    }
+    return $credentials
+}
+
 function Get-M365DscKdbxProjectSettings
 {
     param(
@@ -366,7 +398,7 @@ function Get-M365DscKdbxProjectSettings
         [ValidateSet('personal-access-token','build-agent-password')]
         [string[]]$CredentialType = @('personal-access-token','build-agent-password')
     )
-    $settings = Get-KdbxJson 'ProjectSettings'
+    $settings = Get-M365DscKdbxProjectCredentials
     $target = $Datum.Global.ProjectSettings
     if ($target -isnot [Collections.IDictionary]) { throw 'Project settings must be a writable dictionary.' }
     if ('personal-access-token' -in $CredentialType)
@@ -379,15 +411,6 @@ function Get-M365DscKdbxProjectSettings
         if ([string]::IsNullOrWhiteSpace($settings.BuildAgents.Password)) { throw 'The operator database is missing the worker password.' }
         if ($target.BuildAgents -isnot [Collections.IDictionary]) { throw 'Configure the BuildAgents mapping in ProjectSettings.yml.' }
         $target.BuildAgents.Password = $settings.BuildAgents.Password
-    }
-    if (@($settings.Keys | Where-Object { $_ -notin 'PersonalAccessToken','BuildAgents' }).Count -or
-        ($null -ne $settings.BuildAgents -and @($settings.BuildAgents.Keys | Where-Object { $_ -ne 'Password' }).Count))
-    {
-        Set-M365DscSecretJson -Name ProjectSettings -Value @{
-            PersonalAccessToken = $settings.PersonalAccessToken
-            BuildAgents = @{ Password = $settings.BuildAgents.Password }
-        }
-        Write-Host 'Removed legacy non-secret project settings from KDBX; ProjectSettings.yml is authoritative.'
     }
     return $Datum
 }
@@ -520,4 +543,4 @@ function Get-M365DscStoredCertificate
     finally { if ($certificate) { $certificate.Dispose() } }
 }
 
-Export-ModuleMember -Function Resolve-M365DscKdbxPath,Open-M365DscSecretStore,Close-M365DscSecretStore,Get-M365DscSecret,Set-M365DscSecret,Test-M365DscSecret,Set-M365DscSecretJson,Get-M365DscDeploymentId,Get-M365DscKdbxProjectSettings,Save-M365DscKdbxEnvironmentConfiguration,Move-M365DscKdbxEnvironmentConfiguration,Update-M365DscDatumFromKdbx,Get-M365DscStoredCertificate
+Export-ModuleMember -Function Resolve-M365DscKdbxPath,Open-M365DscSecretStore,Close-M365DscSecretStore,Get-M365DscSecret,Set-M365DscSecret,Test-M365DscSecret,Set-M365DscSecretJson,Get-M365DscDeploymentId,Get-M365DscKdbxProjectCredentials,Get-M365DscKdbxProjectSettings,Save-M365DscKdbxEnvironmentConfiguration,Move-M365DscKdbxEnvironmentConfiguration,Update-M365DscDatumFromKdbx,Get-M365DscStoredCertificate

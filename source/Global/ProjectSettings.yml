@@ -3,10 +3,10 @@ KeyVaultPublicOnly: true
 OrganizationName: LibreDynamics
 PersonalAccessToken: <StoredInKeyVault>
 CredentialVaultEnvironment: Dev
-ProjectName: DSC
+ProjectName: 'DSC79'
 RepositoryName: DSC
 GitHubRepositoryUrl: https://github.com/AhmedMahmoudMS/Microsoft365DscWorkshop.git
-LocalPath: C:\Code\DSC\DevOps\DSC
+LocalPath: 'C:\Code\DSC\DevOps\DSC-1ba2fbc8'
 GitUserName: Ahmed Mahmoud
 GitUserEmail: ahmedabumusa@outlook.com
 AgentPoolName: DSC

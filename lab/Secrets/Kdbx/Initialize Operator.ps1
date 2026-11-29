@@ -7,9 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\..\..\InteractiveInput.ps1"
 & "$PSScriptRoot\Restore Dependencies.ps1"
-Import-Module $PSScriptRoot\Store.psm1 -ErrorAction Stop
-$Path = Resolve-M365DscKdbxPath -Path $Path
-Open-M365DscSecretStore -Path $Path -Create:(-not (Test-Path -LiteralPath $Path))
+Import-Module $PSScriptRoot\Store.psm1 -Force -ErrorAction Stop
 Import-Module powershell-yaml -ErrorAction Stop
 $configuredSettings = Get-Content -LiteralPath $ProjectSettingsPath -Raw -ErrorAction Stop |
     ConvertFrom-Yaml -ErrorAction Stop
@@ -40,37 +38,62 @@ foreach ($field in 'UserName','AzureLocation','AzureRoleSize')
 {
     Assert-KdbxInitialSetting -Value $configuredWorker[$field] -Name "BuildAgents.$field"
 }
-Move-M365DscKdbxEnvironmentConfiguration -Path $AzureSettingsPath
-if (Test-M365DscSecret 'ProjectSettings')
+if ([string]::IsNullOrWhiteSpace($Path)) { $Path = [string]$configuredSettings.SecretStorePath }
+$Path = Resolve-M365DscKdbxPath -Path $Path
+Open-M365DscSecretStore -Path $Path -Create:(-not (Test-Path -LiteralPath $Path))
+$selectedPath = Resolve-M365DscKdbxPath
+$developmentRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
+$savedPath = if ($selectedPath.StartsWith($developmentRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))
 {
-    Get-M365DscKdbxProjectSettings -Datum @{ Global = @{ ProjectSettings = $configuredSettings } } | Out-Null
-    return
+    [IO.Path]::GetRelativePath($developmentRoot, $selectedPath)
 }
-$settings = [ordered]@{ BuildAgents = @{} }
+else { $selectedPath }
+$content = Get-Content -LiteralPath $ProjectSettingsPath -Raw -ErrorAction Stop
+$pattern = '(?m)^SecretStorePath:[^\r\n]*'
+if ([regex]::Matches($content, $pattern).Count -gt 1) { throw 'ProjectSettings.yml contains duplicate SecretStorePath settings.' }
+$pathSetting = "SecretStorePath: '$($savedPath.Replace("'", "''"))'"
+$updated = if ($content -match $pattern)
+{
+    [regex]::Replace($content, $pattern, [Text.RegularExpressions.MatchEvaluator]{ $pathSetting })
+}
+else { "$pathSetting`r`n$content" }
+if ($updated -ne $content) { [IO.File]::WriteAllText($ProjectSettingsPath, $updated, [Text.UTF8Encoding]::new($false)) }
+Write-Host "[KDBX] Using '$selectedPath'; its path is saved in ProjectSettings.yml for future runs."
+Move-M365DscKdbxEnvironmentConfiguration -Path $AzureSettingsPath
+$settings = if (Test-M365DscSecret 'ProjectSettings') { Get-M365DscKdbxProjectCredentials }
+    else { [ordered]@{ PersonalAccessToken = $null; BuildAgents = @{} } }
 $pat = $null
 $vmPassword = $null
 try
 {
-    $pat = Read-M365DscValidatedInput -Prompt 'Short-lived bootstrap Azure DevOps PAT' -AsSecureString `
-        -Rules "Non-empty, unexpired PAT for '$($configuredSettings.OrganizationName)', with permission to list projects and the permissions needed by the workshop." `
-        -Validate { param($Value) Get-M365DscAzureDevOpsPatValidationError -OrganizationName $configuredSettings.OrganizationName -PersonalAccessToken $Value }
-    $configuredPassword = [string]$configuredWorker.Password
-    $initialPassword = $null
-    if (-not [string]::IsNullOrWhiteSpace($configuredPassword) -and $configuredPassword -notmatch '^\s*<.*>\s*$')
+    if ([string]::IsNullOrWhiteSpace($settings.PersonalAccessToken))
     {
-        $initialPassword = [securestring]::new()
-        foreach ($character in $configuredPassword.ToCharArray()) { $initialPassword.AppendChar($character) }
-        $initialPassword.MakeReadOnly()
+        $pat = Read-M365DscValidatedInput -Prompt 'Short-lived bootstrap Azure DevOps PAT' -AsSecureString `
+            -Rules "Non-empty, unexpired PAT for '$($configuredSettings.OrganizationName)', with permission to list projects and the permissions needed by the workshop." `
+            -Validate { param($Value) Get-M365DscAzureDevOpsPatValidationError -OrganizationName $configuredSettings.OrganizationName -PersonalAccessToken $Value }
+        $settings.PersonalAccessToken = [Net.NetworkCredential]::new('', $pat).Password
+        Set-M365DscSecretJson -Name 'ProjectSettings' -Value $settings
+        Write-Host '[KDBX] Validated PAT saved immediately in the selected database.'
     }
-    $vmPassword = Read-M365DscValidatedInput -Prompt 'Worker VM administrator password' -AsSecureString -InitialValue $initialPassword `
-        -Rules 'At least 12 characters; include at least three of uppercase letters, lowercase letters, digits, and symbols.' `
-        -Validate { param($Value) Get-M365DscBuildAgentPasswordValidationError -Password $Value }
-    $plainPassword = [Net.NetworkCredential]::new('', $vmPassword).Password
-    $plainToken = [Net.NetworkCredential]::new('', $pat).Password
-    $settings.PersonalAccessToken = $plainToken
-    $settings.BuildAgents.Password = $plainPassword
-    Set-M365DscSecretJson -Name 'ProjectSettings' -Value $settings
-    Write-Host 'Credentials saved in KDBX; non-secret configuration remains in YAML. No Key Vault was accessed.'
+    else { Write-Host '[KDBX] Reusing the PAT already saved in the selected database.' }
+    if ([string]::IsNullOrWhiteSpace($settings.BuildAgents.Password))
+    {
+        $configuredPassword = [string]$configuredWorker.Password
+        $initialPassword = $null
+        if (-not [string]::IsNullOrWhiteSpace($configuredPassword) -and $configuredPassword -notmatch '^\s*<.*>\s*$')
+        {
+            $initialPassword = [securestring]::new()
+            foreach ($character in $configuredPassword.ToCharArray()) { $initialPassword.AppendChar($character) }
+            $initialPassword.MakeReadOnly()
+        }
+        $vmPassword = Read-M365DscValidatedInput -Prompt 'Worker VM administrator password' -AsSecureString -InitialValue $initialPassword `
+            -Rules 'At least 12 characters; include at least three of uppercase letters, lowercase letters, digits, and symbols.' `
+            -Validate { param($Value) Get-M365DscBuildAgentPasswordValidationError -Password $Value }
+        $settings.BuildAgents.Password = [Net.NetworkCredential]::new('', $vmPassword).Password
+        Set-M365DscSecretJson -Name 'ProjectSettings' -Value $settings
+        Write-Host '[KDBX] Validated worker password saved immediately in the selected database.'
+    }
+    Write-Host '[KDBX] Project credentials are ready; non-secret configuration remains in YAML. No Key Vault was accessed.'
 }
 finally
 {
@@ -79,9 +102,6 @@ finally
     $configuredPassword = $null
     $configuredSettings = $null
     $configuredWorker = $null
-    $plainToken = $null
-    $plainPassword = $null
-    $authorization = $null
     $settings.PersonalAccessToken = $null
     $settings.BuildAgents.Password = $null
 }

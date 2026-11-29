@@ -6,6 +6,7 @@ BeforeAll {
 }
 Describe 'KDBX initialization from available project YAML settings' {
     BeforeEach {
+        $previousStorePath = $env:M365DSC_SECRET_STORE
         $configPath = Join-Path $TestDrive 'ProjectSettings.yml'
         $databasePath = Join-Path $TestDrive 'operator.kdbx'
         $config = @{
@@ -18,10 +19,12 @@ Describe 'KDBX initialization from available project YAML settings' {
         }
         $capture = @{}
         Mock Import-Module {} -ParameterFilter { $Name -like '*Store.psm1' }
-        Mock Open-M365DscSecretStore {}
+        Mock Open-M365DscSecretStore { $env:M365DSC_SECRET_STORE = $Path }
         Mock Test-M365DscSecret { $false }
         Mock Move-M365DscKdbxEnvironmentConfiguration {}
-        Mock Get-M365DscKdbxProjectSettings { $Datum }
+        Mock Get-M365DscKdbxProjectCredentials {
+            @{ PersonalAccessToken = 'synthetic-saved-pat'; BuildAgents = @{ Password = 'Synthetic-Saved-Password-123!' } }
+        }
         Mock Set-M365DscSecretJson {
             $capture.Settings = $Value | ConvertTo-Json -Depth 10 | ConvertFrom-Json -AsHashtable
         }
@@ -33,6 +36,9 @@ Describe 'KDBX initialization from available project YAML settings' {
             throw "Unexpected settings prompt: $Prompt"
         }
         Mock Invoke-RestMethod {}
+    }
+    AfterEach {
+        $env:M365DSC_SECRET_STORE = $previousStorePath
     }
     It 'Uses YAML configuration for PAT validation and saves only credentials' {
         $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
@@ -48,7 +54,10 @@ Describe 'KDBX initialization from available project YAML settings' {
         Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter {
             $Uri -eq 'https://dev.azure.com/synthetic-org/_apis/projects?api-version=7.1'
         }
-        (Get-Content -LiteralPath $configPath -Raw) | Should -Be $before
+        $savedConfiguration = Get-Content -LiteralPath $configPath -Raw
+        $savedConfiguration.Substring($savedConfiguration.IndexOf("`n") + 1) | Should -Be $before
+        ($savedConfiguration | ConvertFrom-Yaml).SecretStorePath | Should -Be $databasePath
+        Should -Invoke Set-M365DscSecretJson -Times 2 -Exactly
         Should -Invoke Open-M365DscSecretStore -Times 1 -Exactly -ParameterFilter { $Create -and -not $Password }
     }
     It 'Rejects missing or placeholder non-secret settings without prompting for private replacements' {
@@ -77,9 +86,7 @@ Describe 'KDBX initialization from available project YAML settings' {
         Should -Invoke Set-M365DscSecretJson -Times 0
         Should -Invoke Open-M365DscSecretStore -Times 1 -Exactly -ParameterFilter { -not $Create -and -not $Password }
         Should -Invoke Move-M365DscKdbxEnvironmentConfiguration -Times 1 -Exactly -ParameterFilter { $Path -eq $azurePath }
-        Should -Invoke Get-M365DscKdbxProjectSettings -Times 1 -Exactly -ParameterFilter {
-            $Datum.Global.ProjectSettings.GitHubRepositoryUrl -eq $config.GitHubRepositoryUrl
-        }
+        Should -Invoke Get-M365DscKdbxProjectCredentials -Times 1 -Exactly
     }
     It 'Rejects an invalid configured agent count rather than silently using a default' {
         $config.NumbertOfBuildAgents = -1
@@ -114,13 +121,27 @@ Describe 'KDBX initialization from available project YAML settings' {
         ($promptMessages -join "`n") | Should -Match '12 characters.*uppercase.*lowercase.*digits.*symbols'
         ($promptMessages -join "`n") | Should -Not -Match 'Short-1!|abcdefghijkl12|Synthetic-Valid-Password-123!'
     }
-    It 'Cancels an invalid VM password without saving partial project credentials' {
+    It 'Saves the validated PAT before the VM prompt and retains it when that prompt is cancelled' {
         $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
-        Mock Read-Host { ConvertTo-SecureString 'Short-1!' -AsPlainText -Force } -ParameterFilter { $Prompt -eq 'Worker VM administrator password' }
+        Mock Read-Host {
+            $capture.Settings.PersonalAccessToken | Should -Be 'synthetic-prompt-pat'
+            ConvertTo-SecureString 'Short-1!' -AsPlainText -Force
+        } -ParameterFilter { $Prompt -eq 'Worker VM administrator password' }
         Mock Read-Host { '2' } -ParameterFilter { $Prompt -like 'Input retry:*' }
         { & $initializer -Path $databasePath -ProjectSettingsPath $configPath } | Should -Throw '*Input cancelled*'
-        Should -Invoke Set-M365DscSecretJson -Times 0
+        Should -Invoke Set-M365DscSecretJson -Times 1 -Exactly
+        $capture.Settings.PersonalAccessToken | Should -Be 'synthetic-prompt-pat'
+        $capture.Settings.BuildAgents.Password | Should -BeNullOrEmpty
         Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like '*PAT*' -and $AsSecureString }
+
+        Mock Test-M365DscSecret { $true }
+        Mock Get-M365DscKdbxProjectCredentials { $capture.Settings | ConvertTo-Json -Depth 10 | ConvertFrom-Json -AsHashtable }
+        Mock Read-Host { ConvertTo-SecureString 'Synthetic-Restart-Password-123!' -AsPlainText -Force } -ParameterFilter { $Prompt -eq 'Worker VM administrator password' }
+        & $initializer -Path $databasePath -ProjectSettingsPath $configPath
+        $capture.Settings.BuildAgents.Password | Should -Be 'Synthetic-Restart-Password-123!'
+        $capture.Settings.PersonalAccessToken | Should -Be 'synthetic-prompt-pat'
+        Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like '*PAT*' -and $AsSecureString }
+        Should -Invoke Set-M365DscSecretJson -Times 2 -Exactly
     }
     It 'Retries a rejected PAT before asking for a VM password or saving credentials' {
         $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
@@ -132,6 +153,7 @@ Describe 'KDBX initialization from available project YAML settings' {
         Mock Invoke-RestMethod {
             $token = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Headers.Authorization.Substring(6)))
             if ($token -eq ':synthetic-expired-pat') {
+                Should -Invoke Set-M365DscSecretJson -Times 0
                 throw [Net.Http.HttpRequestException]::new('Synthetic unauthorized response', $null, [Net.HttpStatusCode]::Unauthorized)
             }
         }
@@ -139,5 +161,86 @@ Describe 'KDBX initialization from available project YAML settings' {
         $capture.Settings.PersonalAccessToken | Should -Be 'synthetic-prompt-pat'
         Should -Invoke Invoke-RestMethod -Times 2 -Exactly
         Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -eq 'Worker VM administrator password' }
+    }
+    It 'Uses the saved YAML database path in a new session and remembers the newly selected repo-relative path' {
+        $config.SecretStorePath = '.local\Secrets-previous\operator.kdbx'
+        $config | ConvertTo-Yaml | Set-Content $configPath
+        $env:M365DSC_SECRET_STORE = $null
+        $expectedPrevious = Resolve-M365DscKdbxPath -Path $config.SecretStorePath
+        $selected = Resolve-M365DscKdbxPath -Path '.local\Secrets-selected\operator.kdbx'
+        Mock Open-M365DscSecretStore { $env:M365DSC_SECRET_STORE = $selected }
+        Mock Test-M365DscSecret { $true }
+
+        & $initializer -ProjectSettingsPath $configPath
+
+        Should -Invoke Open-M365DscSecretStore -Times 1 -Exactly -ParameterFilter { $Path -eq $expectedPrevious }
+        (Get-Content $configPath -Raw | ConvertFrom-Yaml).SecretStorePath | Should -Be '.local\Secrets-selected\operator.kdbx'
+        Should -Invoke Read-Host -Times 0
+    }
+    It 'Resumes a password-only record by requesting just the missing PAT' {
+        $config | ConvertTo-Yaml | Set-Content $configPath
+        Mock Test-M365DscSecret { $true }
+        Mock Get-M365DscKdbxProjectCredentials { @{ BuildAgents = @{ Password = 'Synthetic-Saved-Password-123!' } } }
+
+        & $initializer -Path $databasePath -ProjectSettingsPath $configPath
+
+        $capture.Settings.PersonalAccessToken | Should -Be 'synthetic-prompt-pat'
+        $capture.Settings.BuildAgents.Password | Should -Be 'Synthetic-Saved-Password-123!'
+        Should -Invoke Read-Host -Times 0 -ParameterFilter { $Prompt -eq 'Worker VM administrator password' }
+        Should -Invoke Set-M365DscSecretJson -Times 1 -Exactly
+    }
+    It 'Stops before collecting the VM password if immediate PAT persistence fails' {
+        $config | ConvertTo-Yaml | Set-Content $configPath
+        Mock Set-M365DscSecretJson { throw 'Synthetic database save failure' }
+
+        { & $initializer -Path $databasePath -ProjectSettingsPath $configPath } | Should -Throw 'Synthetic database save failure'
+
+        Should -Invoke Read-Host -Times 0 -ParameterFilter { $Prompt -eq 'Worker VM administrator password' }
+    }
+    It 'Persists the PAT in a real encrypted database across cancellation, close, and restart without another PAT prompt' {
+        $config | ConvertTo-Yaml | Set-Content $configPath
+        $databasePath = Join-Path $TestDrive 'real-store\operator.kdbx'
+        $storeModule = Get-Module Store
+        $passphrase = ConvertTo-SecureString 'Synthetic-Database-Passphrase-123!' -AsPlainText -Force
+        Mock Open-M365DscSecretStore {
+            param($Path, $Create)
+            & $storeModule {
+                param($DatabasePath, $Key, $CreateNew)
+                Open-M365DscSecretStore -Path $DatabasePath -Password $Key -Create:$CreateNew
+            } $Path $passphrase ([bool]$Create)
+        }
+        Mock Set-M365DscSecretJson {
+            param($Name, $Value)
+            & $storeModule { param($RecordName, $Record) Set-M365DscSecretJson -Name $RecordName -Value $Record } $Name $Value
+        }
+        Mock Test-M365DscSecret {
+            param($Name)
+            & $storeModule { param($RecordName) Test-M365DscSecret -Name $RecordName } $Name
+        }
+        Mock Get-M365DscKdbxProjectCredentials { & $storeModule { Get-M365DscKdbxProjectCredentials } }
+        Mock Read-Host { throw [OperationCanceledException]::new('Input cancelled by the synthetic test.') } -ParameterFilter {
+            $Prompt -eq 'Worker VM administrator password'
+        }
+        try {
+            { & $initializer -Path $databasePath -ProjectSettingsPath $configPath } | Should -Throw '*Input cancelled*'
+            Close-M365DscSecretStore
+            $env:M365DSC_SECRET_STORE = $null
+            Mock Read-Host { ConvertTo-SecureString 'Synthetic-Restart-Password-123!' -AsPlainText -Force } -ParameterFilter {
+                $Prompt -eq 'Worker VM administrator password'
+            }
+            & $initializer -ProjectSettingsPath $configPath
+            Close-M365DscSecretStore
+            & $storeModule { param($DatabasePath, $Key) Open-M365DscSecretStore -Path $DatabasePath -Password $Key } $databasePath $passphrase
+
+            $saved = & $storeModule { Get-M365DscKdbxProjectCredentials }
+            $saved.PersonalAccessToken | Should -Be 'synthetic-prompt-pat'
+            $saved.BuildAgents.Password | Should -Be 'Synthetic-Restart-Password-123!'
+            Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like '*PAT*' -and $AsSecureString }
+            [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($databasePath)) |
+                Should -Not -Match 'synthetic-prompt-pat|Synthetic-Restart-Password-123!'
+        } finally {
+            Close-M365DscSecretStore
+            $passphrase.Dispose()
+        }
     }
 }

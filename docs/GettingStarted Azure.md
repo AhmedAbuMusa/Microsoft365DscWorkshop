@@ -30,6 +30,7 @@ Both modes import the configured GitHub repository into Azure DevOps and clone i
 | Provisioning helpers, Bicep templates, secret-backend tooling, dependency versions, and local `azureinit` build | Development checkout. |
 | Provisioning `ProjectSettings.yml` and `Azure.yml` | Development checkout; KDBX stores only credentials, with discovered metadata saved in `Azure.yml`. Key Vault retains its metadata workflow. |
 | Pipeline YAML, templates, DSC configuration, and pipeline runtime dependencies | Repository at `GitHubRepositoryUrl`, imported into Azure DevOps and cloned at `LocalPath`. |
+| KDBX native-delivery YAML/templates, worker helper, and metadata-enabled build hooks | Development checkout; an explicit allowlist is copied and committed to the selected Azure DevOps pipeline branch during setup. The GitHub source need not contain these artifacts. |
 | Pipeline customization and Git commits/pushes made by project setup | The Azure DevOps clone only; never the development checkout. |
 
 The bootstrap does not execute build or provisioning scripts from the imported checkout, copy provisioning dependencies into it, or require identical dependency manifests between the repositories. Pipelines restore their own dependencies on the agents. The imported repository may contain provisioning scripts, but they are not used by the bootstrap. Its selected backend's pipeline entry points must exist.
@@ -83,7 +84,11 @@ If a value is invalid, the prompt explains why and offers **1 / Retry** (Enter)
 or **2 / Cancel**. Text prompts also accept `q`, `quit`, or `exit`; secure prompts
 can be cancelled with Ctrl+C or the retry menu. Cancelling stops bootstrap cleanly
 with **Cancelled**, retains completed checkpoints, and releases the operator store.
-An invalid VM password does not repeat an already validated PAT prompt.
+An invalid VM password does not repeat an already validated PAT prompt. Validated
+credentials are saved individually in KDBX, so cancelling the worker-password
+prompt also keeps the PAT for the next run. The selected KDBX path is remembered
+as `SecretStorePath` in project YAML; choosing a fresh database still collects
+fresh credentials rather than copying them from another database.
 Explicit noninteractive arguments, invalid YAML configuration, and unrelated
 provisioning errors still stop with actionable errors rather than being hidden
 in input retry loops. Authentication-provider dialogs retain their own controls.

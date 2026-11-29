@@ -249,9 +249,19 @@ function Publish-M365DscKdbxPipelineSecrets
     $TrustedPipelineId = @($TrustedPipelineId | Sort-Object -Unique)
     $source = $Datum.Global.Azure.Environments[$EnvironmentName]
     $publicEnvironment = @{}
-    foreach ($name in 'AzTenantName', 'AzTenantId', 'AzSubscriptionId', 'HasExchangeOnline', 'HasSharePointOnline')
+    foreach ($name in 'AzTenantName', 'AzTenantId', 'AzSubscriptionId')
     {
         $publicEnvironment[$name] = $source[$name]
+    }
+    foreach ($name in 'HasExchangeOnline', 'HasSharePointOnline')
+    {
+        $value = $source[$name]
+        if ($value -isnot [bool])
+        {
+            throw "Workload flag '$name' for '$EnvironmentName' must be a Boolean (true or false) in Azure.yml."
+        }
+        # Rebox Datum-decorated Booleans so JSON omits source-file annotations.
+        $publicEnvironment[$name] = [bool]::Parse([string]$value)
     }
     $publicEnvironment.Identities = @(
         foreach ($identity in $source.Identities)

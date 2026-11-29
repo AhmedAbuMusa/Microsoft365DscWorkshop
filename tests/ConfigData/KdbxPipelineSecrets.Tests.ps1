@@ -370,6 +370,44 @@ Describe 'Explicit Kdbx native pipeline delivery' {
             Get-ChildItem -Path . -Directory -Filter '.kdbx-publish-*' | Should -BeNullOrEmpty
         }
 
+        It 'Publishes decorated workload flags as plain Booleans (Exchange: <Exchange>, SharePoint: <SharePoint>)' -ForEach @(
+            @{ Exchange = $false; SharePoint = $true }
+            @{ Exchange = $true; SharePoint = $false }
+        ) {
+            $environment = $script:publisherDatum.Global.Azure.Environments.Dev
+            foreach ($flag in @(
+                @{ Name = 'HasExchangeOnline'; Value = $Exchange }
+                @{ Name = 'HasSharePointOnline'; Value = $SharePoint }
+            ))
+            {
+                $value = [bool]::Parse([string]$flag.Value)
+                $environment[$flag.Name] = Add-Member -InputObject $value -NotePropertyName __File `
+                    -NotePropertyValue 'source\Global\Azure.yml' -PassThru
+            }
+
+            Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev | Out-Null
+
+            $metadataText = [Text.Encoding]::UTF8.GetString(@($script:uploads | Where-Object Name -Like '*.json')[0].Bytes)
+            $uploadedEnvironment = ($metadataText | ConvertFrom-Json -AsHashtable).environments.Dev
+            $uploadedEnvironment.HasExchangeOnline | Should -BeOfType ([bool])
+            $uploadedEnvironment.HasExchangeOnline | Should -Be $Exchange
+            $uploadedEnvironment.HasSharePointOnline | Should -BeOfType ([bool])
+            $uploadedEnvironment.HasSharePointOnline | Should -Be $SharePoint
+            $metadataText | Should -Not -Match '__File'
+        }
+
+        It 'Rejects invalid workload flag <Flag> without coercing or uploading it' -ForEach @(
+            @{ Flag = 'HasExchangeOnline'; Value = 'false' }
+            @{ Flag = 'HasSharePointOnline'; Value = $null }
+            @{ Flag = 'HasExchangeOnline'; Value = @{ value = $false; __File = 'source\Global\Azure.yml' } }
+        ) {
+            $script:publisherDatum.Global.Azure.Environments.Dev[$Flag] = $Value
+
+            { Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev } |
+                Should -Throw "*'$Flag'*Boolean*"
+            $script:uploads | Should -HaveCount 0
+        }
+
         It 'Accepts only existing explicit pipeline IDs and uploads LCM PFX only when requested' {
             { Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev -TrustedPipelineId 404 } | Should -Throw '*existing explicit*'
             $script:uploads | Should -HaveCount 0

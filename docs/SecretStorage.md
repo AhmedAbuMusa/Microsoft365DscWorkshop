@@ -225,6 +225,11 @@ Delta reports receive a JSON array of authorized metadata paths through
 `M365DSC_METADATA_PATHS`. Private agent-pool selection comes from the native
 group rather than being written into pipeline YAML.
 
+Workload flags in `source/Global/Azure.yml` must be unquoted YAML Booleans
+(`true` or `false`). The publisher converts Datum-annotated flags into plain JSON
+Booleans before serialization; source-file annotations are not published.
+Missing or non-Boolean flags stop publication with the offending field name.
+
 No runtime KDBX bundle is needed: jobs do not need the operator password.
 Azure DevOps job tokens remain preferable for supported pipeline operations;
 tenant DSC/export still uses supported certificate authentication.

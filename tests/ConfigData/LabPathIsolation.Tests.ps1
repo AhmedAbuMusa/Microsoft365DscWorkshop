@@ -1815,12 +1815,14 @@ Describe 'Azure DevOps pipeline branch defaults' {
         Mock Invoke-VSTeamRequest {
             $script:putBody = $Body | ConvertFrom-Json
             $script:putQuery = $QueryString
-            $script:putBody
+            if ($JSON) { $script:putBody | ConvertTo-Json -Depth 100 }
+            else { $script:putBody }
         } -ParameterFilter { $Method -eq 'Put' }
         Mock Invoke-VSTeamRequest {
             $script:postBody = $Body | ConvertFrom-Json
             $script:postBody | Add-Member -NotePropertyName id -NotePropertyValue 42
-            $script:postBody
+            if ($JSON) { $script:postBody | ConvertTo-Json -Depth 100 }
+            else { $script:postBody }
         } -ParameterFilter { $Method -eq 'Post' }
     }
 
@@ -1835,6 +1837,9 @@ Describe 'Azure DevOps pipeline branch defaults' {
         $script:putBody.variableGroups | Should -Be @(7)
         $script:putQuery.secretsSourceDefinitionId | Should -Be 42
         $script:putQuery.secretsSourceDefinitionRevision | Should -Be 3
+        Should -Invoke Invoke-VSTeamRequest -Times 1 -Exactly -ParameterFilter {
+            $Method -eq 'Put' -and -not $JSON -and $Body -is [string]
+        }
     }
 
     It 'Does not update an existing pipeline already using the selected branch' {
@@ -1866,7 +1871,8 @@ Describe 'Azure DevOps pipeline branch defaults' {
         $script:postBody.process.yamlFilename | Should -Be $YamlPath
         $script:postBody.queue.id | Should -Be 12
         Should -Invoke Invoke-VSTeamRequest -Times 1 -Exactly -ParameterFilter {
-            $Method -eq 'Post' -and $Area -eq 'build' -and $Resource -eq 'definitions'
+            $Method -eq 'Post' -and $Area -eq 'build' -and $Resource -eq 'definitions' -and
+            -not $JSON -and $Body -is [string]
         }
     }
 

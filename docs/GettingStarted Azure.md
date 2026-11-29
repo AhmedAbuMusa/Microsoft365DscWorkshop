@@ -45,6 +45,11 @@ The selected branch is synchronized into the Azure DevOps repository and checked
 
 Project setup creates YAML pipelines on the selected branch and updates existing matching pipelines' default branch to `refs/heads/<selected-branch>`. Existing YAML paths, definition settings, and secret sources are retained. The repository-wide default branch and YAML CI/PR trigger filters are not changed. A branch change repeats pipeline verification and Azure DevOps configuration/secret delivery, not completed tenant, VM, or agent provisioning.
 
+If pipeline creation succeeds but response verification stops setup, the pipeline
+may already exist. Rerunning bootstrap reuses the matching definition and checks
+its selected branch; do not delete the project just to retry verification.
+Completed tenant registration and connection-test checkpoints are retained.
+
 If the existing Azure DevOps repository was imported from another GitHub source,
 already contains unrelated content, or has a failed import, the import stage offers:
 

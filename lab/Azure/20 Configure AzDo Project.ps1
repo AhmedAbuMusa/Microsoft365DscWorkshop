@@ -71,7 +71,7 @@ function Set-AzureDevOpsPipelineDefaultBranch
     $updated = Invoke-VSTeamRequest -Area build -Resource definitions -Id $PipelineId `
         -ProjectName $ProjectName -Version 7.1 -Method Put `
         -QueryString @{ secretsSourceDefinitionId = $PipelineId; secretsSourceDefinitionRevision = $definition.revision } `
-        -Body ($definition | ConvertTo-Json -Depth 100 -Compress) -JSON
+        -Body ($definition | ConvertTo-Json -Depth 100 -Compress)
     if ($updated.repository.defaultBranch -cne $branchRef)
     {
         throw "Azure DevOps did not confirm default branch '$branchRef' for pipeline '$PipelineId'."
@@ -104,7 +104,7 @@ function New-AzureDevOpsBranchPipeline
         process = @{ type = 2; yamlFilename = $YamlPath }
     } | ConvertTo-Json -Depth 10 -Compress
     $created = Invoke-VSTeamRequest -Area build -Resource definitions -ProjectName $ProjectName `
-        -Version 7.1 -Method Post -Body $body -JSON
+        -Version 7.1 -Method Post -Body $body
     if (-not $created.id -or $created.repository.id -ne $RepositoryId -or
         $created.repository.defaultBranch -cne $branchRef -or $created.process.yamlFilename -ne $YamlPath)
     {

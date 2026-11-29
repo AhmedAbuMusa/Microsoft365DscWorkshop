@@ -273,16 +273,115 @@ function Get-M365DscDeploymentId
 
 function Get-M365DscKdbxProjectSettings
 {
-    param([Parameter(Mandatory)][object]$Datum)
+    param(
+        [Parameter(Mandatory)][object]$Datum,
+        [ValidateSet('personal-access-token','build-agent-password')]
+        [string[]]$CredentialType = @('personal-access-token','build-agent-password')
+    )
     $settings = Get-KdbxJson 'ProjectSettings'
-    foreach ($field in 'OrganizationName','ProjectName','RepositoryName','LocalPath','AgentPoolName','PersonalAccessToken')
-    {
-        if ([string]::IsNullOrWhiteSpace($settings[$field])) { throw "The operator database is missing project setting '$field'." }
-    }
     $target = $Datum.Global.ProjectSettings
     if ($target -isnot [Collections.IDictionary]) { throw 'Project settings must be a writable dictionary.' }
-    foreach ($field in $settings.Keys) { $target[$field] = $settings[$field] }
+    if ('personal-access-token' -in $CredentialType)
+    {
+        if ([string]::IsNullOrWhiteSpace($settings.PersonalAccessToken)) { throw 'The operator database is missing the bootstrap PAT.' }
+        $target.PersonalAccessToken = $settings.PersonalAccessToken
+    }
+    if ('build-agent-password' -in $CredentialType)
+    {
+        if ([string]::IsNullOrWhiteSpace($settings.BuildAgents.Password)) { throw 'The operator database is missing the worker password.' }
+        if ($target.BuildAgents -isnot [Collections.IDictionary]) { throw 'Configure the BuildAgents mapping in ProjectSettings.yml.' }
+        $target.BuildAgents.Password = $settings.BuildAgents.Password
+    }
+    if (@($settings.Keys | Where-Object { $_ -notin 'PersonalAccessToken','BuildAgents' }).Count -or
+        ($null -ne $settings.BuildAgents -and @($settings.BuildAgents.Keys | Where-Object { $_ -ne 'Password' }).Count))
+    {
+        Set-M365DscSecretJson -Name ProjectSettings -Value @{
+            PersonalAccessToken = $settings.PersonalAccessToken
+            BuildAgents = @{ Password = $settings.BuildAgents.Password }
+        }
+        Write-Host 'Removed legacy non-secret project settings from KDBX; ProjectSettings.yml is authoritative.'
+    }
     return $Datum
+}
+
+function Save-M365DscKdbxEnvironmentConfiguration
+{
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$EnvironmentName,
+        [Parameter(Mandatory)][Collections.IDictionary]$Metadata,
+        [switch]$PreserveExisting
+    )
+    Import-Module powershell-yaml -ErrorAction Stop
+    $configuration = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
+    if ($configuration.Environments -isnot [Collections.IDictionary] -or
+        $configuration.Environments[$EnvironmentName] -isnot [Collections.IDictionary])
+    {
+        throw "Configure environment '$EnvironmentName' in '$Path' before saving its metadata."
+    }
+    $environment = $configuration.Environments[$EnvironmentName]
+    if ($Metadata.AzTenantName -ne $environment.AzTenantName)
+    {
+        throw "Stored metadata does not match environment '$EnvironmentName' in '$Path'; no configuration was changed."
+    }
+    if (-not $Metadata.Identities) { throw "Missing identities for environment '$EnvironmentName'." }
+    foreach ($field in 'AzTenantId','AzSubscriptionId')
+    {
+        if ([string]::IsNullOrWhiteSpace($Metadata[$field])) { throw "Missing '$field' for environment '$EnvironmentName'." }
+        if ($PreserveExisting -and $environment[$field] -and $environment[$field] -ne $Metadata[$field])
+        {
+            throw "Legacy KDBX '$field' conflicts with '$EnvironmentName' in '$Path'; resolve the mismatch before migrating."
+        }
+        $environment[$field] = $Metadata[$field]
+    }
+    $identities = @($environment.Identities)
+    foreach ($identity in $Metadata.Identities)
+    {
+        if (-not $identity.Name -or -not $identity.ApplicationId -or -not $identity.CertificateThumbprint)
+        {
+            throw "Incomplete identity metadata for environment '$EnvironmentName'; no configuration was changed."
+        }
+        $existing = @($identities | Where-Object { $_.Name -eq $identity.Name })
+        if ($existing.Count -gt 1) { throw "Duplicate identity '$($identity.Name)' in '$Path'." }
+        if ($existing.Count)
+        {
+            foreach ($field in 'ApplicationId','CertificateThumbprint')
+            {
+                if ($PreserveExisting -and $existing[0][$field] -and $existing[0][$field] -ne $identity[$field])
+                {
+                    throw "Legacy KDBX identity '$($identity.Name)' conflicts with '$EnvironmentName' in '$Path'; no configuration was changed."
+                }
+                $existing[0][$field] = $identity[$field]
+            }
+        }
+        else
+        {
+            $identities += @{
+                Name = $identity.Name
+                ApplicationId = $identity.ApplicationId
+                CertificateThumbprint = $identity.CertificateThumbprint
+            }
+        }
+    }
+    $environment.Identities = @($identities | Where-Object { $null -ne $_ })
+    $configuration | ConvertTo-Yaml | Set-Content -LiteralPath $Path -Encoding utf8 -ErrorAction Stop
+}
+
+function Move-M365DscKdbxEnvironmentConfiguration
+{
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not $global:M365DscKdbxStore) { Open-M365DscSecretStore }
+    $entries = $global:M365DscKdbxStore.Database.RootGroup.Entries
+    foreach ($entry in @($entries | Where-Object { $_.Strings.ReadSafe('Title').StartsWith('Environment/') }))
+    {
+        $name = $entry.Strings.ReadSafe('Title')
+        Save-M365DscKdbxEnvironmentConfiguration -Path $Path -EnvironmentName $name.Substring('Environment/'.Length) `
+            -Metadata (Get-KdbxJson $name) -PreserveExisting
+        $null = $entries.Remove($entry)
+        try { Save-KdbxStore }
+        catch { $entries.Add($entry); throw }
+        Write-Host "Moved legacy '$name' metadata from KDBX to '$Path'; existing YAML workload settings were preserved."
+    }
 }
 
 function Update-M365DscDatumFromKdbx
@@ -296,14 +395,11 @@ function Update-M365DscDatumFromKdbx
     }
     foreach ($name in $names)
     {
-        $metadata = Get-KdbxJson "Environment/$name"
-        if ($metadata.AzTenantName -ne $Datum.Global.Azure.Environments[$name].AzTenantName -or
-            -not $metadata.AzTenantId -or -not $metadata.AzSubscriptionId -or -not $metadata.Identities)
+        $metadata = $Datum.Global.Azure.Environments[$name]
+        if (-not $metadata.AzTenantName -or -not $metadata.AzTenantId -or -not $metadata.AzSubscriptionId -or -not $metadata.Identities)
         {
-            throw "The encrypted metadata does not match environment '$name'."
+            throw "Environment '$name' is missing metadata in Azure.yml. Run KDBX Initialize Operator to migrate legacy metadata, or Register Applications to populate it."
         }
-        $metadata.Identities = @($metadata.Identities | ForEach-Object { [pscustomobject]$_ })
-        $Datum.Global.Azure.Environments[$name] = $metadata
     }
     return $Datum
 }
@@ -336,4 +432,4 @@ function Get-M365DscStoredCertificate
     finally { if ($certificate) { $certificate.Dispose() } }
 }
 
-Export-ModuleMember -Function Open-M365DscSecretStore,Close-M365DscSecretStore,Get-M365DscSecret,Set-M365DscSecret,Test-M365DscSecret,Set-M365DscSecretJson,Get-M365DscDeploymentId,Get-M365DscKdbxProjectSettings,Update-M365DscDatumFromKdbx,Get-M365DscStoredCertificate
+Export-ModuleMember -Function Open-M365DscSecretStore,Close-M365DscSecretStore,Get-M365DscSecret,Set-M365DscSecret,Test-M365DscSecret,Set-M365DscSecretJson,Get-M365DscDeploymentId,Get-M365DscKdbxProjectSettings,Save-M365DscKdbxEnvironmentConfiguration,Move-M365DscKdbxEnvironmentConfiguration,Update-M365DscDatumFromKdbx,Get-M365DscStoredCertificate

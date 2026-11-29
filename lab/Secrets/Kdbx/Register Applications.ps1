@@ -99,12 +99,10 @@ foreach ($name in $names)
                 [Array]::Clear($stored.Pfx, 0, $stored.Pfx.Length)
             }
         }
-        Set-M365DscSecretJson -Name "Environment/$name" -Value @{
+        Save-M365DscKdbxEnvironmentConfiguration -Path "$root\source\Global\Azure.yml" -EnvironmentName $name -Metadata @{
             AzTenantName = $environment.AzTenantName
             AzTenantId = [string]$context.Tenant.Id
             AzSubscriptionId = [string]$context.Subscription.Id
-            HasExchangeOnline = [bool]$environment.HasExchangeOnline
-            HasSharePointOnline = [bool]$environment.HasSharePointOnline
             Identities = @($identities)
         }
     }

@@ -29,7 +29,7 @@ Describe 'Isolated KDBX application registration' {
         function Get-AzRoleAssignment { [CmdletBinding()]param($ObjectId, $RoleDefinitionName, $Scope) }
         function New-AzRoleAssignment { [CmdletBinding()]param($ObjectId, $RoleDefinitionName, $Scope) }
         function Get-M365DscStoredCertificate {}
-        function Set-M365DscSecretJson { param($Name, $Value) }
+        function Save-M365DscKdbxEnvironmentConfiguration { param($Path, $EnvironmentName, $Metadata) }
         function Disconnect-M365Dsc {}
         $rsa = [Security.Cryptography.RSA]::Create(2048)
         $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
@@ -45,6 +45,7 @@ Describe 'Isolated KDBX application registration' {
         $names = @('Dev')
         $roles = 'M365DscSetupApplication','M365DscLcmApplication','M365DscExportApplication'
         $deploymentId = 'synthetic-deployment'
+        $root = 'C:\SyntheticSource'
         Mock Connect-M365DscEnvironmentContext { @{ Tenant = @{ Id = 'synthetic-tenant' }; Subscription = @{ Id = 'synthetic-subscription' } } }
         Mock Connect-M365Dsc {}
         Mock Test-M365DscConnection { $true }
@@ -60,7 +61,7 @@ Describe 'Isolated KDBX application registration' {
         Mock Get-M365DscStoredCertificate {
             @{ Thumbprint = $certificate.Thumbprint; Pfx = [byte[]]@(1,2,3); Password = ConvertTo-M365DscSecureString 'synthetic-pfx' }
         }
-        Mock Set-M365DscSecretJson {}
+        Mock Save-M365DscKdbxEnvironmentConfiguration {}
         Mock Disconnect-M365Dsc {}
     }
     It 'Stores each role certificate before environment metadata and grants only subscription Reader on Azure' {
@@ -75,14 +76,15 @@ Describe 'Isolated KDBX application registration' {
         Should -Invoke New-AzRoleAssignment -Times 3 -Exactly -ParameterFilter {
             $RoleDefinitionName -eq 'Reader' -and $Scope -eq '/subscriptions/synthetic-subscription'
         }
-        Should -Invoke Set-M365DscSecretJson -Times 1 -Exactly -ParameterFilter {
-            $Name -eq 'Environment/Dev' -and $Value.Identities.Count -eq 3
+        Should -Invoke Save-M365DscKdbxEnvironmentConfiguration -Times 1 -Exactly -ParameterFilter {
+            $Path -eq 'C:\SyntheticSource\source\Global\Azure.yml' -and
+            $EnvironmentName -eq 'Dev' -and $Metadata.Identities.Count -eq 3
         }
     }
     It 'Does not report completed environment metadata when encrypted certificate persistence fails' {
         Mock Set-M365DscSecret { throw 'Synthetic encrypted-store failure' } -ParameterFilter { $Name -like 'Certificate/*' }
         { & $register } | Should -Throw '*encrypted-store failure*'
-        Should -Invoke Set-M365DscSecretJson -Times 0
+        Should -Invoke Save-M365DscKdbxEnvironmentConfiguration -Times 0
         Should -Invoke Disconnect-M365Dsc -Times 1 -Exactly
     }
     It 'Rejects an unrelated application binding without changing its saved recovery records' {

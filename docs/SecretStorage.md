@@ -18,7 +18,7 @@ Before dependency restoration, choose:
 Bootstrap asks on every run, including resumes. Enter always selects KDBX,
 regardless of saved configuration. The legacy `-SecretBackend` argument is
 accepted for compatibility but no longer bypasses the question.
-The selector alone is written to public YAML, not KDBX private settings.
+All non-secret configuration, including the selector, belongs in YAML, not KDBX.
 
 The backend is deployment-wide, not an automatic per-environment fallback.
 If policy or firewall rules block Key Vault, investigate or explicitly select
@@ -84,18 +84,32 @@ non-secret `M365DSC_SECRET_STORE` path environment variable. Git checkout paths,
 symbolic links/junctions, and directories containing unrelated files are refused.
 The directory ACL is restricted to the current Windows user and SYSTEM.
 
-Initialization prompts for a passphrase of at least 16 characters and always
-securely prompts for a bootstrap PAT; a PAT in YAML is never used. Available
-project/worker settings in `ProjectSettings.yml` are reused, including a configured
-VM administrator password. Missing or placeholder values are prompted for.
-Prefer keeping passwords out of YAML and entering them at the secure prompt.
-These values are saved in encrypted storage, not written back to YAML. Existing
-databases are unlocked, never overwritten or populated from Key Vault.
+Configure all non-secret project and worker settings in `ProjectSettings.yml`.
+Missing or placeholder configuration stops with the YAML field to edit; it is
+never collected into KDBX. YAML always supplies the GitHub repository URL, project,
+clone path, Git settings, agent pool, count, and VM settings.
+Initialization prompts for a passphrase of at least 16 characters and securely
+prompts for a bootstrap PAT; a PAT in YAML is never used. A missing or placeholder
+VM administrator password is also securely prompted for. A configured VM password
+is accepted for compatibility; prefer leaving a placeholder in YAML.
+Only the PAT and VM password are saved in the project credential record.
+Existing databases are unlocked without re-prompting for saved credentials,
+never overwritten or populated from Key Vault.
 An incorrect or empty passphrase at the existing-database prompt is retried in
 the same phase; press Ctrl+C to cancel. Lock, permission, and database-integrity
 errors still stop explicitly. Calls supplying `-Password` fail without prompting.
-For this mode, leave actual private values out of public project YAML; use
-placeholders. Tenant `*.onmicrosoft.com` domains remain public configuration.
+Keep credential placeholders in YAML. Tenant domains and workload flags, plus
+discovered tenant/subscription IDs and application/certificate identifiers, live
+in `source/Global/Azure.yml`. Registration updates discovered identifiers there
+without replacing workload flags or unrelated configuration.
+
+On the next initialization, legacy project snapshots are reduced to credentials;
+their non-secret values do not override YAML, even when YAML has placeholders.
+Legacy environment metadata is migrated into `Azure.yml` and removed from the
+active database only after the YAML write succeeds. Existing workload flags are
+preserved; conflicting tenant or application identifiers stop migration rather
+than overwriting YAML or discarding recovery records. Resolve reported conflicts
+before retrying. The encrypted `.bak` may still contain earlier snapshots.
 
 Only one writer holds the database lock. KDBX uses Argon2id. Saves verify a
 temporary encrypted database before atomic replacement; the previous encrypted
@@ -154,9 +168,11 @@ tenant DSC/export still uses supported certificate authentication.
 
 Close the store before copying the encrypted database and backup. Transfer its
 passphrase separately. On another supported machine, restore dependencies,
-select the copied database, unlock it, and run registration/worker setup to
+select the copied database, configure the project/environment YAML, unlock it,
+and run registration/worker setup to
 recover local certificates and pipeline delivery. Decryption does not depend on
-the original Windows account or DPAPI key.
+the original Windows account or DPAPI key. Back up your non-secret YAML alongside
+the encrypted credentials; the database is no longer a configuration snapshot.
 
 Keep the same database to resume a deployment. Do not create another database
 while intending to recover existing application bindings.

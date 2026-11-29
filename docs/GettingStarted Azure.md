@@ -18,7 +18,7 @@ The VM agents run the workshop pipelines and apply the DSC configuration to thei
 
 Key Vault mode retains the existing application, credential, and managed-identity pipeline workflow. It signs in to `CredentialVaultEnvironment`, creates or reuses the project vault, validates the securely entered PAT, and stores the PAT and worker password there. The bootstrap now selects public-only networking: disabled or unverified public access stops with guidance to select KDBX explicitly. It does not create a private endpoint, enable public access on a restricted vault, or bypass Azure Policy. Public access still requires permitted firewall rules and RBAC.
 
-KDBX mode keeps private project settings, credentials, environment metadata, and portable PFX certificates in an external encrypted database. It uses separate application-registration/certificate-delivery code and separate native Azure DevOps pipelines. Jobs receive authorized Secure Files and secret variables, never the operator database or its passphrase. See [secret backend setup and recovery](SecretStorage.md).
+KDBX mode keeps credentials and portable PFX certificates in an external encrypted database. It uses separate application-registration/certificate-delivery code and separate native Azure DevOps pipelines. Jobs receive authorized Secure Files and secret variables, never the operator database or its passphrase. See [secret backend setup and recovery](SecretStorage.md).
 
 Both modes import the configured GitHub repository into Azure DevOps and clone it locally for pipeline content. Provisioning always runs from the development checkout, including uncommitted script edits; provisioning changes do not need publishing to the pipeline source repository first. Start from a fresh elevated PowerShell 7 session; loaded Az.Accounts assemblies are rejected before setup.
 
@@ -28,13 +28,13 @@ Both modes import the configured GitHub repository into Azure DevOps and clone i
 | --- | --- |
 | Bootstrap, preparation, tenant applications, connection tests, VM creation, and agent installation | Development checkout from which `lab/Start Azure Lab.ps1` was launched. |
 | Provisioning helpers, Bicep templates, secret-backend tooling, dependency versions, and local `azureinit` build | Development checkout. |
-| Provisioning `ProjectSettings.yml` and `Azure.yml` | Development checkout; discovered metadata and credentials remain in the selected secret backend. |
+| Provisioning `ProjectSettings.yml` and `Azure.yml` | Development checkout; KDBX stores only credentials, with discovered metadata saved in `Azure.yml`. Key Vault retains its metadata workflow. |
 | Pipeline YAML, templates, DSC configuration, and pipeline runtime dependencies | Repository at `GitHubRepositoryUrl`, imported into Azure DevOps and cloned at `LocalPath`. |
 | Pipeline customization and Git commits/pushes made by project setup | The Azure DevOps clone only; never the development checkout. |
 
 The bootstrap does not execute build or provisioning scripts from the imported checkout, copy provisioning dependencies into it, or require identical dependency manifests between the repositories. Pipelines restore their own dependencies on the agents. The imported repository may contain provisioning scripts, but they are not used by the bootstrap. Its selected backend's pipeline entry points must exist.
 
-The development checkout's non-secret project/environment YAML is copied into the pipeline checkout on every run. Edit provisioning settings in the development checkout, not in the imported copies. Key Vault project setup retains its existing commit of pipeline-side project settings; KDBX delivers private runtime metadata through authorized pipeline resources.
+The development checkout's non-secret project/environment YAML is copied into the pipeline checkout on every run. Edit provisioning settings in the development checkout, not in the imported copies. KDBX never overrides those settings: it supplies only credentials, and registration saves discovered identifiers in development `Azure.yml`. Existing KDBX configuration snapshots are migrated on initialization; conflicting identifiers stop explicitly. Key Vault project setup retains its existing commit of pipeline-side project settings; KDBX delivers runtime metadata from YAML through authorized pipeline resources.
 
 ### Pipeline branch selection
 

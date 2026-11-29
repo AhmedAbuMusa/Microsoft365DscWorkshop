@@ -20,7 +20,10 @@ Describe 'Explicit side-by-side backend routing' {
         Mock -ModuleName SecretBackend Read-Host { '2' }
         Select-M365DscSecretBackend -Datum $datum | Should -Be 'Kdbx'
         Select-M365DscSecretBackend -Backend KeyVault -Datum $datum | Should -Be 'KeyVault'
-        Should -Invoke -ModuleName SecretBackend Read-Host -Times 1 -Exactly
+        Should -Invoke -ModuleName SecretBackend Read-Host -Times 1 -Exactly -ParameterFilter {
+            $Prompt -match '^Secret storage:\r?\n  \[1\][^\r\n]+\r?\n  \[2\][^\r\n]+' -and
+            $Prompt -match '\r?\n\r?\n  Default: Kdbx \(press Enter\)\r?\n\r?\nSelect an option$'
+        }
     }
     It 'Defaults to KDBX on every prompt regardless of saved settings or process overrides and rejects invalid choices' {
         $datum.Global.ProjectSettings.SecretStorage = 'KeyVault'
@@ -63,10 +66,20 @@ Describe 'Explicit side-by-side backend routing' {
         Mock -ModuleName SecretBackend Get-M365DscProjectSettingsFromKeyVault { throw 'Must not access Key Vault' }
         Mock -ModuleName SecretBackend Import-KdbxBackend {}
         Mock -ModuleName SecretBackend Get-M365DscKdbxProjectSettings {
-            $Datum.Global.ProjectSettings.ProjectName = 'synthetic-private'; return $Datum
+            $Datum.Global.ProjectSettings.PersonalAccessToken = 'synthetic-pat'; return $Datum
         }
-        (Get-M365DscProjectSecrets -Datum $datum).Global.ProjectSettings.ProjectName | Should -Be 'synthetic-private'
+        (Get-M365DscProjectSecrets -Datum $datum -CredentialType personal-access-token).Global.ProjectSettings.PersonalAccessToken | Should -Be 'synthetic-pat'
+        Should -Invoke -ModuleName SecretBackend Get-M365DscKdbxProjectSettings -Times 1 -Exactly -ParameterFilter {
+            $CredentialType.Count -eq 1 -and $CredentialType[0] -eq 'personal-access-token'
+        }
         Should -Invoke -ModuleName SecretBackend Get-M365DscProjectSettingsFromKeyVault -Times 0
+    }
+    It 'Loads non-secret configuration without opening or hydrating KDBX' {
+        $datum.Global.ProjectSettings = @{ SecretStorage = 'Kdbx'; GitHubRepositoryUrl = 'https://github.com/example/current.git' }
+        Mock -ModuleName SecretBackend Import-KdbxBackend { throw 'Configuration must not open KDBX' }
+        (Get-M365DscProjectConfiguration -Datum $datum).Global.ProjectSettings.GitHubRepositoryUrl |
+            Should -Be 'https://github.com/example/current.git'
+        Should -Invoke -ModuleName SecretBackend Import-KdbxBackend -Times 0
     }
     It 'Updates only the public backend selector and preserves unrelated YAML bytes' {
         $path = Join-Path $TestDrive 'ProjectSettings.yml'

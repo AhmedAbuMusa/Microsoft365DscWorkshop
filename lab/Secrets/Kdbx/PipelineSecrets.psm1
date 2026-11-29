@@ -213,7 +213,7 @@ function Publish-M365DscKdbxPipelineSecrets
     {
         if ([string]::IsNullOrWhiteSpace([string]$settings[$name]) -or [string]$settings[$name] -match '^<.+>$')
         {
-            throw "Private project setting '$name' is required in Kdbx."
+            throw "Project setting '$name' is required: configure non-secret values in ProjectSettings.yml and store the PAT in KDBX."
         }
     }
     $pat = if ($settings.PersonalAccessToken -is [securestring])

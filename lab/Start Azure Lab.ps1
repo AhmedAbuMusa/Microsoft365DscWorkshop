@@ -1144,6 +1144,7 @@ try
             {
                 if ($SecretStorePath) { $env:M365DSC_SECRET_STORE = $SecretStorePath }
                 Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Initialize Operator.ps1') -Arguments @{}
+                $sourceDatum = New-DatumStructure -DefinitionFile (Join-Path -Path $repositoryRoot -ChildPath 'source\Datum.yml')
                 $sourceDatum = Get-M365DscProjectConfiguration -Datum $sourceDatum
             }
             $sourceProjectSettings = $sourceDatum.Global.ProjectSettings

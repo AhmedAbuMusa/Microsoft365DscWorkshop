@@ -70,33 +70,34 @@ Describe 'Separate KDBX operator storage' {
         finally { $wrong.Dispose() }
         Should -Invoke Read-Host -ModuleName Store -Times 1 -Exactly
     }
-    It 'Hydrates private project and environment records through the common adapter without Key Vault access' {
+    It 'Hydrates only credentials and reads environment metadata from YAML-backed Datum without Key Vault access' {
         Import-Module $PSScriptRoot\..\..\lab\Secrets\SecretBackend.psm1 -Force
         Open-M365DscSecretStore -Path $path -Password $password -Create
         Set-M365DscSecretJson -Name ProjectSettings -Value @{
             SecretStorage = 'Kdbx'; OrganizationName = 'synthetic-org'; ProjectName = 'synthetic-project'
             RepositoryName = 'synthetic-repo'; LocalPath = 'C:\SyntheticTarget'; AgentPoolName = 'synthetic-pool'
-            PersonalAccessToken = 'synthetic-pat'
-        }
-        Set-M365DscSecretJson -Name 'Environment/Dev' -Value @{
-            AzTenantName = 'synthetic.onmicrosoft.com'; AzTenantId = 'synthetic-tenant'
-            AzSubscriptionId = 'synthetic-subscription'
-            Identities = @(@{ Name = 'M365DscSetupApplication'; ApplicationId = 'synthetic-app'; CertificateThumbprint = 'synthetic-thumbprint' })
+            PersonalAccessToken = 'synthetic-pat'; BuildAgents = @{ Password = 'synthetic-password' }
         }
         $datum = @{ Global = @{
-            ProjectSettings = @{ SecretStorage = 'Kdbx' }
-            Azure = @{ Environments = @{ Dev = @{ AzTenantName = 'synthetic.onmicrosoft.com' } } }
+            ProjectSettings = @{ SecretStorage = 'Kdbx'; BuildAgents = @{ UserName = 'yaml-worker' } }
+            Azure = @{ Environments = @{ Dev = @{
+                AzTenantName = 'synthetic.onmicrosoft.com'; AzTenantId = 'synthetic-tenant'
+                AzSubscriptionId = 'synthetic-subscription'; HasExchangeOnline = $false
+                Identities = @(@{ Name = 'M365DscSetupApplication'; ApplicationId = 'synthetic-app'; CertificateThumbprint = 'synthetic-thumbprint' })
+            } } }
         } }
         $oldBackend = $env:M365DSC_SECRET_BACKEND
         $env:M365DSC_SECRET_BACKEND = 'Kdbx'
         try {
             $hydrated = Get-M365DscProjectSecrets -Datum $datum
             $hydrated.Global.ProjectSettings.PersonalAccessToken | Should -Be 'synthetic-pat'
+            $hydrated.Global.ProjectSettings.BuildAgents.UserName | Should -Be 'yaml-worker'
             $hydrated = Update-M365DscEnvironmentMetadata -Datum $datum -ProjectName 'ignored-public-placeholder' -EnvironmentName Dev
             $hydrated.Global.Azure.Environments.Dev.AzTenantId | Should -Be 'synthetic-tenant'
-            $hydrated.Global.Azure.Environments.Dev.AzTenantName = 'another.onmicrosoft.com'
+            $hydrated.Global.Azure.Environments.Dev.HasExchangeOnline | Should -BeFalse
+            $hydrated.Global.Azure.Environments.Dev.Remove('AzTenantId')
             { Update-M365DscEnvironmentMetadata -Datum $datum -ProjectName synthetic -EnvironmentName Dev } |
-                Should -Throw '*does not match*'
+                Should -Throw '*missing metadata in Azure.yml*'
         } finally { $env:M365DSC_SECRET_BACKEND = $oldBackend }
     }
     It 'Rolls back unsaved values when encrypted atomic persistence fails' {
@@ -106,6 +107,112 @@ Describe 'Separate KDBX operator storage' {
         try { { Set-M365DscSecret -Name 'unsaved' -Value $value } | Should -Throw '*persistence failure*' }
         finally { $value.Dispose() }
         Test-M365DscSecret -Name 'unsaved' | Should -BeFalse
+    }
+    It 'Preserves edited YAML settings and removes legacy non-secret project fields from persistent KDBX storage' {
+        Open-M365DscSecretStore -Path $path -Password $password -Create
+        Set-M365DscSecretJson -Name ProjectSettings -Value @{
+            SecretStorage = 'KeyVault'; ProjectName = 'old-project'
+            GitHubRepositoryUrl = 'https://github.com/example/old.git'; LocalPath = 'C:\Old'
+            PersonalAccessToken = 'synthetic-pat'
+            BuildAgents = @{ UserName = 'old-worker'; AzureRoleSize = 'old-size'; Password = 'synthetic-password' }
+        }
+        $settings = @{
+            SecretStorage = 'Kdbx'; ProjectName = 'new-project'
+            GitHubRepositoryUrl = 'https://github.com/example/new.git'; LocalPath = 'C:\New'
+            BuildAgents = @{ UserName = 'new-worker'; AzureRoleSize = 'new-size' }
+        }
+        $datum = @{ Global = @{ ProjectSettings = $settings } }
+        Get-M365DscKdbxProjectSettings -Datum $datum | Out-Null
+        $settings.ProjectName | Should -Be 'new-project'
+        $settings.SecretStorage | Should -Be 'Kdbx'
+        $settings.GitHubRepositoryUrl | Should -Be 'https://github.com/example/new.git'
+        $settings.LocalPath | Should -Be 'C:\New'
+        $settings.BuildAgents.UserName | Should -Be 'new-worker'
+        $settings.BuildAgents.AzureRoleSize | Should -Be 'new-size'
+        $settings.BuildAgents.Password | Should -Be 'synthetic-password'
+        Close-M365DscSecretStore
+        Open-M365DscSecretStore -Path $path -Password $password
+        $record = Get-M365DscSecret -Name ProjectSettings
+        try {
+            $saved = [Net.NetworkCredential]::new('', $record).Password | ConvertFrom-Json -AsHashtable
+            @($saved.Keys) | Should -HaveCount 2
+            @($saved.BuildAgents.Keys) | Should -HaveCount 1
+            $saved.PersonalAccessToken | Should -Be 'synthetic-pat'
+            $saved.BuildAgents.Password | Should -Be 'synthetic-password'
+        } finally { $record.Dispose() }
+    }
+    It 'Loads only a requested credential without requiring or replacing worker configuration' {
+        Open-M365DscSecretStore -Path $path -Password $password -Create
+        Set-M365DscSecretJson -Name ProjectSettings -Value @{ PersonalAccessToken = 'synthetic-pat' }
+        $datum = @{ Global = @{ ProjectSettings = @{ ProjectName = '<ConfigureInYaml>' } } }
+        $hydrated = Get-M365DscKdbxProjectSettings -Datum $datum -CredentialType personal-access-token
+        $hydrated.Global.ProjectSettings.PersonalAccessToken | Should -Be 'synthetic-pat'
+        $hydrated.Global.ProjectSettings.ProjectName | Should -Be '<ConfigureInYaml>'
+        { Get-M365DscKdbxProjectSettings -Datum $datum -CredentialType build-agent-password } | Should -Throw '*missing the worker password*'
+        $record = Get-M365DscSecret ProjectSettings
+        try {
+            $saved = [Net.NetworkCredential]::new('', $record).Password | ConvertFrom-Json -AsHashtable
+            @($saved.Keys) | Should -HaveCount 1
+        } finally { $record.Dispose() }
+    }
+    It 'Migrates legacy environment identifiers to YAML without reverting edited workload flags' {
+        Import-Module powershell-yaml -ErrorAction Stop
+        Open-M365DscSecretStore -Path $path -Password $password -Create
+        $metadata = @{
+            AzTenantName = 'synthetic.onmicrosoft.com'; AzTenantId = 'synthetic-tenant'; AzSubscriptionId = 'synthetic-subscription'
+            HasExchangeOnline = $true; HasSharePointOnline = $true
+            Identities = @(@{ Name = 'Export'; ApplicationId = 'synthetic-app'; CertificateThumbprint = 'synthetic-thumb' })
+        }
+        Set-M365DscSecretJson -Name Environment/Dev -Value $metadata
+        $azurePath = Join-Path $TestDrive 'Azure.yml'
+        @{ Environments = @{ Dev = @{
+            AzTenantName = 'synthetic.onmicrosoft.com'; HasExchangeOnline = $false; HasSharePointOnline = $false
+            CustomSetting = 'preserve-this'
+        } } } | ConvertTo-Yaml | Set-Content -LiteralPath $azurePath
+        Move-M365DscKdbxEnvironmentConfiguration -Path $azurePath
+        Close-M365DscSecretStore
+        Open-M365DscSecretStore -Path $path -Password $password
+        Test-M365DscSecret Environment/Dev | Should -BeFalse
+        $environment = (Get-Content -LiteralPath $azurePath -Raw | ConvertFrom-Yaml).Environments.Dev
+        $environment.AzTenantId | Should -Be 'synthetic-tenant'
+        $environment.AzSubscriptionId | Should -Be 'synthetic-subscription'
+        $environment.Identities[0].ApplicationId | Should -Be 'synthetic-app'
+        $environment.HasExchangeOnline | Should -BeFalse
+        $environment.HasSharePointOnline | Should -BeFalse
+        $environment.CustomSetting | Should -Be 'preserve-this'
+        Move-M365DscKdbxEnvironmentConfiguration -Path $azurePath
+    }
+    It 'Refuses conflicting migration without changing YAML or deleting the recovery record' {
+        Import-Module powershell-yaml -ErrorAction Stop
+        Open-M365DscSecretStore -Path $path -Password $password -Create
+        Set-M365DscSecretJson -Name Environment/Dev -Value @{
+            AzTenantName = 'synthetic.onmicrosoft.com'; AzTenantId = 'legacy-tenant'; AzSubscriptionId = 'legacy-subscription'
+            Identities = @(@{ Name = 'Export'; ApplicationId = 'legacy-app'; CertificateThumbprint = 'legacy-thumb' })
+        }
+        $azurePath = Join-Path $TestDrive 'Azure.yml'
+        @{ Environments = @{ Dev = @{ AzTenantName = 'synthetic.onmicrosoft.com'; AzTenantId = 'configured-tenant' } } } |
+            ConvertTo-Yaml | Set-Content -LiteralPath $azurePath
+        $before = Get-Content -LiteralPath $azurePath -Raw
+        { Move-M365DscKdbxEnvironmentConfiguration -Path $azurePath } | Should -Throw '*conflicts*'
+        (Get-Content -LiteralPath $azurePath -Raw) | Should -Be $before
+        Test-M365DscSecret Environment/Dev | Should -BeTrue
+    }
+    It 'Retains legacy recovery records when migration persistence fails' {
+        Import-Module powershell-yaml -ErrorAction Stop
+        Open-M365DscSecretStore -Path $path -Password $password -Create
+        Set-M365DscSecretJson -Name Environment/Dev -Value @{
+            AzTenantName = 'synthetic.onmicrosoft.com'; AzTenantId = 'synthetic-tenant'; AzSubscriptionId = 'synthetic-subscription'
+            Identities = @(@{ Name = 'Export'; ApplicationId = 'synthetic-app'; CertificateThumbprint = 'synthetic-thumb' })
+        }
+        $azurePath = Join-Path $TestDrive 'Azure.yml'
+        @{ Environments = @{ Dev = @{ AzTenantName = 'synthetic.onmicrosoft.com' } } } |
+            ConvertTo-Yaml | Set-Content -LiteralPath $azurePath
+        Mock -ModuleName Store Save-KdbxStore { throw 'Synthetic migration persistence failure' }
+        { Move-M365DscKdbxEnvironmentConfiguration -Path $azurePath } | Should -Throw '*persistence failure*'
+        Test-M365DscSecret Environment/Dev | Should -BeTrue
+        Close-M365DscSecretStore
+        Open-M365DscSecretStore -Path $path -Password $password
+        Test-M365DscSecret Environment/Dev | Should -BeTrue
     }
     It 'Hydrates the real Datum file provider without assigning its read-only project settings accessor' {
         $env:PSModulePath += [IO.Path]::PathSeparator + (Join-Path $PSScriptRoot '..\..\output\RequiredModules')
@@ -118,16 +225,19 @@ Describe 'Separate KDBX operator storage' {
             PersonalAccessToken = 'synthetic-pat'; BuildAgents = @{ Password = 'synthetic-worker-password' }
         }
         $datum = New-DatumStructure -DefinitionFile "$PSScriptRoot\..\..\source\Datum.yml"
+        $projectName = $datum.Global.ProjectSettings.ProjectName
+        $githubUrl = $datum.Global.ProjectSettings.GitHubRepositoryUrl
+        $workerSize = $datum.Global.ProjectSettings.BuildAgents.AzureRoleSize
         $publicSettings = Get-Content -LiteralPath "$PSScriptRoot\..\..\source\Global\ProjectSettings.yml" -Raw
         $hydrated = Get-M365DscKdbxProjectSettings -Datum $datum
-        $hydrated.Global.ProjectSettings.ProjectName | Should -Be 'synthetic-project'
+        $hydrated.Global.ProjectSettings.ProjectName | Should -Be $projectName
+        $hydrated.Global.ProjectSettings.GitHubRepositoryUrl | Should -Be $githubUrl
+        $hydrated.Global.ProjectSettings.BuildAgents.AzureRoleSize | Should -Be $workerSize
         $hydrated.Global.ProjectSettings.PersonalAccessToken | Should -Be 'synthetic-pat'
         $hydrated.Global.ProjectSettings.BuildAgents.Password | Should -Be 'synthetic-worker-password'
-        Set-M365DscSecretJson -Name Environment/Dev -Value @{
-            AzSubscriptionId = 'synthetic-subscription'; AzTenantId = 'synthetic-tenant'
-            AzTenantName = $datum.Global.Azure.Environments.Dev.AzTenantName
-            Identities = @(@{ Name = 'Export'; ApplicationId = 'synthetic-application' })
-        }
+        $datum.Global.Azure.Environments.Dev.AzSubscriptionId = 'synthetic-subscription'
+        $datum.Global.Azure.Environments.Dev.AzTenantId = 'synthetic-tenant'
+        $datum.Global.Azure.Environments.Dev.Identities = @(@{ Name = 'Export'; ApplicationId = 'synthetic-application' })
         $hydrated = Update-M365DscDatumFromKdbx -Datum $datum -EnvironmentName Dev
         $hydrated.Global.Azure.Environments.Dev.AzSubscriptionId | Should -Be 'synthetic-subscription'
         $hydrated.Global.Azure.Environments.Dev.AzTenantId | Should -Be 'synthetic-tenant'

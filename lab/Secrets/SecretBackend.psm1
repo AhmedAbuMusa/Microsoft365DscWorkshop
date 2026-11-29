@@ -16,11 +16,6 @@ function Import-KdbxBackend
 function Get-M365DscProjectConfiguration
 {
     param([Parameter(Mandatory)][object]$Datum)
-    if ((Get-M365DscSecretBackend $Datum) -eq 'Kdbx')
-    {
-        Import-KdbxBackend
-        return Get-M365DscKdbxProjectSettings -Datum $Datum
-    }
     return $Datum
 }
 
@@ -34,7 +29,8 @@ function Get-M365DscProjectSecrets
     )
     if ((Get-M365DscSecretBackend $Datum) -eq 'Kdbx')
     {
-        return Get-M365DscProjectConfiguration -Datum $Datum
+        Import-KdbxBackend
+        return Get-M365DscKdbxProjectSettings -Datum $Datum -CredentialType $CredentialType
     }
     return Get-M365DscProjectSettingsFromKeyVault -Datum $Datum -CredentialType $CredentialType
 }
@@ -54,7 +50,6 @@ function Update-M365DscEnvironmentMetadata
     {
         if ($ManagedIdentity) { throw 'KDBX operator storage cannot be unlocked using a managed identity. Use native pipeline metadata on workers.' }
         Import-KdbxBackend
-        $Datum = Get-M365DscKdbxProjectSettings -Datum $Datum
         return Update-M365DscDatumFromKdbx -Datum $Datum -EnvironmentName $EnvironmentName `
             -IncludeCredentials:$IncludeCredentials -CredentialIdentityName $CredentialIdentityName
     }
@@ -66,7 +61,16 @@ function Select-M365DscSecretBackend
     param([ValidateSet('KeyVault','Kdbx')][string]$Backend, [object]$Datum)
     if ($Backend) { return $Backend }
     $default = 'Kdbx'
-    $answer = Read-Host "Secret storage: [1] Azure Key Vault (public endpoint permitted) [2] KDBX (portable, no vault). Default: $default"
+    $prompt = @(
+        'Secret storage:'
+        '  [1] Azure Key Vault (public endpoint permitted)'
+        '  [2] KDBX (portable, no vault)'
+        ''
+        "  Default: $default (press Enter)"
+        ''
+        'Select an option'
+    ) -join [Environment]::NewLine
+    $answer = Read-Host -Prompt $prompt
     switch ($answer.Trim())
     {
         '' { return $default }

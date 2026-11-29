@@ -20,6 +20,8 @@ Describe 'KDBX initialization from available project YAML settings' {
         Mock Import-Module {} -ParameterFilter { $Name -like '*Store.psm1' }
         Mock Open-M365DscSecretStore {}
         Mock Test-M365DscSecret { $false }
+        Mock Move-M365DscKdbxEnvironmentConfiguration {}
+        Mock Get-M365DscKdbxProjectSettings { $Datum }
         Mock Set-M365DscSecretJson {
             $capture.Settings = $Value | ConvertTo-Json -Depth 10 | ConvertFrom-Json -AsHashtable
         }
@@ -32,38 +34,49 @@ Describe 'KDBX initialization from available project YAML settings' {
         }
         Mock Invoke-RestMethod {}
     }
-    It 'Reuses configured project and worker values but always securely asks for the PAT and a placeholder password' {
+    It 'Uses YAML configuration for PAT validation and saves only credentials' {
         $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
         $before = Get-Content -LiteralPath $configPath -Raw
         & $initializer -Path $databasePath -ProjectSettingsPath $configPath
-        $capture.Settings.ProjectName | Should -Be 'synthetic-project'
-        $capture.Settings.NumbertOfBuildAgents | Should -Be 5
-        $capture.Settings.BuildAgents.AzureRoleSize | Should -Be 'synthetic-size'
+        @($capture.Settings.Keys) | Should -HaveCount 2
+        @($capture.Settings.BuildAgents.Keys) | Should -HaveCount 1
+        $capture.Settings.BuildAgents.Password | Should -Be 'Synthetic-Long-Password-123!'
         $capture.Settings.PersonalAccessToken | Should -Be 'synthetic-prompt-pat'
         Should -Invoke Read-Host -Times 0 -ParameterFilter { -not $AsSecureString }
         Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like '*PAT*' -and $AsSecureString }
         Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -eq 'Worker VM administrator password' -and $AsSecureString }
+        Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter {
+            $Uri -eq 'https://dev.azure.com/synthetic-org/_apis/projects?api-version=7.1'
+        }
         (Get-Content -LiteralPath $configPath -Raw) | Should -Be $before
     }
-    It 'Prompts only for missing or placeholder settings and reuses a configured VM password' {
+    It 'Rejects missing or placeholder non-secret settings without prompting for private replacements' {
         $config.ProjectName = '<ProjectName>'
         $config.BuildAgents.Remove('AzureLocation')
+        $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
+        { & $initializer -Path $databasePath -ProjectSettingsPath $configPath } | Should -Throw '*ProjectName*non-secret*'
+        Should -Invoke Set-M365DscSecretJson -Times 0
+        Should -Invoke Read-Host -Times 0 -ParameterFilter { -not $AsSecureString -or $Prompt -like '*PAT*' }
+    }
+    It 'Reuses a configured VM password without storing its worker configuration' {
         $config.BuildAgents.Password = 'Synthetic-Configured-Password-123!'
-        Mock Read-Host { 'synthetic-new-project' } -ParameterFilter { $Prompt -eq 'Private project setting: ProjectName' }
-        Mock Read-Host { 'synthetic-new-region' } -ParameterFilter { $Prompt -eq 'Worker setting: AzureLocation' }
         $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
         & $initializer -Path $databasePath -ProjectSettingsPath $configPath
-        $capture.Settings.ProjectName | Should -Be 'synthetic-new-project'
-        $capture.Settings.BuildAgents.AzureLocation | Should -Be 'synthetic-new-region'
         $capture.Settings.BuildAgents.Password | Should -Be 'Synthetic-Configured-Password-123!'
+        @($capture.Settings.BuildAgents.Keys) | Should -HaveCount 1
         Should -Invoke Read-Host -Times 0 -ParameterFilter { $Prompt -eq 'Worker VM administrator password' }
-        Should -Invoke Read-Host -Times 2 -Exactly -ParameterFilter { -not $AsSecureString }
     }
-    It 'Preserves existing encrypted settings and does not ask for their credentials again' {
+    It 'Migrates existing records against current YAML without asking for credentials again' {
         Mock Test-M365DscSecret { $true }
-        & $initializer -Path $databasePath -ProjectSettingsPath (Join-Path $TestDrive 'missing.yml')
+        $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
+        $azurePath = Join-Path $TestDrive 'Azure.yml'
+        & $initializer -Path $databasePath -ProjectSettingsPath $configPath -AzureSettingsPath $azurePath
         Should -Invoke Read-Host -Times 0 -ParameterFilter { $Prompt -like '*PAT*' -or $Prompt -like '*Worker*' -or -not $AsSecureString }
         Should -Invoke Set-M365DscSecretJson -Times 0
+        Should -Invoke Move-M365DscKdbxEnvironmentConfiguration -Times 1 -Exactly -ParameterFilter { $Path -eq $azurePath }
+        Should -Invoke Get-M365DscKdbxProjectSettings -Times 1 -Exactly -ParameterFilter {
+            $Datum.Global.ProjectSettings.GitHubRepositoryUrl -eq $config.GitHubRepositoryUrl
+        }
     }
     It 'Rejects an invalid configured agent count rather than silently using a default' {
         $config.NumbertOfBuildAgents = -1
@@ -71,12 +84,11 @@ Describe 'KDBX initialization from available project YAML settings' {
         { & $initializer -Path $databasePath -ProjectSettingsPath $configPath } | Should -Throw '*positive integer*'
         Should -Invoke Set-M365DscSecretJson -Times 0
     }
-    It 'Prompts for worker settings when their YAML mapping is absent' {
+    It 'Requires worker configuration in YAML rather than collecting it for KDBX' {
         $config.Remove('BuildAgents')
-        Mock Read-Host { 'synthetic-worker-value' } -ParameterFilter { $Prompt -like 'Worker setting:*' }
         $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
-        & $initializer -Path $databasePath -ProjectSettingsPath $configPath
-        $capture.Settings.BuildAgents.UserName | Should -Be 'synthetic-worker-value'
-        Should -Invoke Read-Host -Times 3 -Exactly -ParameterFilter { $Prompt -like 'Worker setting:*' }
+        { & $initializer -Path $databasePath -ProjectSettingsPath $configPath } | Should -Throw '*BuildAgents.UserName*non-secret*'
+        Should -Invoke Read-Host -Times 0 -ParameterFilter { -not $AsSecureString }
+        Should -Invoke Set-M365DscSecretJson -Times 0
     }
 }

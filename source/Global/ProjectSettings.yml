@@ -5,7 +5,7 @@ PersonalAccessToken: <StoredInKeyVault>
 CredentialVaultEnvironment: Dev
 ProjectName: DSC
 RepositoryName: DSC
-GitHubRepositoryUrl: https://github.com/ahmedabumusa/Microsoft365DscWorkshop.git
+GitHubRepositoryUrl: https://github.com/AhmedMahmoudMS/Microsoft365DscWorkshop.git
 LocalPath: C:\Code\DSC\DevOps\DSC
 GitUserName: Ahmed Mahmoud
 GitUserEmail: ahmedabumusa@outlook.com

@@ -43,7 +43,12 @@ BeforeAll {
     foreach ($functionAst in $importAst.FindAll({
                 param($astNode)
                 $astNode -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-                $astNode.Name -in @('Invoke-RepositoryGit', 'Get-GitHubRepositoryHead', 'Select-GitHubRepositoryBranch', 'Sync-GitHubRepository')
+                $astNode.Name -in @(
+                    'Invoke-RepositoryGit', 'Get-GitHubRepositoryHead', 'Select-GitHubRepositoryBranch', 'Sync-GitHubRepository',
+                    'Invoke-AzureDevOpsRestMethod', 'Get-AzureDevOpsHttpStatusCode', 'Wait-AzureDevOpsOperation',
+                    'Get-AzureDevOpsProject', 'Ensure-AzureDevOpsProject', 'Ensure-AzureDevOpsRepository',
+                    'Set-AzureDevOpsRecoveryConfiguration', 'Resolve-AzureDevOpsImportConflict'
+                )
             }, $true))
     {
         . ([scriptblock]::Create($functionAst.Extent.Text))
@@ -66,6 +71,185 @@ BeforeAll {
         })
     {
         . ([scriptblock]::Create($functionAst.Extent.Text))
+    }
+}
+
+Describe 'Azure DevOps import conflict recovery' {
+    BeforeEach {
+        $script:OrganizationName = 'synthetic-org'
+        $script:ProjectName = 'DSC'
+        $script:RepositoryName = 'DSC'
+        $script:GitHubRepositoryUrl = 'https://github.com/example/current.git'
+        $script:AuthorizationHeader = 'Basic synthetic'
+        $script:repositoryRoot = Join-Path $TestDrive 'development'
+        $script:ResolvedLocalPath = Join-Path $TestDrive 'old-checkout'
+        $script:sourceSettingsPath = Join-Path $repositoryRoot 'ProjectSettings.yml'
+        $null = New-Item $repositoryRoot -ItemType Directory -Force
+        $null = New-Item $resolvedLocalPath -ItemType Directory -Force
+        Set-Content (Join-Path $resolvedLocalPath 'preserved.txt') 'local work'
+        $script:OriginalSettings = "ProjectName: DSC`r`nLocalPath: '$resolvedLocalPath'`r`nRepositoryName: DSC`r`nOther: keep # comment`r`n"
+        [IO.File]::WriteAllText($sourceSettingsPath, $script:OriginalSettings)
+        $script:Answers = [Collections.Generic.Queue[string]]::new()
+        Mock Read-Host {
+            if ($script:Answers.Count -eq 0) { throw 'Unexpected input prompt.' }
+            $script:Answers.Dequeue()
+        }
+        Mock Write-Host {}
+        Mock Write-Warning {}
+        Mock Get-AzureDevOpsProject {
+            param($Name)
+            if (-not $Name -or $Name -eq 'DSC' -or $Name -eq 'Taken' -or $Name -eq 'DSC07')
+            {
+                [pscustomobject]@{ id = '11111111-1111-1111-1111-111111111111'; state = 'wellFormed' }
+            }
+        }
+        Mock Wait-AzureDevOpsOperation {}
+        Mock Start-Sleep { throw 'Unexpected import polling wait.' }
+        Mock Invoke-AzureDevOpsRestMethod {
+            param($Uri, $Method)
+            if ($Method -eq 'Delete') { return @{ id = 'delete-operation' } }
+            if ($Uri -like '*importRequests?*')
+            {
+                return @{ value = @(@{ status = 'completed'; parameters = @{ gitSource = @{ url = 'https://github.com/example/previous.git' } } }) }
+            }
+            @{ value = @(@{ id = 'repository-id'; name = 'DSC'; defaultBranch = 'refs/heads/main' }) }
+        }
+    }
+
+    It 'Retries invalid and occupied replacement names, preserves the old clone, and saves only selected YAML settings' {
+        foreach ($answer in @('1', 'bad/name', '1', 'Taken', '1', 'New Project', '')) { $script:Answers.Enqueue($answer) }
+
+        Ensure-AzureDevOpsRepository | Should -BeFalse
+
+        $script:ProjectName | Should -Be 'New Project'
+        $script:ResolvedLocalPath | Should -Not -Be (Join-Path $TestDrive 'old-checkout')
+        $saved = Get-Content $sourceSettingsPath -Raw
+        $saved | Should -Match "ProjectName: 'New Project'"
+        $saved | Should -Match ([regex]::Escape("LocalPath: '$resolvedLocalPath'"))
+        $saved | Should -Match 'RepositoryName: DSC\r\nOther: keep # comment'
+        Get-Content (Join-Path $TestDrive 'old-checkout\preserved.txt') | Should -Be 'local work'
+        Test-Path $resolvedLocalPath | Should -BeFalse
+        Should -Invoke Invoke-AzureDevOpsRestMethod -Times 0 -ParameterFilter { $Method -in 'Post','Delete' }
+    }
+
+    It 'Appends exactly two digits and skips suffixes already occupied in the organization' {
+        Mock Get-Random { 7; 8 }
+        $script:Answers.Enqueue('2')
+        $script:Answers.Enqueue('')
+
+        Resolve-AzureDevOpsImportConflict -Reason 'Different source'
+
+        $script:ProjectName | Should -Be 'DSC08'
+        Should -Invoke Get-AzureDevOpsProject -Times 1 -Exactly -ParameterFilter { $Name -eq 'DSC07' }
+        Should -Invoke Get-AzureDevOpsProject -Times 1 -Exactly -ParameterFilter { $Name -eq 'DSC08' }
+        Should -Invoke Invoke-AzureDevOpsRestMethod -Times 0 -ParameterFilter { $Method -eq 'Delete' }
+    }
+
+    It 'Returns to the recovery menu when all 100 suffixes are taken and cancels without changing configuration' {
+        Mock Get-Random { 0..99 }
+        Mock Get-AzureDevOpsProject { @{ id = 'occupied' } }
+        $script:Answers.Enqueue('2')
+        $script:Answers.Enqueue('4')
+
+        { Resolve-AzureDevOpsImportConflict -Reason 'Different source' } | Should -Throw '*Input cancelled*'
+
+        Should -Invoke Get-AzureDevOpsProject -Times 100 -Exactly
+        Get-Content $sourceSettingsPath -Raw | Should -Be $script:OriginalSettings
+        Should -Invoke Invoke-AzureDevOpsRestMethod -Times 0
+    }
+
+    It 'Requires exact confirmation, deletes by the confirmed ID, waits, and allows project recreation' {
+        foreach ($answer in @('3', 'delete synthetic-org/DSC', '1', 'DELETE synthetic-org/DSC', '')) { $script:Answers.Enqueue($answer) }
+
+        Ensure-AzureDevOpsRepository | Should -BeFalse
+
+        Should -Invoke Invoke-AzureDevOpsRestMethod -Times 1 -Exactly -ParameterFilter {
+            $Method -eq 'Delete' -and $Uri -eq 'https://dev.azure.com/synthetic-org/_apis/projects/11111111-1111-1111-1111-111111111111?api-version=7.1'
+        }
+        Should -Invoke Wait-AzureDevOpsOperation -Times 1 -Exactly -ParameterFilter { $OperationId -eq 'delete-operation' }
+        $script:ProjectName | Should -Be 'DSC'
+        Get-Content (Join-Path $TestDrive 'old-checkout\preserved.txt') | Should -Be 'local work'
+
+        Mock Get-AzureDevOpsProject {}
+        Mock Invoke-AzureDevOpsRestMethod { @{ id = 'create-operation' } } -ParameterFilter { $Method -eq 'Post' }
+        Ensure-AzureDevOpsProject
+        Should -Invoke Invoke-AzureDevOpsRestMethod -Times 1 -Exactly -ParameterFilter { $Method -eq 'Post' -and $Body.name -eq 'DSC' }
+        Should -Invoke Wait-AzureDevOpsOperation -Times 1 -Exactly -ParameterFilter { $OperationId -eq 'create-operation' }
+    }
+
+    It 'Lets the runner decline deletion or cancel the menu without modifying any project or YAML' {
+        foreach ($answer in @('3', '', '')) { $script:Answers.Enqueue($answer) }
+
+        { Resolve-AzureDevOpsImportConflict -Reason 'Different source' } | Should -Throw '*Input cancelled*'
+
+        Get-Content $sourceSettingsPath -Raw | Should -Be $script:OriginalSettings
+        Should -Invoke Invoke-AzureDevOpsRestMethod -Times 0
+    }
+
+    It 'Refuses to delete a project whose identity changed after confirmation' {
+        $script:ProjectReads = 0
+        Mock Get-AzureDevOpsProject {
+            $script:ProjectReads++
+            @{ id = if ($script:ProjectReads -eq 1) { '11111111-1111-1111-1111-111111111111' } else { '22222222-2222-2222-2222-222222222222' } }
+        }
+        foreach ($answer in @('3', 'DELETE synthetic-org/DSC', '')) { $script:Answers.Enqueue($answer) }
+
+        { Resolve-AzureDevOpsImportConflict -Reason 'Different source' } | Should -Throw '*changed after confirmation*'
+
+        Should -Invoke Invoke-AzureDevOpsRestMethod -Times 0
+    }
+
+    It 'Does not create a replacement after a failed deletion operation' {
+        Mock Wait-AzureDevOpsOperation { throw 'Deletion operation failed' }
+        foreach ($answer in @('3', 'DELETE synthetic-org/DSC', '')) { $script:Answers.Enqueue($answer) }
+
+        { Resolve-AzureDevOpsImportConflict -Reason 'Different source' } | Should -Throw 'Deletion operation failed'
+
+        Should -Invoke Invoke-AzureDevOpsRestMethod -Times 0 -ParameterFilter { $Method -eq 'Post' }
+    }
+
+    It 'Rejects existing and development-local checkout paths before accepting an unused directory' {
+        $newPath = Join-Path $TestDrive 'fresh $checkout'
+        foreach ($answer in @((Join-Path $TestDrive 'old-checkout'), '1', 'inside-development', '1', $newPath)) { $script:Answers.Enqueue($answer) }
+
+        Set-AzureDevOpsRecoveryConfiguration -ProjectName 'NewProject'
+
+        $script:ResolvedLocalPath | Should -Be $newPath
+        Get-Content $sourceSettingsPath -Raw | Should -Match ([regex]::Escape("LocalPath: '$newPath'"))
+    }
+
+    It 'Imports into the selected fresh project instead of starting another import in the conflicting repository' {
+        foreach ($answer in @('1', 'NewProject', '')) { $script:Answers.Enqueue($answer) }
+        Ensure-AzureDevOpsRepository | Should -BeFalse
+        Mock Invoke-AzureDevOpsRestMethod {
+            param($Uri, $Method)
+            if ($Uri -like '*importRequests?api-version=*' -and $Method -eq 'Get') { return @{ value = @() } }
+            if ($Uri -like '*importRequests?api-version=*' -and $Method -eq 'Post') { return @{ importRequestId = 42 } }
+            if ($Uri -like '*importRequests/42?*') { return @{ status = 'completed' } }
+            @{ value = @(@{ id = 'new-repository'; name = 'DSC' }) }
+        }
+
+        Ensure-AzureDevOpsRepository | Should -BeTrue
+
+        Should -Invoke Invoke-AzureDevOpsRestMethod -Times 1 -Exactly -ParameterFilter {
+            $Method -eq 'Post' -and $Uri -like 'https://dev.azure.com/synthetic-org/NewProject/*importRequests?*' -and
+            $Body.parameters.gitSource.url -eq 'https://github.com/example/current.git'
+        }
+        Should -Invoke Invoke-AzureDevOpsRestMethod -Times 0 -ParameterFilter { $Method -eq 'Post' -and $Uri -like '*synthetic-org/DSC/*' }
+    }
+
+    It 'Reuses a matching completed import without a recovery prompt' {
+        Mock Invoke-AzureDevOpsRestMethod {
+            param($Uri)
+            if ($Uri -like '*importRequests?*') {
+                return @{ value = @(@{ status = 'completed'; parameters = @{ gitSource = @{ url = 'https://github.com/example/current.git' } } }) }
+            }
+            @{ value = @(@{ id = 'repository-id'; name = 'DSC' }) }
+        }
+
+        Ensure-AzureDevOpsRepository | Should -BeTrue
+
+        Should -Invoke Read-Host -Times 0
     }
 }
 

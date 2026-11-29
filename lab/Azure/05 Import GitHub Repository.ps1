@@ -83,7 +83,7 @@ function Invoke-AzureDevOpsRestMethod
         [string]$Uri,
 
         [Parameter(Mandatory)]
-        [ValidateSet('Get', 'Post')]
+        [ValidateSet('Get', 'Post', 'Delete')]
         [string]$Method,
 
         [Parameter()]
@@ -158,7 +158,9 @@ function Wait-AzureDevOpsOperation
 
 function Get-AzureDevOpsProject
 {
-    $encodedProjectName = [Uri]::EscapeDataString($script:ProjectName)
+    param([string]$Name = $script:ProjectName)
+
+    $encodedProjectName = [Uri]::EscapeDataString($Name)
     $projectUri = "https://dev.azure.com/$script:OrganizationName/_apis/projects/$encodedProjectName`?api-version=7.1"
     try
     {
@@ -172,6 +174,129 @@ function Get-AzureDevOpsProject
         }
 
         throw
+    }
+}
+
+function Set-AzureDevOpsRecoveryConfiguration
+{
+    param([Parameter(Mandatory)][string]$ProjectName)
+
+    $defaultPath = "$script:ResolvedLocalPath-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $newPath = Read-M365DscValidatedInput -Prompt "New local checkout directory (Enter: '$defaultPath')" `
+        -DefaultValue $defaultPath `
+        -Rules 'Use an unused directory outside the development checkout. Relative paths start at the development root. The old checkout is kept unchanged.' `
+        -Validate {
+            param($Value)
+            try { $candidate = [IO.Path]::GetFullPath($Value, $repositoryRoot) }
+            catch [ArgumentException], [NotSupportedException], [IO.PathTooLongException] { return 'Enter a valid directory path.' }
+            if ($candidate.Equals($repositoryRoot, [StringComparison]::OrdinalIgnoreCase) -or
+                $candidate.StartsWith($repositoryRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))
+            {
+                return 'Choose a directory outside the development checkout.'
+            }
+            if (Test-Path -LiteralPath $candidate) { return 'That path already exists. Choose an unused directory; existing files will not be overwritten.' }
+        }
+    $newPath = [IO.Path]::GetFullPath($newPath, $repositoryRoot)
+    $content = Get-Content -LiteralPath $sourceSettingsPath -Raw -ErrorAction Stop
+    foreach ($setting in @{ ProjectName = $ProjectName; LocalPath = $newPath }.GetEnumerator())
+    {
+        $pattern = "(?m)^$($setting.Key):[^\r\n]*"
+        if ([regex]::Matches($content, $pattern).Count -ne 1)
+        {
+            throw "ProjectSettings.yml must contain exactly one '$($setting.Key)' setting."
+        }
+        $replacement = "$($setting.Key): '$($setting.Value.Replace("'", "''"))'"
+        $content = [regex]::Replace($content, $pattern, [Text.RegularExpressions.MatchEvaluator]{ $replacement })
+    }
+    [IO.File]::WriteAllText($sourceSettingsPath, $content, [Text.UTF8Encoding]::new($false))
+    $script:ProjectName = $ProjectName
+    $script:ResolvedLocalPath = $newPath
+    Write-Host "[Project recovery] Saved project '$ProjectName' and new checkout '$newPath' in development ProjectSettings.yml. The old local checkout was not changed." -ForegroundColor Yellow
+}
+
+function Resolve-AzureDevOpsImportConflict
+{
+    param([Parameter(Mandatory)][string]$Reason)
+
+    $originalName = $script:ProjectName
+    Write-Warning $Reason
+    while ($true)
+    {
+        $choice = Read-M365DscValidatedInput -Prompt (@(
+                "Azure DevOps project conflict: $script:OrganizationName/$originalName"
+                '  [1] Use a different project name (keep the existing project)'
+                '  [2] Append a random two-digit suffix (00-99) to the project name'
+                '  [3] Delete the existing Azure DevOps project and recreate it'
+                '  [4] Cancel'
+                ''
+                'Select an option (Enter: Cancel)'
+            ) -join [Environment]::NewLine) -DefaultValue '4' `
+            -Rules 'Choose 1, 2, 3, or 4. Deletion requires a separate confirmation. Enter cancels.' `
+            -Validate { param($Value) if ($Value -notin '1','2','3','4') { 'Choose one of the four displayed options.' } }
+        switch ($choice)
+        {
+            '1' {
+                $newName = Read-M365DscValidatedInput -Prompt 'New Azure DevOps project name' `
+                    -Rules 'Use 1-64 letters, digits, spaces, periods, underscores, or hyphens; no leading underscore or trailing period. Choose a different, unused name in this organization.' `
+                    -Validate {
+                        param($Value)
+                        if ($Value.Length -gt 64 -or $Value -notmatch '^[A-Za-z0-9. -][A-Za-z0-9._ -]*$' -or $Value.EndsWith('.'))
+                        {
+                            return 'Use 1-64 supported characters, without a leading underscore or trailing period.'
+                        }
+                        if ($Value -eq $originalName -or (Get-AzureDevOpsProject -Name $Value))
+                        {
+                            return "Project '$Value' already exists. Choose an unused project name."
+                        }
+                    }
+                Set-AzureDevOpsRecoveryConfiguration -ProjectName $newName
+                return
+            }
+            '2' {
+                if ($originalName.Length -gt 62)
+                {
+                    Write-Warning 'A two-digit suffix would exceed the 64-character project-name limit. Choose a different name.'
+                    continue
+                }
+                foreach ($suffix in (Get-Random -InputObject (0..99) -Count 100))
+                {
+                    $newName = $originalName + ('{0:D2}' -f $suffix)
+                    if (-not (Get-AzureDevOpsProject -Name $newName))
+                    {
+                        Write-Host "[Project recovery] Selected unused project name: $newName" -ForegroundColor Cyan
+                        Set-AzureDevOpsRecoveryConfiguration -ProjectName $newName
+                        return
+                    }
+                }
+                Write-Warning 'All 100 two-digit suffixes are already in use. Choose another project name or cancel.'
+            }
+            '3' {
+                $project = Get-AzureDevOpsProject
+                $projectId = [guid]::Empty
+                if (-not $project -or -not [guid]::TryParse([string]$project.id, [ref]$projectId))
+                {
+                    throw 'Could not identify the existing Azure DevOps project by ID. Nothing was deleted.'
+                }
+                $confirmation = "DELETE $script:OrganizationName/$originalName"
+                Write-Warning "Deleting '$script:OrganizationName/$originalName' removes ALL its Azure DevOps repositories, pipelines, boards, and artifacts. Azure VMs, Key Vaults, and local checkouts are NOT deleted."
+                $answer = Read-M365DscValidatedInput -Prompt "Type '$confirmation' to delete the project, or press Enter to return to the menu" `
+                    -AllowEmpty -Rules "Only the exact, case-sensitive text '$confirmation' confirms deletion. Enter returns without deleting anything." `
+                    -Validate { param($Value) if ($Value -and $Value -cne $confirmation) { 'Confirmation did not match. No deletion was requested.' } }
+                if (-not $answer) { continue }
+                Set-AzureDevOpsRecoveryConfiguration -ProjectName $originalName
+                $currentProject = Get-AzureDevOpsProject
+                if (-not $currentProject -or [string]$currentProject.id -ne [string]$project.id)
+                {
+                    throw 'The Azure DevOps project changed after confirmation. Nothing was deleted; rerun to inspect the current project.'
+                }
+                $deleteUri = "https://dev.azure.com/$script:OrganizationName/_apis/projects/$projectId`?api-version=7.1"
+                $operation = Invoke-AzureDevOpsRestMethod -Uri $deleteUri -Method Delete
+                if (-not $operation.id) { throw 'Azure DevOps did not return a project-deletion operation ID. Check its state before retrying.' }
+                Wait-AzureDevOpsOperation -OperationId $operation.id -Description "Deleting project '$originalName'"
+                return
+            }
+            '4' { throw [OperationCanceledException]::new('Input cancelled by the operator at project conflict recovery.') }
+        }
     }
 }
 
@@ -231,22 +356,25 @@ function Ensure-AzureDevOpsRepository
         if ($matchingImport.status -in @('completed', 'succeeded'))
         {
             Write-Host "Repository '$script:RepositoryName' was already imported from the configured GitHub repository."
-            return
+            return $true
         }
         if ($matchingImport.status -in @('failed', 'abandoned'))
         {
-            throw "The previous GitHub import for '$script:RepositoryName' failed (status: '$($matchingImport.status)')."
+            Resolve-AzureDevOpsImportConflict -Reason "The previous GitHub import for '$script:RepositoryName' failed (status: '$($matchingImport.status)')."
+            return $false
         }
 
         $importRequestId = $matchingImport.importRequestId
     }
     elseif ($imports)
     {
-        throw "Repository '$script:RepositoryName' has an import request for a different GitHub source. Refusing to start another import."
+        Resolve-AzureDevOpsImportConflict -Reason "Repository '$script:RepositoryName' has an import request for a different GitHub source. Existing content will not be overwritten."
+        return $false
     }
     elseif ($repository.defaultBranch)
     {
-        throw "Repository '$script:RepositoryName' already has content but no matching import request. Refusing to overwrite it."
+        Resolve-AzureDevOpsImportConflict -Reason "Repository '$script:RepositoryName' already has content but no matching import request. Existing content will not be overwritten."
+        return $false
     }
     else
     {
@@ -269,11 +397,12 @@ function Ensure-AzureDevOpsRepository
         if ($importStatus.status -in @('completed', 'succeeded'))
         {
             Write-Host "Imported GitHub source into Azure DevOps repository '$script:RepositoryName'."
-            return
+            return $true
         }
         if ($importStatus.status -in @('failed', 'abandoned'))
         {
-            throw "GitHub import into '$script:RepositoryName' failed (status: '$($importStatus.status)')."
+            Resolve-AzureDevOpsImportConflict -Reason "GitHub import into '$script:RepositoryName' failed (status: '$($importStatus.status)')."
+            return $false
         }
 
         if ($attempt % 3 -eq 0)
@@ -673,11 +802,15 @@ try
     }
     $githubBranch = Select-GitHubRepositoryBranch -RepositoryUrl $script:GitHubRepositoryUrl `
         -CurrentBranch $currentBranch -RequestedBranch $Branch
-    Write-Host "Ensuring Azure DevOps project '$script:ProjectName' exists."
-    Ensure-AzureDevOpsProject
-
-    Write-Host "Importing '$script:GitHubRepositoryUrl' into Azure DevOps repository '$script:RepositoryName'."
-    Ensure-AzureDevOpsRepository
+    do
+    {
+        Write-Host "Ensuring Azure DevOps project '$script:ProjectName' exists."
+        Ensure-AzureDevOpsProject
+        Write-Host "Importing '$script:GitHubRepositoryUrl' into Azure DevOps repository '$script:RepositoryName'."
+        $repositoryReady = Ensure-AzureDevOpsRepository
+    } until ($repositoryReady)
+    $encodedProjectName = [Uri]::EscapeDataString($script:ProjectName)
+    $cloneUrl = "https://$script:OrganizationName@dev.azure.com/$script:OrganizationName/$encodedProjectName/_git/$encodedRepositoryName"
     $script:AuthorizationHeader = $null
 
     if (-not (Test-Path -LiteralPath $resolvedLocalPath))

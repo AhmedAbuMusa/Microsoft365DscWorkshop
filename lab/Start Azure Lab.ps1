@@ -332,6 +332,47 @@ function Update-BootstrapPipelineBranchCheckpoint
     Write-Host "Selected pipeline branch: $Branch. Pipeline configuration will be rechecked; completed tenant, VM, and agent provisioning are retained." -ForegroundColor Cyan
 }
 
+function Get-BootstrapIdentityHash
+{
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Identity)
+    $json = ConvertTo-Json -InputObject $Identity -Depth 10 -Compress
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+            [Text.Encoding]::UTF8.GetBytes($json)
+        )).ToLowerInvariant()
+}
+
+function Update-BootstrapProjectRecoveryCheckpoint
+{
+    param(
+        [Parameter(Mandatory)][object]$Settings,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Identity
+    )
+    if ([string]$Settings.OrganizationName -ne $script:OrganizationName -or
+        [string]$Settings.RepositoryName -ne $script:RepositoryName)
+    {
+        throw 'Project recovery unexpectedly changed the Azure DevOps organization or repository.'
+    }
+    $projectName = [string](Get-RequiredConfigurationValue -Configuration $Settings -Name ProjectName -Path 'ProjectSettings.yml: ProjectName')
+    $localPath = [IO.Path]::GetFullPath([string](Get-RequiredConfigurationValue -Configuration $Settings -Name LocalPath -Path 'ProjectSettings.yml: LocalPath'))
+    if ($projectName -eq $script:ProjectName -and $localPath -eq $resolvedLocalPath) { return $false }
+
+    $Identity.ProjectName = $projectName
+    $Identity.LocalPath = $localPath
+    $identityHash = Get-BootstrapIdentityHash -Identity $Identity
+    $script:BootstrapCheckpointPath = Join-Path (Split-Path $script:BootstrapCheckpointPath -Parent) "$identityHash.json"
+    $script:BootstrapCheckpoint = @{
+        SchemaVersion = 4
+        Fingerprint = $identityHash
+        CompletedStages = @()
+        CurrentStage = 'import-repository'
+    }
+    $script:ProjectName = $projectName
+    $script:ResolvedLocalPath = $localPath
+    Save-BootstrapCheckpoint
+    Write-Host "[Project recovery] Selected '$projectName' at '$localPath'. A new configuration checkpoint will recheck provisioning; previous checkpoints and Azure resources are retained." -ForegroundColor Yellow
+    return $true
+}
+
 function ConvertTo-SecureStringFromKeyVault
 {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
@@ -1260,9 +1301,7 @@ try
             {
                 $resumeIdentity.KeyVaultNetworking = $keyVaultNetworking
             }
-            $identityJson = ConvertTo-Json -InputObject $resumeIdentity -Depth 10 -Compress
-            $identityBytes = [Text.Encoding]::UTF8.GetBytes($identityJson)
-            $identityHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($identityBytes)).ToLowerInvariant()
+            $identityHash = Get-BootstrapIdentityHash -Identity $resumeIdentity
             $checkpointDirectory = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'Microsoft365DscWorkshop\AzureLabBootstrap'
             $script:BootstrapCheckpointPath = Join-Path -Path $checkpointDirectory -ChildPath "$identityHash.json"
             $allowedStages = @(
@@ -1385,13 +1424,32 @@ try
             if ($SecretBackend -eq 'Kdbx')
             {
                 Invoke-LabScript -Path $repositoryImportScript -Arguments @{}
-                return
             }
-            Write-Host "Running file in a clean PowerShell process: '$repositoryImportScript'." -ForegroundColor Yellow
-            Invoke-BootstrapChildScript -Path $repositoryImportScript
-            if ($LASTEXITCODE -ne 0)
+            else
             {
-                throw "Azure DevOps repository import failed with exit code $LASTEXITCODE."
+                Write-Host "Running file in a clean PowerShell process: '$repositoryImportScript'." -ForegroundColor Yellow
+                Invoke-BootstrapChildScript -Path $repositoryImportScript
+                if ($LASTEXITCODE -ne 0)
+                {
+                    throw "Azure DevOps repository import failed with exit code $LASTEXITCODE."
+                }
+            }
+            Import-Module PowerShell-Yaml -ErrorAction Stop
+            $recoverySettings = Get-Content -LiteralPath $sourceSettingsPath -Raw -ErrorAction Stop | ConvertFrom-Yaml
+            $projectChanged = [string]$recoverySettings.ProjectName -ne $script:ProjectName
+            if (Update-BootstrapProjectRecoveryCheckpoint -Settings $recoverySettings -Identity $resumeIdentity)
+            {
+                if ($SecretBackend -eq 'KeyVault' -and $projectChanged)
+                {
+                    Write-Host '[Project recovery] Preparing credential storage for the newly selected project.' -ForegroundColor Yellow
+                    Invoke-BootstrapChildScript -Path (Join-Path $repositoryRoot 'lab\Azure\04 Setup Project Settings Key Vault.ps1')
+                    if ($LASTEXITCODE -ne 0)
+                    {
+                        throw "Credential storage setup for the new project failed with exit code $LASTEXITCODE."
+                    }
+                }
+                $script:BootstrapCheckpoint.CompletedStages = @('bootstrap-project-settings')
+                Save-BootstrapCheckpoint
             }
         }
 

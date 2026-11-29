@@ -23,13 +23,26 @@ BeforeAll {
                 'Update-BootstrapCheckpointSchema',
                 'Invoke-BootstrapStage',
                 'Update-BootstrapRepositoryCheckpoint',
-                'Update-BootstrapPipelineBranchCheckpoint'
+                'Update-BootstrapPipelineBranchCheckpoint',
+                'Get-BootstrapIdentityHash',
+                'Get-RequiredConfigurationValue',
+                'Update-BootstrapProjectRecoveryCheckpoint',
+                'Invoke-LabScript',
+                'Invoke-BootstrapChildScript'
             )
         }
     foreach ($functionAst in $checkpointFunctions)
     {
         . ([scriptblock]::Create($functionAst.Extent.Text))
     }
+    $importStage = $bootstrapAst.Find({
+        param($Node)
+        $Node -is [System.Management.Automation.Language.CommandAst] -and
+        $Node.GetCommandName() -eq 'Invoke-BootstrapStage' -and
+        $Node.Extent.Text -match "-Index 4 -Name 'import-repository'"
+    }, $true)
+    $script:ImportStageAction = ($importStage.CommandElements |
+        Where-Object { $_ -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }).ScriptBlock.GetScriptBlock()
     $script:InitialPhaseActions = @{}
     $statements = $bootstrapAst.EndBlock.Statements
     for ($index = 0; $index -lt $statements.Count - 2; $index++)
@@ -42,6 +55,95 @@ BeforeAll {
         $script:InitialPhaseActions[$phaseIndex] = [scriptblock]::Create(
             ($statements[$index..($index + 2)] | ForEach-Object { $_.Extent.Text }) -join "`n"
         )
+    }
+}
+
+Describe 'Bootstrap project recovery state' {
+    BeforeAll {
+        Import-Module PowerShell-Yaml -ErrorAction Stop
+    }
+    BeforeEach {
+        $script:OrganizationName = 'synthetic-org'
+        $script:ProjectName = 'DSC'
+        $script:RepositoryName = 'DSC'
+        $script:ResolvedLocalPath = Join-Path $TestDrive 'old-clone'
+        $script:repositoryRoot = $TestDrive
+        $script:sourceSettingsPath = Join-Path $TestDrive 'ProjectSettings.yml'
+        $script:BootstrapCheckpointPath = Join-Path $TestDrive 'old-checkpoint.json'
+        $script:BootstrapCheckpoint = @{
+            SchemaVersion = 4; Fingerprint = 'old'; CurrentStage = $null
+            CompletedStages = @('bootstrap-project-settings','configure-devops','create-vms','configure-agents')
+        }
+        Save-BootstrapCheckpoint
+        $script:resumeIdentity = [ordered]@{
+            OrganizationName = 'synthetic-org'; ProjectName = 'DSC'; RepositoryName = 'DSC'
+            LocalPath = $resolvedLocalPath; DeploymentId = 'unchanged-deployment'
+        }
+        $script:RecoverySettings = @{
+            OrganizationName = 'synthetic-org'; ProjectName = 'DSC42'; RepositoryName = 'DSC'
+            LocalPath = (Join-Path $TestDrive 'new-clone')
+        }
+        $script:RecoverySettings | ConvertTo-Yaml | Set-Content $sourceSettingsPath
+        Mock Write-Host {}
+        Mock Invoke-LabScript {}
+        Mock Invoke-BootstrapChildScript { $script:LASTEXITCODE = 0 }
+    }
+
+    It 'Refreshes the project and local path and preserves the previous checkpoint under a different identity' {
+        Update-BootstrapProjectRecoveryCheckpoint -Settings $script:RecoverySettings -Identity $resumeIdentity | Should -BeTrue
+
+        $script:ProjectName | Should -Be 'DSC42'
+        $script:ResolvedLocalPath | Should -Be $script:RecoverySettings.LocalPath
+        $resumeIdentity.ProjectName | Should -Be 'DSC42'
+        $resumeIdentity.DeploymentId | Should -Be 'unchanged-deployment'
+        $script:BootstrapCheckpoint.Fingerprint | Should -Be (Get-BootstrapIdentityHash -Identity $resumeIdentity)
+        $script:BootstrapCheckpoint.CompletedStages | Should -BeNullOrEmpty
+        $script:BootstrapCheckpoint.CurrentStage | Should -Be 'import-repository'
+        Test-Path $script:BootstrapCheckpointPath | Should -BeTrue
+        (Get-Content (Join-Path $TestDrive 'old-checkpoint.json') -Raw | ConvertFrom-Json).CompletedStages |
+            Should -Contain 'configure-devops'
+    }
+
+    It 'Clears stale project setup completion even when recreating the same project name at a fresh path' {
+        $script:RecoverySettings.ProjectName = 'DSC'
+        Update-BootstrapProjectRecoveryCheckpoint -Settings $script:RecoverySettings -Identity $resumeIdentity | Should -BeTrue
+
+        $script:BootstrapCheckpoint.CompletedStages | Should -Not -Contain 'configure-devops'
+        $script:BootstrapCheckpointPath | Should -Not -Be (Join-Path $TestDrive 'old-checkpoint.json')
+    }
+
+    It 'Keeps the checkpoint unchanged when import did not change the configuration' {
+        $script:RecoverySettings.ProjectName = 'DSC'
+        $script:RecoverySettings.LocalPath = $resolvedLocalPath
+        Update-BootstrapProjectRecoveryCheckpoint -Settings $script:RecoverySettings -Identity $resumeIdentity | Should -BeFalse
+
+        $script:BootstrapCheckpoint.Fingerprint | Should -Be 'old'
+        $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'configure-devops'
+    }
+
+    It 'Continues the KDBX bootstrap with recovered YAML settings instead of the previous project and clone' {
+        $SecretBackend = 'Kdbx'
+        . $script:ImportStageAction
+
+        $script:ProjectName | Should -Be 'DSC42'
+        $script:ResolvedLocalPath | Should -Be $script:RecoverySettings.LocalPath
+        $script:BootstrapCheckpoint.CompletedStages | Should -Be @('bootstrap-project-settings')
+        Should -Invoke Invoke-LabScript -Times 1 -Exactly
+        Should -Invoke Invoke-BootstrapChildScript -Times 0
+    }
+
+    It 'Initializes renamed Key Vault credentials after import without claiming completion if setup fails' {
+        $SecretBackend = 'KeyVault'
+        Mock Invoke-BootstrapChildScript {
+            param($Path)
+            if ($Path -like '*04 Setup Project Settings Key Vault.ps1') { $script:LASTEXITCODE = 2 }
+            else { $script:LASTEXITCODE = 0 }
+        }
+
+        { . $script:ImportStageAction } | Should -Throw '*new project failed with exit code 2*'
+
+        $script:BootstrapCheckpoint.CompletedStages | Should -BeNullOrEmpty
+        Should -Invoke Invoke-BootstrapChildScript -Times 1 -Exactly -ParameterFilter { $Path -like '*04 Setup Project Settings Key Vault.ps1' }
     }
 }
 

@@ -44,6 +44,27 @@ The selected branch is synchronized into the Azure DevOps repository and checked
 
 Project setup creates YAML pipelines on the selected branch and updates existing matching pipelines' default branch to `refs/heads/<selected-branch>`. Existing YAML paths, definition settings, and secret sources are retained. The repository-wide default branch and YAML CI/PR trigger filters are not changed. A branch change repeats pipeline verification and Azure DevOps configuration/secret delivery, not completed tenant, VM, or agent provisioning.
 
+If the existing Azure DevOps repository was imported from another GitHub source,
+already contains unrelated content, or has a failed import, the import stage offers:
+
+1. Enter a different, unused Azure DevOps **project** name and keep the old project.
+2. Keep the base project name and append a randomly selected, unused **two-digit
+   suffix (00-99)**. Colliding suffixes are skipped; exhaustion returns to the menu.
+3. Delete the entire existing Azure DevOps project and recreate it. This removes
+   all its repositories, pipelines, boards, and artifacts, not just the conflicting
+   repository. The runner must type `DELETE <organization>/<project>` exactly.
+4. Cancel (also the Enter default).
+
+Every recovery option asks for a fresh local checkout directory, preserving the
+old checkout and its commits. The selected `ProjectName` and `LocalPath` are saved
+in the development `source/Global/ProjectSettings.yml`; the repository name and
+selected GitHub branch stay unchanged. Bootstrap refreshes its configuration and
+starts a checkpoint for that identity, rechecking provisioning rather than
+skipping work completed for the previous configuration. Existing Azure VMs and
+Key Vaults are not deleted. With Key Vault storage, a renamed project needs its
+own credential vault, so bootstrap runs credential setup again. A matching,
+successful existing import is still reused without prompting.
+
 The standalone import script also displays the branch menu. For explicit, noninteractive selection, it accepts `-Branch` and validates the name against the advertised GitHub branches:
 
 ```powershell

@@ -156,6 +156,12 @@ Describe 'Bootstrap detailed output routing' {
         $console | Should -Contain '[2] main (GitHub default)'
         $console | Should -Contain 'Selected pipeline branch: feature/pipelines'
     }
+    It 'Displays the selected recovery project and fresh checkout to the runner' {
+        $message = '[Project recovery] Saved project DSC08 and new checkout in development ProjectSettings.yml.'
+        $message | Write-M365DscBootstrapOutput -LogPath $logPath
+
+        $console | Should -Contain $message
+    }
     It 'Logs all native stderr progress records without mislabeling them as errors' {
         & (Get-Command pwsh).Source -NoLogo -NoProfile -Command '
             [Console]::Error.WriteLine("Synthetic fetch progress");

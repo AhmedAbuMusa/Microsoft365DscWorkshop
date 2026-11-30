@@ -246,7 +246,13 @@ Describe 'Public tenant manifest' -Tag Integration {
         $Environment.Keys | Should -Not -Contain 'ApplicationSecret'
         $Environment.Keys | Should -Not -Contain 'CertificateThumbprint'
         $Environment.Keys | Should -Not -Contain 'KeyVaultName'
-        $Environment.Keys | Should -Not -Contain 'Identities'
+        @($Environment.Keys | Where-Object { $_ -notin 'AzTenantName','HasSharePointOnline','HasExchangeOnline','Identities' }) | Should -BeNullOrEmpty
+        @($Environment.Keys) | Should -HaveCount 4
+        foreach ($identity in $Environment.Identities)
+        {
+            @($identity.Keys) | Should -Be @('Name')
+            $identity.Name | Should -Not -BeNullOrEmpty
+        }
         $Environment.AzTenantName | Should -Not -BeNullOrEmpty
     }
 }

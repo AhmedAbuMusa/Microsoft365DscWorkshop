@@ -109,8 +109,14 @@ function Get-M365DscPipelineTenantIdentifierMap
         foreach ($alias in $Datum.Global.Azure.Environments.Keys)
         {
             if ($TenantName.Count -and $Datum.Global.Azure.Environments[$alias].AzTenantName -notin $TenantName) { continue }
-            $environment = Get-M365DscPipelineEnvironment -Datum $Datum -EnvironmentName $alias
-            foreach ($identifier in $environment.AzTenantName, $environment.AzTenantId)
+            $environment = $Datum.Global.Azure.Environments[$alias]
+            $tenantId = [Environment]::GetEnvironmentVariable("M365DSC_$($alias.ToUpperInvariant())_TENANT_ID")
+            if (-not $tenantId) { $tenantId = $environment.AzTenantId }
+            if (-not [guid]::TryParse([string]$tenantId, [ref]([guid]::Empty)))
+            {
+                throw "Missing or invalid tenant identifiers for '$alias' in authorized pipeline variables."
+            }
+            foreach ($identifier in $environment.AzTenantName, $tenantId)
             {
                 if ($map.Contains($identifier) -and $map[$identifier] -ne $alias)
                 {
@@ -170,12 +176,33 @@ function Get-M365DscPipelineEnvironment
         {
             throw "Workload flag '$flag' for '$EnvironmentName' must be a Boolean (true or false) in Azure.yml."
         }
+        $prefix = "M365DSC_$($EnvironmentName.ToUpperInvariant())"
+        $tenantId = [Environment]::GetEnvironmentVariable("${prefix}_TENANT_ID")
+        if ($tenantId)
+        {
+            $environment.AzTenantId = $tenantId
+            $environment.AzSubscriptionId = [Environment]::GetEnvironmentVariable("${prefix}_SUBSCRIPTION_ID")
+            $identities = foreach ($identity in $environment.Identities)
+            {
+                if ($identity.Name -in 'M365DscLcmApplication','M365DscExportApplication')
+                {
+                    $type = if ($identity.Name -eq 'M365DscLcmApplication') { 'LCM' } else { 'EXPORT' }
+                    @{
+                        Name = $identity.Name
+                        ApplicationId = [Environment]::GetEnvironmentVariable("${prefix}_${type}_APPLICATION_ID")
+                        CertificateThumbprint = [Environment]::GetEnvironmentVariable("${prefix}_${type}_CERTIFICATE_THUMBPRINT")
+                    }
+                }
+                else { $identity }
+            }
+            $environment.Identities = @($identities)
+        }
     }
     if ($environment.AzTenantName -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$' -or
         -not [guid]::TryParse([string]$environment.AzTenantId, [ref]([guid]::Empty)) -or
         ($environment.AzSubscriptionId -and -not [guid]::TryParse([string]$environment.AzSubscriptionId, [ref]([guid]::Empty))))
     {
-        throw "Invalid tenant identifiers for '$EnvironmentName' in Azure.yml."
+        throw "Invalid tenant identifiers for '$EnvironmentName'; publish its authorized pipeline identifier variables."
     }
     foreach ($name in 'M365DscLcmApplication', 'M365DscExportApplication')
     {
@@ -184,7 +211,7 @@ function Get-M365DscPipelineEnvironment
             -not [guid]::TryParse([string]$identity[0].ApplicationId, [ref]([guid]::Empty)) -or
             $identity[0].CertificateThumbprint -notmatch '^[A-Fa-f0-9]{40}$')
         {
-            throw "Exactly one valid '$name' certificate identity is required for '$EnvironmentName' in Azure.yml."
+            throw "Exactly one valid '$name' certificate identity is required for '$EnvironmentName'; publish its authorized pipeline identifier variables."
         }
     }
     return $environment

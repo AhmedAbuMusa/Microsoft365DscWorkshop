@@ -443,15 +443,16 @@ function Save-M365DscKdbxEnvironmentConfiguration
         {
             throw "Legacy KDBX '$field' conflicts with '$EnvironmentName' in '$Path'; resolve the mismatch before migrating."
         }
-        $environment[$field] = $Metadata[$field]
     }
     $identities = @($environment.Identities)
+    $metadataNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($identity in $Metadata.Identities)
     {
         if (-not $identity.Name -or -not $identity.ApplicationId -or -not $identity.CertificateThumbprint)
         {
             throw "Incomplete identity metadata for environment '$EnvironmentName'; no configuration was changed."
         }
+        if (-not $metadataNames.Add($identity.Name)) { throw "Duplicate identity '$($identity.Name)' in metadata for '$EnvironmentName'." }
         $existing = @($identities | Where-Object { $_.Name -eq $identity.Name })
         if ($existing.Count -gt 1) { throw "Duplicate identity '$($identity.Name)' in '$Path'." }
         if ($existing.Count)
@@ -462,19 +463,51 @@ function Save-M365DscKdbxEnvironmentConfiguration
                 {
                     throw "Legacy KDBX identity '$($identity.Name)' conflicts with '$EnvironmentName' in '$Path'; no configuration was changed."
                 }
-                $existing[0][$field] = $identity[$field]
             }
         }
         else
         {
-            $identities += @{
-                Name = $identity.Name
-                ApplicationId = $identity.ApplicationId
-                CertificateThumbprint = $identity.CertificateThumbprint
+            $identities += @{ Name = $identity.Name }
+        }
+    }
+    foreach ($flag in 'HasSharePointOnline','HasExchangeOnline')
+    {
+        if ($environment[$flag] -isnot [bool]) { throw "Workload flag '$flag' for '$EnvironmentName' must be a Boolean in '$Path'." }
+    }
+    $recordName = "Environment/$EnvironmentName"
+    $stored = if ($PreserveExisting -and (Test-M365DscSecret $recordName)) { Get-KdbxJson $recordName }
+    if ($stored)
+    {
+        foreach ($field in 'AzTenantName','AzTenantId','AzSubscriptionId')
+        {
+            if ($stored[$field] -ne $Metadata[$field]) { throw "KDBX '$field' conflicts with '$EnvironmentName' in '$Path'; no configuration was changed." }
+        }
+        foreach ($identity in $Metadata.Identities)
+        {
+            $existing = @($stored.Identities | Where-Object Name -EQ $identity.Name)
+            foreach ($field in 'ApplicationId','CertificateThumbprint')
+            {
+                if ($existing.Count -and $existing[0][$field] -ne $identity[$field])
+                {
+                    throw "KDBX identity '$($identity.Name)' conflicts with '$EnvironmentName' in '$Path'; no configuration was changed."
+                }
             }
         }
     }
-    $environment.Identities = @($identities | Where-Object { $null -ne $_ })
+    Set-M365DscSecretJson -Name $recordName -Value @{
+        AzTenantName = $Metadata.AzTenantName
+        AzTenantId = $Metadata.AzTenantId
+        AzSubscriptionId = $Metadata.AzSubscriptionId
+        Identities = @($Metadata.Identities | ForEach-Object {
+            @{ Name = $_.Name; ApplicationId = $_.ApplicationId; CertificateThumbprint = $_.CertificateThumbprint }
+        })
+    }
+    $configuration.Environments[$EnvironmentName] = [ordered]@{
+        AzTenantName = $environment.AzTenantName
+        HasSharePointOnline = $environment.HasSharePointOnline
+        HasExchangeOnline = $environment.HasExchangeOnline
+        Identities = @($identities | Where-Object { $null -ne $_ } | ForEach-Object { [ordered]@{ Name = $_.Name } })
+    }
     $configuration | ConvertTo-Yaml | Set-Content -LiteralPath $Path -Encoding utf8 -ErrorAction Stop
 }
 
@@ -482,16 +515,19 @@ function Move-M365DscKdbxEnvironmentConfiguration
 {
     param([Parameter(Mandatory)][string]$Path)
     if (-not $global:M365DscKdbxStore) { Open-M365DscSecretStore }
-    $entries = $global:M365DscKdbxStore.Database.RootGroup.Entries
-    foreach ($entry in @($entries | Where-Object { $_.Strings.ReadSafe('Title').StartsWith('Environment/') }))
+    Import-Module powershell-yaml -ErrorAction Stop
+    $configuration = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
+    foreach ($name in $configuration.Environments.Keys)
     {
-        $name = $entry.Strings.ReadSafe('Title')
-        Save-M365DscKdbxEnvironmentConfiguration -Path $Path -EnvironmentName $name.Substring('Environment/'.Length) `
-            -Metadata (Get-KdbxJson $name) -PreserveExisting
-        $null = $entries.Remove($entry)
-        try { Save-KdbxStore }
-        catch { $entries.Add($entry); throw }
-        Write-Host "Moved legacy '$name' metadata from KDBX to '$Path'; existing YAML workload settings were preserved."
+        $environment = $configuration.Environments[$name]
+        $recordName = "Environment/$name"
+        $metadata = if ($environment.AzTenantId -and $environment.AzSubscriptionId) { $environment }
+            elseif (Test-M365DscSecret $recordName) { Get-KdbxJson $recordName }
+        if ($metadata)
+        {
+            Save-M365DscKdbxEnvironmentConfiguration -Path $Path -EnvironmentName $name -Metadata $metadata -PreserveExisting
+            Write-Host "Retained '$recordName' identifiers in encrypted KDBX; '$Path' contains only tenant names, workload flags and identity names."
+        }
     }
 }
 
@@ -506,11 +542,62 @@ function Update-M365DscDatumFromKdbx
     }
     foreach ($name in $names)
     {
-        $metadata = $Datum.Global.Azure.Environments[$name]
-        if (-not $metadata.AzTenantName -or -not $metadata.AzTenantId -or -not $metadata.AzSubscriptionId -or -not $metadata.Identities)
+        $target = $Datum.Global.Azure.Environments[$name]
+        $recordName = "Environment/$name"
+        if (-not (Test-M365DscSecret $recordName))
         {
-            throw "Environment '$name' is missing metadata in Azure.yml. Run KDBX Initialize Operator to migrate legacy metadata, or Register Applications to populate it."
+            Write-Host "Recovering '$name' identifiers from Azure context and saved KDBX application/certificate bindings."
+            $context = Connect-M365DscEnvironmentContext -TenantName $target.AzTenantName
+            $identities = foreach ($identity in $target.Identities)
+            {
+                $applicationId = Get-M365DscSecret "Application/$name/$($identity.Name)"
+                $certificate = $null
+                try
+                {
+                    $certificate = Get-M365DscStoredCertificate -EnvironmentName $name -IdentityName $identity.Name
+                    @{
+                        Name = $identity.Name
+                        ApplicationId = [Net.NetworkCredential]::new('', $applicationId).Password
+                        CertificateThumbprint = $certificate.Thumbprint
+                    }
+                }
+                finally
+                {
+                    $applicationId.Dispose()
+                    if ($certificate)
+                    {
+                        $certificate.Password.Dispose()
+                        [Array]::Clear($certificate.Pfx, 0, $certificate.Pfx.Length)
+                    }
+                }
+            }
+            Save-M365DscKdbxEnvironmentConfiguration -Path (Join-Path $script:RepositoryRoot 'source\Global\Azure.yml') `
+                -EnvironmentName $name -Metadata @{
+                    AzTenantName = $target.AzTenantName
+                    AzTenantId = [string]$context.Tenant.Id
+                    AzSubscriptionId = [string]$context.Subscription.Id
+                    Identities = @($identities)
+                }
         }
+        $metadata = Get-KdbxJson $recordName
+        if ($metadata.AzTenantName -ne $target.AzTenantName -or
+            -not $metadata.AzTenantId -or -not $metadata.AzSubscriptionId)
+        {
+            throw "KDBX metadata does not match environment '$name'. Run Register Applications for the configured tenant."
+        }
+        $identities = foreach ($identity in $target.Identities)
+        {
+            $stored = @($metadata.Identities | Where-Object Name -EQ $identity.Name)
+            if ($stored.Count -ne 1 -or -not $stored[0].ApplicationId -or -not $stored[0].CertificateThumbprint)
+            {
+                throw "Missing or ambiguous KDBX identity '$($identity.Name)' for '$name'. Run Register Applications."
+            }
+            @{ Name = $identity.Name; ApplicationId = $stored[0].ApplicationId; CertificateThumbprint = $stored[0].CertificateThumbprint }
+        }
+        if (-not $identities) { throw "Configure identity names for '$name' in Azure.yml." }
+        $target.AzTenantId = $metadata.AzTenantId
+        $target.AzSubscriptionId = $metadata.AzSubscriptionId
+        $target.Identities = @($identities)
     }
     return $Datum
 }

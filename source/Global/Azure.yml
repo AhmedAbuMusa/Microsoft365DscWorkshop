@@ -1,50 +1,26 @@
 Environments:
   Dev:
-    Identities:
-    - Name: M365DscSetupApplication
-      CertificateThumbprint: DB519D97F22AC73E9B4A4320F3B5FEB8C96FA8B3
-      ApplicationId: 8a5732fc-ac53-4387-878d-229cc37f44ae
-    - Name: M365DscLcmApplication
-      CertificateThumbprint: C433BAEE76C6B27A3CDF93383E3A8058BC81A4D1
-      ApplicationId: 5e4093e8-f01a-4140-9e54-7d60f81547c8
-    - Name: M365DscExportApplication
-      CertificateThumbprint: A573C8155C00C6579A12C37A86C634A75BD57EF8
-      ApplicationId: 42ff0d0c-2f24-4c1d-8c4a-ccff01a60407
-    AzTenantId: ad16ea54-7fda-4d63-86b0-10bea67b37d6
-    HasSharePointOnline: false
-    AzSubscriptionId: b0a998fd-de16-4749-9a1d-91b6c6d6744a
     AzTenantName: M365CPI11201633.onmicrosoft.com
+    HasSharePointOnline: false
     HasExchangeOnline: false
-  Test:
     Identities:
     - Name: M365DscSetupApplication
-      CertificateThumbprint: CA9D13DB504FC322CD2B9A41148C8E84763CA772
-      ApplicationId: e13d695b-1ba6-4850-b789-2a3469d950cc
     - Name: M365DscLcmApplication
-      CertificateThumbprint: 2CCD9164807C5BB1C7CE3A7BB6252E05F7A09B8E
-      ApplicationId: 0dc29d1c-559a-4eb8-9f6a-603dd3dc9e6e
     - Name: M365DscExportApplication
-      CertificateThumbprint: 65F9F67FA976BCF904527435F3345A0BE66F11AE
-      ApplicationId: 39e37b18-2f5d-41e5-be70-a53b03d6abf3
-    AzTenantId: 3ae04e6f-95da-4b32-ba6d-1f1810590223
-    HasSharePointOnline: false
-    AzSubscriptionId: 165edc57-124b-48f3-9339-c0b229ae22ce
-    AzTenantName: M365CPI39455860.onmicrosoft.com
-    HasExchangeOnline: false
   Prod:
-    Identities:
-    - CertificateThumbprint: 781224481E69416EC7F4A700077833171AEAC9D5
-      Name: M365DscSetupApplication
-      ApplicationId: 58047082-d2a0-4ac4-958d-c089be991f84
-    - CertificateThumbprint: 03C98B0B2CE4336F0E802E9C23DD07C3B98D674F
-      Name: M365DscLcmApplication
-      ApplicationId: e4dee480-f8a3-4444-aeb2-6d4e801c5158
-    - CertificateThumbprint: C8228D0BD4102B0ABC5290C113832CBAFAEA4598
-      Name: M365DscExportApplication
-      ApplicationId: 78b84f3c-c654-4545-867b-9bd2a8020c5d
-    AzTenantId: 5f3b7b5c-9d55-402e-8a58-73634cf0e186
-    HasSharePointOnline: false
-    AzSubscriptionId: 9bac5e68-6372-48be-8a2b-2c072b0d4777
     AzTenantName: M365x26405335.onmicrosoft.com
+    HasSharePointOnline: false
     HasExchangeOnline: false
+    Identities:
+    - Name: M365DscSetupApplication
+    - Name: M365DscLcmApplication
+    - Name: M365DscExportApplication
+  Test:
+    AzTenantName: M365CPI39455860.onmicrosoft.com
+    HasSharePointOnline: false
+    HasExchangeOnline: false
+    Identities:
+    - Name: M365DscSetupApplication
+    - Name: M365DscLcmApplication
+    - Name: M365DscExportApplication
 

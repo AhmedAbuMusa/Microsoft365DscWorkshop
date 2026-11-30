@@ -92,7 +92,8 @@ Describe 'Kdbx delta report native metadata' {
         BeforeEach {
             $script:savedDeltaEnvironment = @{}
             foreach ($name in 'BuildEnvironment', 'M365DSC_SECRET_BACKEND', 'M365DSC_CREDENTIAL_DELIVERY', 'M365DSC_METADATA_PATH', 'M365DSC_METADATA_PATHS',
-                'DeltaReportInputDirectory', 'DeltaReportOutputDirectory', 'DeltaReportSourceTenant', 'DeltaReportAnonymizeTenantIdentifiers')
+                'DeltaReportInputDirectory', 'DeltaReportOutputDirectory', 'DeltaReportSourceTenant', 'DeltaReportAnonymizeTenantIdentifiers',
+                'M365DSC_DEV_TENANT_ID','M365DSC_TEST_TENANT_ID')
             {
                 $script:savedDeltaEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
                 [Environment]::SetEnvironmentVariable($name, $null)
@@ -153,7 +154,7 @@ Describe 'Kdbx delta report native metadata' {
             Should -Invoke Import-Module -Times 0 -ParameterFilter { $Name -like 'Az.*' -or $Name -like '*AzHelpers.psm1' }
         }
 
-        It 'Uses public YAML for shared native delivery and ignores unexported unprovisioned environments' {
+        It 'Uses name-only YAML and scoped tenant variables for anonymization and ignores unexported environments' {
             $actualRoot = $ProjectPath
             $ProjectPath = Join-Path $TestDrive 'shared-native'
             $scriptDirectory = Join-Path $ProjectPath 'pipelines\scripts'
@@ -165,6 +166,17 @@ Describe 'Kdbx delta report native metadata' {
                 Test = (Get-Content $test -Raw | ConvertFrom-Json -AsHashtable).environments.Test
                 Prod = @{ AzTenantName = 'unprovisioned.example.com' }
             } }
+            foreach ($name in 'Dev','Test')
+            {
+                $environment = $publicAzure.Environments[$name]
+                [Environment]::SetEnvironmentVariable("M365DSC_$($name.ToUpperInvariant())_TENANT_ID", $environment.AzTenantId)
+                $publicAzure.Environments[$name] = @{
+                    AzTenantName = $environment.AzTenantName
+                    HasSharePointOnline = $environment.HasSharePointOnline
+                    HasExchangeOnline = $environment.HasExchangeOnline
+                    Identities = @($environment.Identities | ForEach-Object { @{ Name = $_.Name } })
+                }
+            }
             $publicAzure | ConvertTo-Yaml | Set-Content (Join-Path $globalDirectory 'Azure.yml')
             $env:M365DSC_CREDENTIAL_DELIVERY = 'AzureDevOps'
             $env:M365DSC_METADATA_PATHS = ''

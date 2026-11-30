@@ -190,7 +190,9 @@ Describe 'Explicit Kdbx native pipeline delivery' {
         }
         BeforeEach {
             $script:savedEnvironment = @{}
-            foreach ($name in 'BuildEnvironment', 'M365DSC_CREDENTIAL_DELIVERY', 'M365DSC_SECRET_BACKEND', 'M365DSC_METADATA_PATH', 'M365DSC_EXPORT_PFX_PATH', 'M365DSC_EXPORT_PFX_PASSWORD')
+            foreach ($name in 'BuildEnvironment', 'M365DSC_CREDENTIAL_DELIVERY', 'M365DSC_SECRET_BACKEND', 'M365DSC_METADATA_PATH', 'M365DSC_EXPORT_PFX_PATH', 'M365DSC_EXPORT_PFX_PASSWORD',
+                'M365DSC_DEV_TENANT_ID','M365DSC_DEV_SUBSCRIPTION_ID','M365DSC_DEV_LCM_APPLICATION_ID','M365DSC_DEV_LCM_CERTIFICATE_THUMBPRINT',
+                'M365DSC_DEV_EXPORT_APPLICATION_ID','M365DSC_DEV_EXPORT_CERTIFICATE_THUMBPRINT')
             {
                 $script:savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
                 [Environment]::SetEnvironmentVariable($name, $null)
@@ -227,10 +229,19 @@ Describe 'Explicit Kdbx native pipeline delivery' {
             Should -Invoke Import-Module -Times 0 -ParameterFilter { $Name -like '*AzHelpers.psm1' -or $Name -like 'Az.*' }
         }
 
-        It 'Uses public YAML for native builds without metadata, Key Vault or database access' {
+        It 'Builds from name-only YAML and scoped identifier variables without metadata files, Key Vault or database access' {
             $env:M365DSC_CREDENTIAL_DELIVERY = 'AzureDevOps'
             $env:M365DSC_METADATA_PATH = ''
             $datum.Global.Azure.Environments.Dev = (New-TestMetadata).environments.Dev
+            $env:M365DSC_DEV_TENANT_ID = $datum.Global.Azure.Environments.Dev.AzTenantId
+            $env:M365DSC_DEV_SUBSCRIPTION_ID = $datum.Global.Azure.Environments.Dev.AzSubscriptionId
+            $env:M365DSC_DEV_LCM_APPLICATION_ID = $datum.Global.Azure.Environments.Dev.Identities[0].ApplicationId
+            $env:M365DSC_DEV_LCM_CERTIFICATE_THUMBPRINT = $datum.Global.Azure.Environments.Dev.Identities[0].CertificateThumbprint
+            $env:M365DSC_DEV_EXPORT_APPLICATION_ID = $datum.Global.Azure.Environments.Dev.Identities[1].ApplicationId
+            $env:M365DSC_DEV_EXPORT_CERTIFICATE_THUMBPRINT = $datum.Global.Azure.Environments.Dev.Identities[1].CertificateThumbprint
+            $datum.Global.Azure.Environments.Dev.Remove('AzTenantId')
+            $datum.Global.Azure.Environments.Dev.Remove('AzSubscriptionId')
+            $datum.Global.Azure.Environments.Dev.Identities = @(@{ Name = 'M365DscLcmApplication' }, @{ Name = 'M365DscExportApplication' })
             Mock Get-M365DscKdbxProjectSettings { throw 'Unexpected database access' }
             Mock Update-M365DscDatumFromKdbx { throw 'Unexpected database access' }
 
@@ -242,12 +253,21 @@ Describe 'Explicit Kdbx native pipeline delivery' {
             Should -Invoke Update-M365DscDatumFromKdbx -Times 0
         }
 
-        It 'Uses the YAML export identity and removes its imported certificate after a native export failure' {
+        It 'Uses scoped export identifiers with name-only YAML and cleans up after a native export failure' {
             $env:M365DSC_CREDENTIAL_DELIVERY = 'AzureDevOps'
             $env:M365DSC_METADATA_PATH = ''
             $env:M365DSC_EXPORT_PFX_PATH = "$TestDrive\export.pfx"
             $env:M365DSC_EXPORT_PFX_PASSWORD = 'synthetic-password'
             $datum.Global.Azure.Environments.Dev = (New-TestMetadata).environments.Dev
+            $env:M365DSC_DEV_TENANT_ID = $datum.Global.Azure.Environments.Dev.AzTenantId
+            $env:M365DSC_DEV_SUBSCRIPTION_ID = $datum.Global.Azure.Environments.Dev.AzSubscriptionId
+            $env:M365DSC_DEV_LCM_APPLICATION_ID = $datum.Global.Azure.Environments.Dev.Identities[0].ApplicationId
+            $env:M365DSC_DEV_LCM_CERTIFICATE_THUMBPRINT = 'A' * 40
+            $env:M365DSC_DEV_EXPORT_APPLICATION_ID = $datum.Global.Azure.Environments.Dev.Identities[1].ApplicationId
+            $env:M365DSC_DEV_EXPORT_CERTIFICATE_THUMBPRINT = 'B' * 40
+            $datum.Global.Azure.Environments.Dev.Remove('AzTenantId')
+            $datum.Global.Azure.Environments.Dev.Remove('AzSubscriptionId')
+            $datum.Global.Azure.Environments.Dev.Identities = @(@{ Name = 'M365DscLcmApplication' }, @{ Name = 'M365DscExportApplication' })
             Mock Import-M365DscPipelineCertificate { @{ Imported = $true; Path = 'Cert:\CurrentUser\My\test'; Thumbprint = 'B' * 40 } }
             Mock Remove-M365DscPipelineCertificate {}
             Mock Export-M365DSCConfiguration { throw 'Synthetic native export failure' }
@@ -383,7 +403,7 @@ Describe 'Explicit Kdbx native pipeline delivery' {
             }
         }
 
-        It 'Publishes only certificates and secret variables, leaving public configuration in YAML' {
+        It 'Publishes certificates and scoped runtime identifiers without publishing workload configuration or database credentials' {
             $result = Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev
 
             $result.VariableGroup | Should -Be 'M365DSC-Dev-Secrets'
@@ -397,7 +417,11 @@ Describe 'Explicit Kdbx native pipeline delivery' {
             $group.variables.M365DSC_EXPORT_PFX_PASSWORD.isSecret | Should -BeTrue
             $group.variables.M365DSC_EXPORT_PFX_PASSWORD.value | Should -Be 'test-pfx-password'
             $group.variables.ContainsKey('M365DSC_LCM_PFX_PASSWORD') | Should -BeFalse
-            $group.variables.Keys.Count | Should -Be 2
+            $group.variables.Keys.Count | Should -Be 8
+            $group.variables.M365DSC_DEV_TENANT_ID.value | Should -Be $script:metadata.environments.Dev.AzTenantId
+            $group.variables.M365DSC_DEV_EXPORT_APPLICATION_ID.value | Should -Be $script:metadata.environments.Dev.Identities[1].ApplicationId
+            $group.variables.M365DSC_DEV_EXPORT_CERTIFICATE_THUMBPRINT.value | Should -Be $script:testCertificate.Thumbprint
+            @($group.variables.Keys | Where-Object { $_ -match 'HasExchangeOnline|HasSharePointOnline|Source|ApplicationSecret|Setup|PAT|Passphrase' }) | Should -BeNullOrEmpty
             $group.variables.ContainsKey('M365DSC_METADATA_FILE') | Should -BeFalse
             $group.variables.ContainsKey('M365DSC_AGENT_POOL') | Should -BeFalse
             foreach ($request in @($script:requests | Where-Object Method -EQ Patch))

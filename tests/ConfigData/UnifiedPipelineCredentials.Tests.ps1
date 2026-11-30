@@ -120,6 +120,19 @@ stages:
         { Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName '../Prod' -PoolName Pool -CredentialDelivery AzureDevOps } |
             Should -Throw '*valid environment alias*'
     }
+    It 'Scopes delta-report identifier groups to configured environments and remains idempotent across delivery modes' {
+        Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test -PoolName Pool -CredentialDelivery AzureDevOps
+        $path = Join-Path $pipelines 'deltaReport.yml'
+        $before = Get-Content -LiteralPath $path -Raw
+        $yaml = $before | ConvertFrom-Yaml
+        @($yaml.variables | Where-Object group | ForEach-Object group) | Should -Be @('M365DSC-Dev-Secrets','M365DSC-Test-Secrets')
+        Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test -PoolName Pool -CredentialDelivery AzureDevOps
+        (Get-Content -LiteralPath $path -Raw) | Should -BeExactly $before
+        Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test -PoolName Pool -CredentialDelivery KeyVault
+        $yaml = Get-Content -LiteralPath $path -Raw | ConvertFrom-Yaml
+        $yaml.variables.unrelated | Should -Be preserved
+        $yaml.variables.M365DSC_CREDENTIAL_DELIVERY | Should -Be KeyVault
+    }
 }
 
 Describe 'Azure DevOps pipeline YAML preview' {
@@ -192,16 +205,17 @@ Describe 'Public pipeline configuration synchronization' {
         New-Item -ItemType Directory -Path $configurationDirectory -Force | Out-Null
         $settings = @{ PersonalAccessToken = '<from secret storage>'; BuildAgents = @{ Password = '<from secret storage>' } }
         $azure = @{ Environments = @{ Dev = @{
-            AzTenantId = '01234567-89ab-cdef-0123-456789abcdef'
-            Identities = @(@{ ApplicationId = '22222222-2222-3333-4444-555555555555' })
+            AzTenantName = 'synthetic.onmicrosoft.com'; HasSharePointOnline = $false; HasExchangeOnline = $false
+            Identities = @(@{ Name = 'M365DscExportApplication' })
         } } }
     }
-    It 'Copies current registered identifiers as public YAML without a metadata JSON resource' {
+    It 'Copies the name-only tenant manifest without a metadata JSON resource' {
         $settings | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'ProjectSettings.yml')
         $azure | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'Azure.yml')
         Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target
         $copied = Get-Content (Join-Path $target 'source\Global\Azure.yml') -Raw | ConvertFrom-Yaml
-        $copied.Environments.Dev.Identities[0].ApplicationId | Should -Be $azure.Environments.Dev.Identities[0].ApplicationId
+        $copied.Environments.Dev.AzTenantName | Should -Be $azure.Environments.Dev.AzTenantName
+        @($copied.Environments.Dev.Identities[0].Keys) | Should -Be @('Name')
         @(Get-ChildItem $target -Recurse -File) | Should -HaveCount 2
     }
     It 'Rejects plaintext <Field> before creating any target configuration' -ForEach @(
@@ -216,6 +230,13 @@ Describe 'Public pipeline configuration synchronization' {
         $settings | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'ProjectSettings.yml')
         $azure | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'Azure.yml')
         { Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target } | Should -Throw '*must*'
+        Test-Path $target | Should -BeFalse
+    }
+    It 'Rejects discovered identifiers before copying the public configuration' {
+        $azure.Environments.Dev.AzTenantId = '01234567-89ab-cdef-0123-456789abcdef'
+        $settings | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'ProjectSettings.yml')
+        $azure | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'Azure.yml')
+        { Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target } | Should -Throw '*only tenant names*'
         Test-Path $target | Should -BeFalse
     }
 }

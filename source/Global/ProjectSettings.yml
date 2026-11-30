@@ -1,4 +1,4 @@
-SecretStorePath: '.local\Secrets\operator.kdbx'
+SecretStorePath: '.local\Secrets-03d09b152827472e84cc671d1a6ffab5\operator.kdbx'
 SecretStorage: Kdbx
 KeyVaultPublicOnly: true
 OrganizationName: LibreDynamics

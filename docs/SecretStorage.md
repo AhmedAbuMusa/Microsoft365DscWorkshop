@@ -95,8 +95,9 @@ performs the hosted-branch configuration when the operator runs it.
 
 After tenant registration, development public YAML is synchronized and committed
 to the hosted pipeline branch. Plaintext credential fields are rejected before
-copying. This supplies the newly discovered tenant/application identifiers without
-creating another metadata JSON configuration source.
+copying. Tenant manifests contain only `AzTenantName`, `HasSharePointOnline`,
+`HasExchangeOnline`, and `Identities` entries containing only `Name`.
+Discovered identifiers are delivered separately through authorized pipeline variables.
 
 The database, encrypted backups, lock files, passphrases, store/initializer,
 and provisioning scripts are not part of that allowlist. Workers still receive
@@ -177,18 +178,21 @@ retry/cancel without printing the token. Each credential is saved immediately
 after its validation succeeds. Cancelling or failing the worker-password prompt
 keeps the saved PAT. The next initialization unlocks the same database and
 requests only missing credentials; it does not treat a PAT-only record as complete.
-Keep credential placeholders in YAML. Tenant domains and workload flags, plus
-discovered tenant/subscription IDs and application/certificate identifiers, live
-in `source/Global/Azure.yml`. Registration updates discovered identifiers there
-without replacing workload flags or unrelated configuration.
+Keep credential placeholders in YAML. `source/Global/Azure.yml` contains only
+tenant domains, Boolean workload flags, and identity names. Registration stores
+discovered tenant/subscription IDs and application/certificate identifiers in
+encrypted `Environment/<alias>` KDBX records, not public YAML.
 
 On the next initialization, legacy project snapshots are reduced to credentials;
 their non-secret values do not override YAML, even when YAML has placeholders.
-Legacy environment metadata is migrated into `Azure.yml` and removed from the
-active database only after the YAML write succeeds. Existing workload flags are
-preserved; conflicting tenant or application identifiers stop migration rather
-than overwriting YAML or discarding recovery records. Resolve reported conflicts
-before retrying. The encrypted `.bak` may still contain earlier snapshots.
+Legacy YAML identifiers are moved into encrypted KDBX records before being removed
+from YAML. Existing encrypted environment records are retained and reduced to
+runtime identifiers; their workload flags never override YAML. Conflicting
+identifiers stop migration without discarding recovery records. Older databases
+without environment records recover identifiers from the existing Azure tenant
+context, saved application bindings and PFX attachments on first use; this may
+require device-code sign-in, but does not recreate applications or certificates.
+The encrypted `.bak` may still contain earlier snapshots.
 
 Only one writer holds the database lock. KDBX uses Argon2id. Saves verify a
 temporary encrypted database before atomic replacement; the previous encrypted
@@ -239,8 +243,15 @@ The export certificate resource name `M365DSC-<alias>-Secrets.Export.pfx` is
 constructed from the compile-time environment template parameter. Secure File
 authorization happens before agent execution; it must not depend on a runtime
 `$(...)` filename variable.
-Native export receives its PFX path/password only where needed. Tenant identifiers,
-workload flags, pool settings, and delta-report mappings come from public YAML.
+Native export receives its PFX path/password only where needed. Workload flags,
+tenant domains, identity names and pool settings come from public YAML.
+The publisher supplies non-secret `M365DSC_<ALIAS>_TENANT_ID`,
+`M365DSC_<ALIAS>_SUBSCRIPTION_ID`, and LCM/Export `APPLICATION_ID` and
+`CERTIFICATE_THUMBPRINT` variables through each authorized environment group.
+Build/export hydrate these identifiers in memory only. Delta-report jobs reference
+the configured environment groups to map both domains and tenant IDs.
+After upgrading an existing deployment, rerun pipeline configuration/publication
+to refresh the hosted groups and delta-report group references before queuing runs.
 
 Workload flags in `source/Global/Azure.yml` must be unquoted YAML Booleans
 (`true` or `false`). The publisher validates them but does not publish them or

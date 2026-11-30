@@ -19,11 +19,20 @@ function Sync-M365DscPipelinePublicConfiguration
     $azure = Get-Content -LiteralPath $azurePath -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
     foreach ($environment in $azure.Environments.Values)
     {
+        if ($environment -isnot [System.Collections.IDictionary] -or $environment.Count -ne 4 -or
+            @($environment.Keys | Where-Object { $_ -notin 'AzTenantName','HasSharePointOnline','HasExchangeOnline','Identities' }).Count -or
+            [string]::IsNullOrWhiteSpace($environment.AzTenantName) -or
+            $environment.HasSharePointOnline -isnot [bool] -or $environment.HasExchangeOnline -isnot [bool] -or
+            -not $environment.Identities)
+        {
+            throw 'Public Azure.yml must contain only tenant names, Boolean workload flags and identity names; migrate discovered identifiers into secret storage first.'
+        }
         foreach ($identity in $environment.Identities)
         {
-            if ($identity.ApplicationSecret -and [string]$identity.ApplicationSecret -notmatch '^<.+>$')
+            if ($identity -isnot [System.Collections.IDictionary] -or $identity.Count -ne 1 -or
+                -not $identity.Contains('Name') -or [string]::IsNullOrWhiteSpace($identity.Name))
             {
-                throw 'Public Azure.yml must not contain application secrets.'
+                throw 'Public Azure.yml identities must contain only Name, not application IDs, secrets or certificate thumbprints.'
             }
         }
     }
@@ -195,6 +204,16 @@ function Set-M365DscPipelineConfiguration
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required shared pipeline '$path' is missing." }
         $yaml = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Yaml -Ordered -ErrorAction Stop
         if (-not $yaml.variables) { $yaml.variables = [ordered]@{} }
+        if ($name -eq 'deltaReport' -and $yaml.variables -isnot [System.Collections.IDictionary])
+        {
+            $namedVariables = [ordered]@{}
+            foreach ($variable in $yaml.variables)
+            {
+                if ($variable.name) { $namedVariables[$variable.name] = $variable.value }
+                elseif ($variable.group -notlike 'M365DSC-*-Secrets') { throw "Unexpected variable group in '$path'; preserve its configuration before retrying." }
+            }
+            $yaml.variables = $namedVariables
+        }
         if ($yaml.variables -isnot [System.Collections.IDictionary]) { throw "Pipeline '$path' must declare named variables as a mapping." }
         $yaml.variables['M365DSC_CREDENTIAL_DELIVERY'] = $CredentialDelivery
         $parameters = [System.Collections.Generic.List[object]]::new()
@@ -242,6 +261,13 @@ function Set-M365DscPipelineConfiguration
         if ($name -eq 'deltaReport')
         {
             $yaml.steps = @($yaml.steps | Where-Object { -not ($_.name -like 'displayEnvVariables*' -and $_.inputs.script -match 'env:') })
+            if ($CredentialDelivery -eq 'AzureDevOps')
+            {
+                $yaml.variables = @(
+                    foreach ($key in $yaml.variables.Keys) { [ordered]@{ name = $key; value = $yaml.variables[$key] } }
+                    foreach ($environment in $EnvironmentName) { [ordered]@{ group = "M365DSC-$environment-Secrets" } }
+                )
+            }
         }
         $content = $yaml | ConvertTo-Yaml
         if ((Get-Content -LiteralPath $path -Raw) -cne $content) { Set-Content -LiteralPath $path -Value $content -NoNewline -Encoding utf8 }

@@ -83,6 +83,15 @@ function Publish-M365DscKdbxPipelineSecrets
         }
         $files = @()
         $variables = @{}
+        $identifierPrefix = "M365DSC_$($EnvironmentName.ToUpperInvariant())"
+        $variables["${identifierPrefix}_TENANT_ID"] = @{ value = $publicEnvironment.AzTenantId; isSecret = $false }
+        $variables["${identifierPrefix}_SUBSCRIPTION_ID"] = @{ value = $publicEnvironment.AzSubscriptionId; isSecret = $false }
+        foreach ($type in 'Lcm','Export')
+        {
+            $identity = @($publicEnvironment.Identities | Where-Object Name -EQ "M365Dsc${type}Application")[0]
+            $variables["${identifierPrefix}_$($type.ToUpperInvariant())_APPLICATION_ID"] = @{ value = $identity.ApplicationId; isSecret = $false }
+            $variables["${identifierPrefix}_$($type.ToUpperInvariant())_CERTIFICATE_THUMBPRINT"] = @{ value = $identity.CertificateThumbprint; isSecret = $false }
+        }
         $identityTypes = @('Export')
         if ($IncludeLcmCertificate) { $identityTypes += 'Lcm' }
         foreach ($type in $identityTypes)

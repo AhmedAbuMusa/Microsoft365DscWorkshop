@@ -192,6 +192,8 @@ identifiers stop migration without discarding recovery records. Older databases
 without environment records recover identifiers from the existing Azure tenant
 context, saved application bindings and PFX attachments on first use; this may
 require device-code sign-in, but does not recreate applications or certificates.
+Recovery finishes all YAML saves before hydrating Datum's in-memory identifiers,
+so file-cache reloads cannot discard recovered tenant or application IDs.
 The encrypted `.bak` may still contain earlier snapshots.
 
 Only one writer holds the database lock. KDBX uses Argon2id. Saves verify a

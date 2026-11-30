@@ -426,6 +426,65 @@ Describe 'Separate KDBX operator storage' {
         Should -Invoke Connect-M365DscEnvironmentContext -ModuleName Store -Times 1 -Exactly
         Should -Invoke Get-M365DscStoredCertificate -ModuleName Store -Times 1 -Exactly
     }
+    It 'Retains recovered identifiers in the real Datum provider after saving multiple environments and reuses loaded YAML commands' {
+        $env:PSModulePath += [IO.Path]::PathSeparator + (Join-Path $PSScriptRoot '..\..\output\RequiredModules')
+        Import-Module Datum -ErrorAction Stop
+        $root = New-TestKdbxCheckout
+        $source = Join-Path $root 'source'
+        $directory = Join-Path $source 'Global'
+        New-Item -Path $directory -ItemType Directory -Force | Out-Null
+        $azurePath = Join-Path $directory 'Azure.yml'
+        $environments = @{}
+        foreach ($name in 'Dev','Test')
+        {
+            $environments[$name] = @{
+                AzTenantName = "$($name.ToLowerInvariant()).example.com"
+                HasExchangeOnline = $false; HasSharePointOnline = $false
+                Identities = @(@{ Name = 'M365DscLcmApplication' }, @{ Name = 'M365DscExportApplication' })
+            }
+        }
+        @{ Environments = $environments } | ConvertTo-Yaml | Set-Content -LiteralPath $azurePath
+        $definitionPath = Join-Path $source 'Datum.yml'
+        @{
+            DatumStructure = @(@{ StoreName = 'Global'; StoreProvider = 'Datum::File'; StoreOptions = @{ Path = 'Global' } })
+            ResolutionPrecedence = @('Global')
+        } | ConvertTo-Yaml | Set-Content -LiteralPath $definitionPath
+        $datum = New-DatumStructure -DefinitionFile $definitionPath
+        Open-M365DscSecretStore -Path $path -Password $password -Create
+        $applicationId = ConvertTo-SecureString '22222222-2222-3333-4444-555555555555' -AsPlainText -Force
+        try {
+            foreach ($name in 'Dev','Test')
+            {
+                foreach ($role in 'M365DscLcmApplication','M365DscExportApplication')
+                {
+                    Set-M365DscSecret -Name "Application/$name/$role" -Value $applicationId
+                }
+            }
+        } finally { $applicationId.Dispose() }
+        Mock Connect-M365DscEnvironmentContext -ModuleName Store {
+            @{ Tenant = @{ Id = '01234567-89ab-cdef-0123-456789abcdef' }; Subscription = @{ Id = '11111111-2222-3333-4444-555555555555' } }
+        }
+        Mock Get-M365DscStoredCertificate -ModuleName Store {
+            @{ Thumbprint = 'A' * 40; Pfx = [byte[]]@(1,2,3); Password = ConvertTo-SecureString 'synthetic-pfx-password' -AsPlainText -Force }
+        }
+        $hydrated = Update-M365DscDatumFromKdbx -Datum $datum -EnvironmentName Dev,Test
+        Import-Module "$PSScriptRoot\..\..\pipelines\scripts\PipelineCredentials.psm1" -Force -ErrorAction Stop
+        foreach ($name in 'Dev','Test')
+        {
+            $environment = Get-M365DscPipelineEnvironment -Datum $hydrated -EnvironmentName $name
+            $environment.AzTenantId | Should -Be '01234567-89ab-cdef-0123-456789abcdef'
+            $environment.Identities[0].ApplicationId | Should -Be '22222222-2222-3333-4444-555555555555'
+        }
+        Mock Import-Module -ModuleName Store { throw 'YAML aliases are already loaded; do not reimport the module.' } -ParameterFilter { $Name -eq 'powershell-yaml' }
+        Move-M365DscKdbxEnvironmentConfiguration -Path $azurePath
+        $public = Get-Content -LiteralPath $azurePath -Raw | ConvertFrom-Yaml
+        foreach ($environment in $public.Environments.Values)
+        {
+            @($environment.Keys) | Should -HaveCount 4
+            @($environment.Identities[0].Keys) | Should -Be @('Name')
+        }
+        Should -Invoke Import-Module -ModuleName Store -Times 0 -ParameterFilter { $Name -eq 'powershell-yaml' }
+    }
     It 'Refuses conflicting migration without changing YAML or deleting the recovery record' {
         Import-Module powershell-yaml -ErrorAction Stop
         Open-M365DscSecretStore -Path $path -Password $password -Create

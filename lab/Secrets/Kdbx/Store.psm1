@@ -51,6 +51,23 @@ function Import-KdbxLibrary
     [Microsoft365DscWorkshop.KdbxAssemblyLoader]::new($assemblies.ToArray()).LoadLibrary($library)
 }
 
+function Import-KdbxYamlCommands
+{
+    if (@(Get-Command -Name ConvertFrom-Yaml,ConvertTo-Yaml -ListImported -ErrorAction SilentlyContinue).Count -eq 2)
+    {
+        return
+    }
+    $loadedModule = Get-Module -Name powershell-yaml -All | Select-Object -First 1
+    if ($loadedModule)
+    {
+        Import-Module -ModuleInfo $loadedModule -Function ConvertFrom-Yaml,ConvertTo-Yaml -NoClobber -ErrorAction Stop
+    }
+    else
+    {
+        Import-Module powershell-yaml -Function ConvertFrom-Yaml,ConvertTo-Yaml -NoClobber -ErrorAction Stop
+    }
+}
+
 function Resolve-M365DscKdbxPath
 {
     param([string]$Path = $env:M365DSC_SECRET_STORE)
@@ -59,7 +76,7 @@ function Resolve-M365DscKdbxPath
         $settingsPath = Join-Path $script:RepositoryRoot 'source\Global\ProjectSettings.yml'
         if (Test-Path -LiteralPath $settingsPath -PathType Leaf)
         {
-            Import-Module powershell-yaml -ErrorAction Stop
+            Import-KdbxYamlCommands
             $configuration = Get-Content -LiteralPath $settingsPath -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
             if ($configuration -isnot [Collections.IDictionary]) { throw 'ProjectSettings.yml must contain a settings mapping.' }
             $Path = [string]$configuration.SecretStorePath
@@ -423,7 +440,7 @@ function Save-M365DscKdbxEnvironmentConfiguration
         [Parameter(Mandatory)][Collections.IDictionary]$Metadata,
         [switch]$PreserveExisting
     )
-    Import-Module powershell-yaml -ErrorAction Stop
+    Import-KdbxYamlCommands
     $configuration = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
     if ($configuration.Environments -isnot [Collections.IDictionary] -or
         $configuration.Environments[$EnvironmentName] -isnot [Collections.IDictionary])
@@ -515,7 +532,7 @@ function Move-M365DscKdbxEnvironmentConfiguration
 {
     param([Parameter(Mandatory)][string]$Path)
     if (-not $global:M365DscKdbxStore) { Open-M365DscSecretStore }
-    Import-Module powershell-yaml -ErrorAction Stop
+    Import-KdbxYamlCommands
     $configuration = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
     foreach ($name in $configuration.Environments.Keys)
     {
@@ -579,6 +596,12 @@ function Update-M365DscDatumFromKdbx
                     Identities = @($identities)
                 }
         }
+    }
+    # YAML writes invalidate Datum's file cache, so hydrate only after all recovery saves.
+    foreach ($name in $names)
+    {
+        $target = $Datum.Global.Azure.Environments[$name]
+        $recordName = "Environment/$name"
         $metadata = Get-KdbxJson $recordName
         if ($metadata.AzTenantName -ne $target.AzTenantName -or
             -not $metadata.AzTenantId -or -not $metadata.AzSubscriptionId)

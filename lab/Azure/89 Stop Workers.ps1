@@ -1,21 +1,23 @@
 [CmdletBinding()]
 param (
     [Parameter()]
-    [string[]]$EnvironmentName
+    [string[]]$EnvironmentName,
+
+    [Parameter(DontShow)]
+    [switch]$InIsolatedProcess
 )
+
+if (-not $InIsolatedProcess)
+{
+    & "$PSScriptRoot\..\Invoke Isolated Script.ps1" -ScriptPath $PSCommandPath -Arguments $PSBoundParameters
+    return
+}
 
 $requiredModulesPath = (Resolve-Path -Path $PSScriptRoot\..\..\output\RequiredModules).Path
 $requiredModuleVersions = Import-PowerShellDataFile -Path (Join-Path -Path $PSScriptRoot -ChildPath '..\..\RequiredModules.psd1')
 $existingModulePaths = $env:PSModulePath -split [System.IO.Path]::PathSeparator |
     Where-Object { $_ -and $_ -ne $requiredModulesPath }
 $env:PSModulePath = (@($requiredModulesPath) + $existingModulePaths) -join [System.IO.Path]::PathSeparator
-
-$loadedAzModules = @(Get-Module -Name 'Az.*')
-if ($loadedAzModules.Count -gt 0)
-{
-    $loadedModuleNames = $loadedAzModules | ForEach-Object { "$($_.Name) $($_.Version)" }
-    throw "This script requires a fresh PowerShell session. Close and reopen PowerShell, then rerun it. Already-loaded Az modules: $($loadedModuleNames -join ', ')."
-}
 
 try
 {
@@ -25,7 +27,7 @@ try
 }
 catch
 {
-    throw "Failed to load the pinned Azure PowerShell modules. If an Az assembly is already loaded, close and reopen the PowerShell terminal before rerunning. $($_.Exception.Message)"
+    throw "Failed to load the pinned Azure PowerShell modules in the isolated process. Verify the restored dependencies in output\RequiredModules. $($_.Exception.Message)"
 }
 
 if ($EnvironmentName)

@@ -216,6 +216,8 @@ The project PAT and build-agent password are stored in Azure Key Vault, not prot
 
 Tenant administrator sign-in and consent remain interactive during app registration. The bootstrapper does not queue the DSC push pipeline; review and run tenant-changing pipelines explicitly.
 
+To start or stop existing workers, run `lab/Azure/88 Start Workers.ps1` or `lab/Azure/89 Stop Workers.ps1` from PowerShell 7 in the development checkout (optionally with `-EnvironmentName Test`). Both scripts automatically run in a new profile-free child process and return to your existing terminal when finished; no manual terminal restart is needed before or after a run. Loaded modules and session variables in your terminal are left unchanged. The child retains interactive secret-store and sign-in prompts, so you may need to unlock KDBX or sign in again; in-memory authentication is not transferred. Each child prioritizes the restored repository modules and imports the pinned Azure dependencies before configuration, secret-store unlock, or sign-in. A dependency-loading failure stops the script with the underlying error; it does not mean the worker VM is missing.
+
 The PAT is validated for the configured Azure DevOps organization and stored in Key Vault; Git authentication is scoped to the required clone/push operations, and credentials are not embedded in clone URLs. The build-agent password is retrieved from Key Vault only when needed. Tenant IDs, subscriptions, application credentials, the PAT, and the worker password are not written to the public YAML manifests.
 
 ## Manual Key Vault setup

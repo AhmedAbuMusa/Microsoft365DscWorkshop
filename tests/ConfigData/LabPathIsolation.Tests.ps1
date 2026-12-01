@@ -1220,9 +1220,12 @@ Describe 'Project settings credential bootstrap' {
     }
 }
 
-Describe 'Azure worker shutdown module loading' {
-    It 'Loads the repository-pinned Az modules before connecting to Azure' {
-        $scriptPath = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Azure\89 Stop Workers.ps1'
+Describe 'Azure worker lifecycle module loading' {
+    It 'Loads the repository-pinned Az modules before connecting to Azure in <ScriptName>' -ForEach @(
+        @{ ScriptName = '88 Start Workers.ps1' }
+        @{ ScriptName = '89 Stop Workers.ps1' }
+    ) {
+        $scriptPath = Join-Path -Path $PSScriptRoot -ChildPath "..\..\lab\Azure\$ScriptName"
         $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
 
         $scriptContent | Should -Match 'Import-Module -Name Az\.Accounts -RequiredVersion \$requiredModuleVersions'
@@ -1231,7 +1234,89 @@ Describe 'Azure worker shutdown module loading' {
             Should -BeLessThan $scriptContent.IndexOf('Import-Module -Name $PSScriptRoot\AzHelpers.psm1')
         $scriptContent.IndexOf('Import-Module -Name $PSScriptRoot\AzHelpers.psm1') |
             Should -BeLessThan $scriptContent.IndexOf('Connect-M365Dsc @param')
-        $scriptContent | Should -Match 'Already-loaded Az modules'
+        $scriptContent.IndexOf('Invoke Isolated Script.ps1') |
+            Should -BeLessThan $scriptContent.IndexOf('$requiredModulesPath =')
+        $scriptContent | Should -Match '-ScriptPath \$PSCommandPath -Arguments \$PSBoundParameters'
+        $scriptContent | Should -Not -Match 'requires a fresh PowerShell session'
+    }
+
+    It 'Stops startup before configuration or sign-in when Az.Compute cannot load' {
+        $scriptPath = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Azure\88 Start Workers.ps1'
+        $originalModulePath = $env:PSModulePath
+        Mock Get-Module { @() }
+        Mock Import-Module {
+            if ($Name -eq 'Az.Compute') { throw 'Compute assembly conflict' }
+            throw 'Unexpected module import'
+        }
+        Mock Import-Module {} -ParameterFilter { $Name -eq 'Az.Accounts' }
+
+        try
+        {
+            { & $scriptPath -EnvironmentName Test -InIsolatedProcess } |
+                Should -Throw '*Failed to load the pinned Azure PowerShell modules*Compute assembly conflict*'
+            Should -Invoke Import-Module -Times 1 -Exactly -ParameterFilter {
+                $Name -eq 'Az.Compute' -and $RequiredVersion -and $ErrorAction -eq 'Stop'
+            }
+            Should -Invoke Import-Module -Times 0 -Exactly -ParameterFilter { $Name -like '*AzHelpers.psm1' }
+        }
+        finally
+        {
+            $env:PSModulePath = $originalModulePath
+        }
+    }
+
+    It 'Runs repeated invocations in clean children while preserving the parent session with <Label>' -ForEach @(
+        @{ Label = 'multiple environments'; Environments = @('Test', "Dev's environment") }
+        @{ Label = 'one environment'; Environments = @('Test') }
+    ) {
+        $runner = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Invoke Isolated Script.ps1'
+        $fixture = Join-Path $TestDrive "worker's script.ps1"
+        $resultPath = Join-Path $TestDrive 'worker result.json'
+        @'
+param([string[]]$EnvironmentName, [string]$ResultPath, [switch]$InIsolatedProcess)
+@{
+    Pid = $PID
+    Environments = $EnvironmentName
+    Isolated = [bool]$InIsolatedProcess
+    LoadedProbe = [bool](Get-Module Az.IsolationProbe)
+    WorkingDirectory = (Get-Location).Path
+} | ConvertTo-Json | Set-Content -LiteralPath $ResultPath
+'@ | Set-Content -LiteralPath $fixture
+        $probe = New-Module -Name Az.IsolationProbe -ScriptBlock {}
+        Import-Module $probe
+
+        try
+        {
+            $childPids = foreach ($iteration in 1..2)
+            {
+                & $runner -ScriptPath $fixture -Arguments @{
+                    EnvironmentName = $Environments
+                    ResultPath = $resultPath
+                }
+                $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+                $result.Pid | Should -Not -Be $PID
+                $result.Environments | Should -Be $Environments
+                $result.Isolated | Should -BeTrue
+                $result.LoadedProbe | Should -BeFalse
+                $result.WorkingDirectory | Should -Be (Get-Location).Path
+                Get-Module Az.IsolationProbe | Should -Not -BeNullOrEmpty
+                $result.Pid
+            }
+            @($childPids | Select-Object -Unique).Count | Should -Be 2
+        }
+        finally
+        {
+            Remove-Module $probe
+        }
+    }
+
+    It 'Reports a child failure to the caller rather than returning success' {
+        $runner = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Invoke Isolated Script.ps1'
+        $fixture = Join-Path $TestDrive 'failed worker.ps1'
+        "param([switch]`$InIsolatedProcess); throw 'Worker failure fixture'" |
+            Set-Content -LiteralPath $fixture
+
+        { & $runner -ScriptPath $fixture } | Should -Throw '*failed with exit code 1*'
     }
 }
 

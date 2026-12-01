@@ -1,13 +1,33 @@
 [CmdletBinding()]
 param (
     [Parameter()]
-    [string[]]$EnvironmentName
+    [string[]]$EnvironmentName,
+
+    [Parameter(DontShow)]
+    [switch]$InIsolatedProcess
 )
 
-$requiredModulesPath = (Resolve-Path -Path $PSScriptRoot\..\..\output\RequiredModules).Path
-if ($env:PSModulePath -notlike "*$requiredModulesPath*")
+if (-not $InIsolatedProcess)
 {
-    $env:PSModulePath = $env:PSModulePath + ";$requiredModulesPath"
+    & "$PSScriptRoot\..\Invoke Isolated Script.ps1" -ScriptPath $PSCommandPath -Arguments $PSBoundParameters
+    return
+}
+
+$requiredModulesPath = (Resolve-Path -Path $PSScriptRoot\..\..\output\RequiredModules).Path
+$requiredModuleVersions = Import-PowerShellDataFile -Path (Join-Path -Path $PSScriptRoot -ChildPath '..\..\RequiredModules.psd1')
+$existingModulePaths = $env:PSModulePath -split [System.IO.Path]::PathSeparator |
+    Where-Object { $_ -and $_ -ne $requiredModulesPath }
+$env:PSModulePath = (@($requiredModulesPath) + $existingModulePaths) -join [System.IO.Path]::PathSeparator
+
+try
+{
+    Import-Module -Name Az.Accounts -RequiredVersion $requiredModuleVersions['Az.Accounts'] -ErrorAction Stop
+    Import-Module -Name Az.Compute -RequiredVersion $requiredModuleVersions['Az.Compute'] -ErrorAction Stop
+    Import-Module -Name Az.Resources -RequiredVersion $requiredModuleVersions['Az.Resources'] -ErrorAction Stop
+}
+catch
+{
+    throw "Failed to load the pinned Azure PowerShell modules in the isolated process. Verify the restored dependencies in output\RequiredModules. $($_.Exception.Message)"
 }
 
 if ($EnvironmentName)
@@ -54,7 +74,7 @@ foreach ($envName in $datum.Global.Azure.Environments.Keys)
     Set-AzContext -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId -ErrorAction Stop | Out-Null
 
     $vmName = Get-M365DscAgentVmName -ProjectName $projectSettings.ProjectName -EnvironmentName $envName
-    $vm = Get-M365DscAgentVm -ProjectName $projectSettings.ProjectName -EnvironmentName $envName
+    $vm = Get-M365DscAgentVm -ProjectName $projectSettings.ProjectName -EnvironmentName $envName -ErrorAction Stop
     if ($null -eq $vm)
     {
         throw "Expected one VM named '$vmName' in subscription '$($environment.AzSubscriptionId)', but none was found."

@@ -94,10 +94,35 @@ The configured upstream repository URL is not changed.
 
 The legacy adapter preserves the existing public settings copy, pipeline YAML
 adaptation, credential-runtime asset publication, and normal pipeline paths.
+For legacy deployment jobs that invoke a local `build.ps1` through `PowerShell@2`,
+the adapter inserts `checkout: self` before the steps when no explicit checkout
+exists. Repeated configuration does not duplicate it. Explicit checkout choices
+(including `none` or another repository) and their settings are preserved.
+Ordinary jobs and contract-aware workload templates are not changed by this repair.
+Legacy deployment jobs invoking `startConfiguration` or `StartDscConfiguration`
+through that local build script also receive an explicit current-run MOF artifact
+download immediately before deployment when none is already declared. It downloads
+`MOF_$(BuildEnvironment)` into `$(System.DefaultWorkingDirectory)\output\MOF`;
+the artifact already contains the environment subdirectory. Existing MOF,
+all-artifact or dynamically named downloads are preserved, as are unrelated
+downloads. Reapply and state-validation jobs do not receive this handoff.
+Legacy push and reapply deployment jobs also initialize modules on the deployment
+worker through `InitializeModuleFolder` in PowerShell 7 before running DSC in
+Windows PowerShell. An existing explicit initializer is retained. The legacy
+runtime publisher supplies the guarded AADGroupsSettings patch and a small
+InvokeBuild hook file, without replacing the owner's DSC task script. The hooks
+patch the restored, workload-pinned module before copying, then compare the
+installed pinned class file with that patched source. A mismatch fails
+initialization rather than accepting a failed copy. Contract-aware workloads
+own their dependency fixes and do not receive these legacy assets or hooks.
 It does not copy an operator database, provision from the imported checkout,
 or require matching provisioning/workload dependency manifests.
 This compatibility path is intentionally distinct from the contract-aware path:
 the latter never repairs a missing runtime asset by copying provisioning-owned code.
+
+The [configured workload handoff report](ConfiguredWorkloadFixes.md) separates
+confirmed workload defects, compatibility features, normal deployment
+configuration, and external dependency bugs, with validation and removal criteria.
 
 To opt a legacy workload into v1, first supply its workload-owned runtime files,
 templates, and supported parameter interfaces, then add the manifest. A missing

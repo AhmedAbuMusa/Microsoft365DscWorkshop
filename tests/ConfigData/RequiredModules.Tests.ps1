@@ -99,6 +99,7 @@ class AADGroupsSettings : M365DSCResourceBase
             $Policy = New-MgBetaDirectorySetting -TemplateId '62375ab9-6b52-47ed-826b-58e47e0e304b' | Out-Null
             $needToUpdate = $true
         }
+
                     EnableGroupCreation       = [Boolean]::Parse($valueEnableGroupCreation.Value)
                     EnableMIPLabels           = [Boolean]::Parse($valueEnableMIPLabels.Value)
                     AllowGuestsToBeGroupOwner = [Boolean]::Parse($valueAllowGuestsToBeGroupOwner.Value)
@@ -203,5 +204,93 @@ class AADGroupsSettings : M365DSCResourceBase
         $content | Should -Match 'cmdlet is in progress and must return before Test-DscConfiguration can be invoked'
         $content | Should -Match 'A DSC operation is still in progress'
         $content | Should -Not -Match 'Test-DscConfiguration -ComputerName'
+    }
+}
+
+Describe 'Legacy worker module initialization hooks' {
+    BeforeAll {
+        $hookPath = (Resolve-Path "$PSScriptRoot\..\..\pipelines\scripts\LegacyDscModuleTasks.ps1").Path
+        $repositoryRoot = (Resolve-Path "$PSScriptRoot\..\..").Path
+        $invokeBuild = Get-ChildItem "$repositoryRoot\output\RequiredModules\InvokeBuild\*\InvokeBuild.psd1" |
+            Sort-Object { [version]$_.Directory.Name } -Descending | Select-Object -First 1
+        Import-Module $invokeBuild.FullName -ErrorAction Stop
+        $manifest = Import-PowerShellDataFile "$repositoryRoot\RequiredModules.psd1"
+        $pin = $manifest.Microsoft365DSC
+        $version = if ($pin -is [hashtable]) { $pin.Version } else { [string]$pin }
+    }
+
+    It 'Patches the actual pinned module before copy and verifies the installed file afterward' {
+        $fixture = Join-Path $TestDrive 'worker'
+        $project = Join-Path $fixture 'project'
+        $modules = Join-Path $fixture 'modules'
+        $installed = Join-Path $fixture 'installed'
+        $relativePath = "Microsoft365DSC\$version\Classes\Part01.psm1"
+        New-Item "$project\pipelines\scripts", (Split-Path (Join-Path $modules $relativePath) -Parent), $installed -ItemType Directory -Force | Out-Null
+        Copy-Item "$repositoryRoot\RequiredModules.psd1" "$project\RequiredModules.psd1"
+        Copy-Item "$repositoryRoot\pipelines\scripts\PatchMicrosoft365DscAADGroupsSettings.ps1" "$project\pipelines\scripts"
+        Copy-Item "$repositoryRoot\output\RequiredModules\$relativePath" (Join-Path $modules $relativePath)
+        $installedModuleFile = Join-Path $installed $relativePath
+        $hashMock = {
+            param($LiteralPath)
+            Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $installedModuleFile -ErrorAction Stop
+        }.GetNewClosure()
+        Mock Get-FileHash -MockWith $hashMock -ParameterFilter { $LiteralPath -like 'C:\Program Files\WindowsPowerShell\Modules\*' }
+
+        $build = {
+            param($ProjectPath, $requiredModulesPath, $HookPath, $Installed, $Version)
+            . $HookPath
+            task InitializeModuleFolder {
+                $source = Join-Path $requiredModulesPath "Microsoft365DSC\$version\Classes\Part01.psm1"
+                $content = Get-Content -LiteralPath $source -Raw
+                if ($content -notmatch 'GuestUsageGuidelinesUrl'' -and \$null -ne \$this.GuestUsageGuidelinesUrl')
+                {
+                    throw 'The worker received an unpatched module.'
+                }
+                Copy-Item "$requiredModulesPath\Microsoft365DSC" $Installed -Recurse -Force
+            }
+        }
+        $buildPath = Join-Path $fixture 'test.build.ps1'
+        $build.ToString() | Set-Content -LiteralPath $buildPath
+        Invoke-Build InitializeModuleFolder $buildPath -ProjectPath $project -requiredModulesPath $modules -HookPath $hookPath -Installed $installed -Version $version
+        $hash = (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $installedModuleFile).Hash
+        Invoke-Build InitializeModuleFolder $buildPath -ProjectPath $project -requiredModulesPath $modules -HookPath $hookPath -Installed $installed -Version $version
+        (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $installedModuleFile).Hash | Should -Be $hash
+        Should -Invoke Get-FileHash -Times 2 -Exactly -ParameterFilter { $LiteralPath -like 'C:\Program Files\WindowsPowerShell\Modules\*' }
+    }
+
+    It 'Stops initialization when the patch rejects changed module source' {
+        $project = Join-Path $TestDrive 'rejected'
+        $modules = Join-Path $project 'modules'
+        $relativePath = "Microsoft365DSC\$version\Classes\Part01.psm1"
+        New-Item "$project\pipelines\scripts", (Split-Path (Join-Path $modules $relativePath) -Parent) -ItemType Directory -Force | Out-Null
+        Copy-Item "$repositoryRoot\RequiredModules.psd1" "$project\RequiredModules.psd1"
+        Copy-Item "$repositoryRoot\pipelines\scripts\PatchMicrosoft365DscAADGroupsSettings.ps1" "$project\pipelines\scripts"
+        'unsupported source' | Set-Content -LiteralPath (Join-Path $modules $relativePath)
+        $build = {
+            param($ProjectPath, $requiredModulesPath, $HookPath)
+            . $HookPath
+            task InitializeModuleFolder { throw 'Copy must not run after patch rejection.' }
+        }
+        $buildPath = Join-Path $project 'test.build.ps1'
+        $build.ToString() | Set-Content -LiteralPath $buildPath
+        { Invoke-Build InitializeModuleFolder $buildPath -ProjectPath $project -requiredModulesPath $modules -HookPath $hookPath } |
+            Should -Throw '*Could not locate the AADGroupsSettings.Set method*'
+        (Get-Content -LiteralPath (Join-Path $modules $relativePath) -Raw).Trim() | Should -Be 'unsupported source'
+    }
+
+    It 'Fails rather than accepting a worker class file that differs from the patched source' {
+        Mock Get-FileHash {
+            param($LiteralPath)
+            @{ Hash = if ($LiteralPath -like 'C:\Program Files\WindowsPowerShell\Modules\*') { 'OLD' } else { 'PATCHED' } }
+        }
+        $build = {
+            param($ProjectPath, $requiredModulesPath, $HookPath)
+            . $HookPath
+            task InitializeModuleFolder {}
+        }
+        $buildPath = Join-Path $TestDrive 'mismatch.build.ps1'
+        $build.ToString() | Set-Content -LiteralPath $buildPath
+        { Invoke-Build VerifyLegacyAADGroupsSettings $buildPath -ProjectPath $repositoryRoot -requiredModulesPath $TestDrive -HookPath $hookPath } |
+            Should -Throw '*does not match the patched source*'
     }
 }

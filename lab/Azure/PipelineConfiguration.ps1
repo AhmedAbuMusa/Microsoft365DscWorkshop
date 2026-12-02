@@ -73,13 +73,15 @@ function Set-M365DscPipelineCredentialNodes
 {
     param(
         [Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()]$Node,
-        [string]$EnvironmentExpression = '${{ environment }}'
+        [string]$EnvironmentExpression = '${{ environment }}',
+        [switch]$DeploymentJob
     )
 
     if ($Node -is [System.Collections.IDictionary])
     {
         if ($Node.Contains('job') -or $Node.Contains('deployment'))
         {
+            $DeploymentJob = $Node.Contains('deployment')
             $variables = [System.Collections.Generic.List[object]]::new()
             if ($Node.variables -is [System.Collections.IDictionary])
             {
@@ -131,7 +133,7 @@ function Set-M365DscPipelineCredentialNodes
                     }
                     else
                     {
-                        Set-M365DscPipelineCredentialNodes -Node $job -EnvironmentExpression $EnvironmentExpression
+                        Set-M365DscPipelineCredentialNodes -Node $job -EnvironmentExpression $EnvironmentExpression -DeploymentJob:$DeploymentJob
                         $jobs.Add($job)
                     }
                 }
@@ -140,6 +142,7 @@ function Set-M365DscPipelineCredentialNodes
             elseif ($key -eq 'steps')
             {
                 $steps = [System.Collections.Generic.List[object]]::new()
+                $buildScriptPattern = '^(?:\.[\\/])?build\.ps1$'
                 $exportCertificate = $false
                 foreach ($step in $Node[$key])
                 {
@@ -172,6 +175,77 @@ function Set-M365DscPipelineCredentialNodes
                         }
                     })
                 }
+                if ($DeploymentJob -and
+                    @($steps | Where-Object {
+                        $_.task -eq 'PowerShell@2' -and $_.inputs.filePath -match $buildScriptPattern
+                    }).Count -gt 0 -and
+                    @($steps | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.Contains('checkout') }).Count -eq 0)
+                {
+                    $steps.Insert(0, [ordered]@{ checkout = 'self' })
+                }
+                if ($DeploymentJob)
+                {
+                    $deployIndex = -1
+                    $moduleInitIndex = -1
+                    for ($index = 0; $index -lt $steps.Count; $index++)
+                    {
+                        $step = $steps[$index]
+                        if ($step.task -eq 'PowerShell@2' -and $step.inputs.filePath -match $buildScriptPattern -and
+                            $step.inputs.arguments -match '(?i)(?:^|\s)-Tasks\s+[''"]?(?:startConfiguration|StartDscConfiguration|startExistingDscConfiguration)[''"]?(?:\s|$)')
+                        {
+                            $moduleInitIndex = $index
+                            if ($step.inputs.arguments -notmatch '(?i)startExistingDscConfiguration')
+                            {
+                                $deployIndex = $index
+                            }
+                            break
+                        }
+                    }
+                    $hasMofDownload = @($steps | Where-Object {
+                        if ($_.task -match '^Download(?:PipelineArtifact|BuildArtifacts)@\d+$')
+                        {
+                            $artifact = if ($_.inputs.artifactName) { $_.inputs.artifactName } else { $_.inputs.artifact }
+                        }
+                        elseif ($_ -is [System.Collections.IDictionary] -and $_.Contains('download') -and $_.download -ne 'none')
+                        {
+                            $artifact = $_.artifact
+                        }
+                        else { return $false }
+                        [string]::IsNullOrWhiteSpace([string]$artifact) -or $artifact -like 'MOF_*' -or
+                            $artifact -match '^\$(?:\(|\{\{)'
+                    }).Count -gt 0
+                    if ($moduleInitIndex -ge 0)
+                    {
+                        $hasModuleInit = @($steps | Select-Object -First $moduleInitIndex | Where-Object {
+                            $_.task -eq 'PowerShell@2' -and $_.inputs.filePath -match $buildScriptPattern -and
+                            $_.inputs.arguments -match '(?i)(?:^|\s)-Tasks\s+[''"]?InitializeModuleFolder[''"]?(?:\s|$)'
+                        }).Count -gt 0
+                        if (-not $hasModuleInit)
+                        {
+                            $steps.Insert($moduleInitIndex, [ordered]@{
+                                task = 'PowerShell@2'
+                                displayName = 'Initialize patched worker modules'
+                                inputs = [ordered]@{
+                                    filePath = './build.ps1'
+                                    arguments = '-ResolveDependency -Tasks InitializeModuleFolder'
+                                    pwsh = $true
+                                }
+                            })
+                        }
+                    }
+                    if ($deployIndex -ge 0 -and -not $hasMofDownload)
+                    {
+                        $steps.Insert($deployIndex, [ordered]@{
+                            task = 'DownloadPipelineArtifact@2'
+                            displayName = 'Download compiled MOF for $(BuildEnvironment)'
+                            inputs = [ordered]@{
+                                buildType = 'current'
+                                artifactName = 'MOF_$(BuildEnvironment)'
+                                targetPath = '$(System.DefaultWorkingDirectory)\output\MOF'
+                            }
+                        })
+                    }
+                }
                 $Node[$key] = $steps
             }
             elseif ([string]$key -match '^\$\{\{ each (\w+) in parameters\.buildEnvironments \}\}$')
@@ -183,7 +257,7 @@ function Set-M365DscPipelineCredentialNodes
                 {
                     $Node[$key] = @(@{ $selection = $Node[$key] })
                 }
-                Set-M365DscPipelineCredentialNodes -Node $Node[$key] -EnvironmentExpression $expression
+                Set-M365DscPipelineCredentialNodes -Node $Node[$key] -EnvironmentExpression $expression -DeploymentJob:$DeploymentJob
             }
             elseif ([string]$key -match '^\$\{\{ if (\w+)\.DependsOn \}\}$')
             {
@@ -194,7 +268,7 @@ function Set-M365DscPipelineCredentialNodes
             }
             elseif ($key -notin 'parameters', 'variables', 'env', 'inputs')
             {
-                Set-M365DscPipelineCredentialNodes -Node $Node[$key] -EnvironmentExpression $EnvironmentExpression
+                Set-M365DscPipelineCredentialNodes -Node $Node[$key] -EnvironmentExpression $EnvironmentExpression -DeploymentJob:$DeploymentJob
             }
         }
     }
@@ -202,7 +276,7 @@ function Set-M365DscPipelineCredentialNodes
     {
         foreach ($child in $Node)
         {
-            if ($null -ne $child) { Set-M365DscPipelineCredentialNodes -Node $child -EnvironmentExpression $EnvironmentExpression }
+            if ($null -ne $child) { Set-M365DscPipelineCredentialNodes -Node $child -EnvironmentExpression $EnvironmentExpression -DeploymentJob:$DeploymentJob }
         }
     }
 }

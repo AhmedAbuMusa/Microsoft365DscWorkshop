@@ -52,9 +52,22 @@ function Sync-M365DscPipelineCredentialAssets
         Write-Host "[Workload contract v1] Runtime assets belong to the workload repository; no development-owned runtime files were copied."
         return
     }
-    $issues = @(Get-M365DscPipelineCredentialAssetIssues -SourceRoot $source)
-    if ($issues.Count) { throw ($issues -join ' ') }
     $source = (Get-M365DscWorkloadContract -RepositoryRoot $source).Root
+    $legacyAssets = [ordered]@{
+        'pipelines\scripts\PatchMicrosoft365DscAADGroupsSettings.ps1' = 'pipelines\scripts\PatchMicrosoft365DscAADGroupsSettings.ps1'
+        '.build\LegacyDscModuleTasks.ps1' = 'pipelines\scripts\LegacyDscModuleTasks.ps1'
+    }
+    $issues = @(
+        Get-M365DscPipelineCredentialAssetIssues -SourceRoot $source
+        foreach ($relativePath in $legacyAssets.Values)
+        {
+            if (-not (Test-Path -LiteralPath (Join-Path $source $relativePath) -PathType Leaf))
+            {
+                "Legacy worker compatibility asset '$relativePath' is missing from '$source'."
+            }
+        }
+    )
+    if ($issues.Count) { throw ($issues -join ' ') }
     $gitRoot = git -C $target rev-parse --show-toplevel
     if ($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath([string]$gitRoot).TrimEnd('\') -ne $target)
     {
@@ -69,7 +82,7 @@ function Sync-M365DscPipelineCredentialAssets
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the imported delta report workflow.' }
     $paths = @(Get-M365DscPipelineCredentialAssetPaths | Where-Object {
         $_ -ne 'pipelines\deltaReport.yml' -or -not $existingDeltaReport.Count
-    })
+    }) + @($legacyAssets.Keys)
     $retiredPaths = @(
         'pipelines\Kdbx\build.yml', 'pipelines\Kdbx\buildTemplate.yml', 'pipelines\Kdbx\deltaReport.yml',
         'pipelines\Kdbx\deploymentTemplate.yml', 'pipelines\Kdbx\export.yml', 'pipelines\Kdbx\exportTemplate.yml',
@@ -118,7 +131,8 @@ function Sync-M365DscPipelineCredentialAssets
     {
         $destination = Join-Path $target $relativePath
         $null = New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force
-        Copy-Item -LiteralPath (Join-Path $source $relativePath) -Destination $destination -Force -ErrorAction Stop
+        $sourcePath = if ($legacyAssets.Contains($relativePath)) { $legacyAssets[$relativePath] } else { $relativePath }
+        Copy-Item -LiteralPath (Join-Path $source $sourcePath) -Destination $destination -Force -ErrorAction Stop
     }
     git -C $target add -- $gitPaths
     if ($LASTEXITCODE -ne 0) { throw 'Could not stage the development-owned KDBX worker artifacts.' }

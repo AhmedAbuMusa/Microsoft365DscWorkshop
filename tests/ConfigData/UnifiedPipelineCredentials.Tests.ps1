@@ -80,6 +80,7 @@ stages:
             steps:
             - task: PowerShell@2
               inputs:
+                filePath: ./build.ps1
                 arguments: -Tasks startConfiguration
 '@ | Set-Content -LiteralPath (Join-Path $pipelines 'buildTemplate.yml')
         Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test,Prod -PoolName Pool -CredentialDelivery AzureDevOps
@@ -90,9 +91,147 @@ stages:
         $stage.dependsOn[0] | Should -Be 'Build${{ buildEnvironment.Name }}'
         @($stage.dependsOn[1].Keys)[0] | Should -Be '${{ if and(buildEnvironment.DependsOn, containsValue(parameters.environments, buildEnvironment.DependsOn)) }}'
         $stage.jobs[0].environment | Should -Be '${{ buildEnvironment.Name }}'
-        $stage.jobs[0].strategy.runOnce.deploy.steps[0].template | Should -Be credentialInitTemplate.yml
-        $stage.jobs[0].strategy.runOnce.deploy.steps[0].parameters.environmentName |
+        $steps = $stage.jobs[0].strategy.runOnce.deploy.steps
+        $steps[0].checkout | Should -Be self
+        $steps[1].template | Should -Be credentialInitTemplate.yml
+        $steps[1].parameters.environmentName |
             Should -Be '${{ buildEnvironment.Name }}'
+        $steps[2].task | Should -Be 'DownloadPipelineArtifact@2'
+        $steps[2].inputs.buildType | Should -Be current
+        $steps[2].inputs.artifactName | Should -Be 'MOF_$(BuildEnvironment)'
+        $steps[2].inputs.targetPath | Should -Be '$(System.DefaultWorkingDirectory)\output\MOF'
+        $steps[3].inputs.arguments | Should -Be '-ResolveDependency -Tasks InitializeModuleFolder'
+        $steps[3].inputs.pwsh | Should -BeTrue
+        $steps[4].inputs.arguments | Should -Be '-Tasks startConfiguration'
+        $before = Get-Content -LiteralPath (Join-Path $pipelines 'buildTemplate.yml') -Raw
+        Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test,Prod -PoolName Pool -CredentialDelivery AzureDevOps
+        Get-Content -LiteralPath (Join-Path $pipelines 'buildTemplate.yml') -Raw | Should -BeExactly $before
+    }
+
+    It 'Preserves explicit checkout <Checkout> without duplicating or replacing it' -ForEach @(
+        @{ Checkout = 'self' }, @{ Checkout = 'none' }, @{ Checkout = 'anotherRepository' }
+    ) {
+        $checkoutStep = [ordered]@{ checkout = $Checkout; clean = $true; path = 'custom-source' }
+        $node = [ordered]@{
+            deployment = 'Test'
+            strategy = @{ runOnce = @{ deploy = @{ steps = @(
+                $checkoutStep
+                @{ task = 'PowerShell@2'; inputs = @{ filePath = '.\build.ps1' } }
+            ) } } }
+        }
+        Set-M365DscPipelineCredentialNodes -Node $node
+        Set-M365DscPipelineCredentialNodes -Node $node
+        $checkouts = @($node.strategy.runOnce.deploy.steps | Where-Object { $_.Contains('checkout') })
+        $checkouts | Should -HaveCount 1
+        $checkouts[0].checkout | Should -Be $Checkout
+        $checkouts[0].clean | Should -BeTrue
+        $checkouts[0].path | Should -Be 'custom-source'
+    }
+
+    It 'Preserves existing <DownloadKind> artifact download settings without adding another MOF download' -ForEach @(
+        @{ DownloadKind = 'MOF task'; Download = @{ task = 'DownloadPipelineArtifact@2'; inputs = @{ buildType = 'specific'; artifactName = 'MOF_Custom'; targetPath = 'custom-output' } } }
+        @{ DownloadKind = 'all-artifacts task'; Download = @{ task = 'DownloadPipelineArtifact@2'; inputs = @{ buildType = 'current'; targetPath = 'custom-output' } } }
+        @{ DownloadKind = 'shorthand'; Download = @{ download = 'current'; artifact = 'MOF_$(BuildEnvironment)'; path = 'custom-output' } }
+        @{ DownloadKind = 'parameterized'; Download = @{ task = 'DownloadPipelineArtifact@2'; inputs = @{ artifactName = '${{ parameters.artifactName }}'; targetPath = 'custom-output' } } }
+    ) {
+        $original = $Download | ConvertTo-Yaml
+        $node = [ordered]@{
+            deployment = 'Test'
+            strategy = @{ runOnce = @{ deploy = @{ steps = @(
+                $Download
+                @{ task = 'PowerShell@2'; inputs = @{ filePath = './build.ps1'; arguments = '-Tasks startConfiguration' } }
+            ) } } }
+        }
+        Set-M365DscPipelineCredentialNodes -Node $node
+        Set-M365DscPipelineCredentialNodes -Node $node
+        $downloads = @($node.strategy.runOnce.deploy.steps | Where-Object {
+            $_.task -like 'Download*' -or $_.Contains('download')
+        })
+        $downloads | Should -HaveCount 1
+        ($downloads[0] | ConvertTo-Yaml) | Should -BeExactly $original
+    }
+
+    It 'Retains unrelated downloads and inserts the current-run MOF handoff immediately before deployment' {
+        $node = [ordered]@{
+            deployment = 'Test'
+            strategy = @{ runOnce = @{ deploy = @{ steps = @(
+                @{ download = 'None' }
+                @{ task = 'DownloadPipelineArtifact@2'; inputs = @{ artifactName = 'RSOP_Test'; targetPath = 'rsop-output' } }
+                @{ task = 'PowerShell@2'; inputs = @{ filePath = './build.ps1'; arguments = '-Tasks "StartDscConfiguration"' } }
+            ) } } }
+        }
+        Set-M365DscPipelineCredentialNodes -Node $node
+        Set-M365DscPipelineCredentialNodes -Node $node
+        $steps = @($node.strategy.runOnce.deploy.steps)
+        @($steps | Where-Object download -EQ None) | Should -HaveCount 1
+        @($steps | Where-Object { $_.inputs.artifactName -eq 'RSOP_Test' }) | Should -HaveCount 1
+        $steps[-3].inputs.artifactName | Should -Be 'MOF_$(BuildEnvironment)'
+        $steps[-3].inputs.buildType | Should -Be current
+        $steps[-3].inputs.targetPath | Should -Be '$(System.DefaultWorkingDirectory)\output\MOF'
+        $steps[-2].inputs.arguments | Should -Be '-ResolveDependency -Tasks InitializeModuleFolder'
+        $steps[-1].inputs.arguments | Should -Be '-Tasks "StartDscConfiguration"'
+        @($steps | Where-Object { $_.inputs.artifactName -eq 'MOF_$(BuildEnvironment)' }) | Should -HaveCount 1
+    }
+
+    It 'Does not inject MOF downloads into <JobKind> running <Command>' -ForEach @(
+        @{ JobKind = 'deployment'; Command = 'startExistingDscConfiguration' }
+        @{ JobKind = 'deployment'; Command = 'testConfiguration' }
+        @{ JobKind = 'job'; Command = 'startConfiguration' }
+    ) {
+        $node = [ordered]@{ $JobKind = 'Test' }
+        $steps = @(@{ task = 'PowerShell@2'; inputs = @{ filePath = './build.ps1'; arguments = "-Tasks $Command" } })
+        if ($JobKind -eq 'deployment') { $node.strategy = @{ runOnce = @{ deploy = @{ steps = $steps } } } }
+        else { $node.steps = $steps }
+        Set-M365DscPipelineCredentialNodes -Node $node
+        $result = if ($JobKind -eq 'deployment') { $node.strategy.runOnce.deploy.steps } else { $node.steps }
+        @($result | Where-Object task -EQ 'DownloadPipelineArtifact@2') | Should -HaveCount 0
+    }
+
+    It 'Initializes modules on the reapply worker without adding a MOF download' {
+        $node = [ordered]@{
+            deployment = 'Test'
+            strategy = @{ runOnce = @{ deploy = @{ steps = @(
+                @{ task = 'PowerShell@2'; inputs = @{ filePath = '.\build.ps1'; arguments = '-Tasks startExistingDscConfiguration'; pwsh = $false } }
+            ) } } }
+        }
+        Set-M365DscPipelineCredentialNodes -Node $node
+        Set-M365DscPipelineCredentialNodes -Node $node
+        $steps = @($node.strategy.runOnce.deploy.steps)
+        $steps[-2].inputs.arguments | Should -Be '-ResolveDependency -Tasks InitializeModuleFolder'
+        $steps[-2].inputs.pwsh | Should -BeTrue
+        $steps[-1].inputs.arguments | Should -Be '-Tasks startExistingDscConfiguration'
+        $steps[-1].inputs.pwsh | Should -BeFalse
+        @($steps | Where-Object task -EQ 'DownloadPipelineArtifact@2') | Should -HaveCount 0
+        @($steps | Where-Object { $_.inputs.arguments -eq '-ResolveDependency -Tasks InitializeModuleFolder' }) | Should -HaveCount 1
+    }
+
+    It 'Preserves an existing worker initializer before deployment' {
+        $node = [ordered]@{
+            deployment = 'Test'
+            strategy = @{ runOnce = @{ deploy = @{ steps = @(
+                @{ task = 'PowerShell@2'; displayName = 'Owner initializer'; inputs = @{ filePath = './build.ps1'; arguments = '-Tasks InitializeModuleFolder -ResolveDependency'; pwsh = $true } }
+                @{ task = 'PowerShell@2'; inputs = @{ filePath = './build.ps1'; arguments = '-Tasks startConfiguration' } }
+            ) } } }
+        }
+        Set-M365DscPipelineCredentialNodes -Node $node
+        Set-M365DscPipelineCredentialNodes -Node $node
+        $steps = @($node.strategy.runOnce.deploy.steps)
+        @($steps | Where-Object { $_.inputs.arguments -like '*InitializeModuleFolder*' }) | Should -HaveCount 1
+        ($steps | Where-Object displayName -EQ 'Owner initializer').inputs.arguments |
+            Should -Be '-Tasks InitializeModuleFolder -ResolveDependency'
+    }
+
+    It 'Does not add checkout to ordinary jobs or deployment jobs without a local build script' -ForEach @(
+        @{ JobKind = 'job'; FilePath = './build.ps1' }
+        @{ JobKind = 'deployment'; FilePath = './another-script.ps1' }
+    ) {
+        $node = [ordered]@{ $JobKind = 'Test' }
+        $steps = @(@{ task = 'PowerShell@2'; inputs = @{ filePath = $FilePath } })
+        if ($JobKind -eq 'deployment') { $node.strategy = @{ runOnce = @{ deploy = @{ steps = $steps } } } }
+        else { $node.steps = $steps }
+        Set-M365DscPipelineCredentialNodes -Node $node
+        $result = if ($JobKind -eq 'deployment') { $node.strategy.runOnce.deploy.steps } else { $node.steps }
+        @($result | Where-Object { $_.Contains('checkout') }) | Should -HaveCount 0
     }
 
     It 'Repairs existing credential calls and resolves export certificate names at compile time' {

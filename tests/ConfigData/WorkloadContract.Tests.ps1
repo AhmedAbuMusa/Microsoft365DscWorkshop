@@ -253,6 +253,39 @@ Describe 'Workload integration contract and legacy layout' {
         }
     }
 
+    It 'Publishes legacy patch hooks idempotently without replacing owner task scripts' {
+        $development = (Resolve-Path "$PSScriptRoot\..\..").Path
+        foreach ($path in Get-M365DscPipelineCredentialAssetPaths)
+        {
+            $destination = Join-Path $root $path
+            New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $development $path) -Destination $destination
+        }
+        'owner task script' | Set-Content -LiteralPath "$root\.build\DscConfigurationTasks.ps1"
+        $ownerHash = (Get-FileHash "$root\.build\DscConfigurationTasks.ps1").Hash
+        $origin = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).git"
+        Invoke-TestWorkloadGit -Arguments @('init', '--bare', '--initial-branch=main', $origin) | Out-Null
+        Invoke-TestWorkloadGit -Arguments @('init', '--initial-branch=main', $root) | Out-Null
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'config', 'user.email', 'fixture@example.com')
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'config', 'user.name', 'Fixture')
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'add', '--all')
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'commit', '-m', 'Legacy fixture') | Out-Null
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'remote', 'add', 'origin', $origin)
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'push', '-u', 'origin', 'main') | Out-Null
+
+        Sync-M365DscPipelineCredentialAssets -SourceRoot $development -TargetRoot $root -Branch main
+        $commit = Invoke-TestWorkloadGit -Arguments @('-C', $root, 'rev-parse', 'HEAD')
+        @(Invoke-TestWorkloadGit -Arguments @('-C', $root, 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD')) |
+            Should -Be @('.build/LegacyDscModuleTasks.ps1', 'pipelines/scripts/PatchMicrosoft365DscAADGroupsSettings.ps1')
+        (Get-FileHash "$root\.build\LegacyDscModuleTasks.ps1").Hash |
+            Should -Be (Get-FileHash "$development\pipelines\scripts\LegacyDscModuleTasks.ps1").Hash
+        (Get-FileHash "$root\.build\DscConfigurationTasks.ps1").Hash | Should -Be $ownerHash
+        Sync-M365DscPipelineCredentialAssets -SourceRoot $development -TargetRoot $root -Branch main
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'rev-parse', 'HEAD') | Should -Be $commit
+        Invoke-TestWorkloadGit -Arguments @("--git-dir=$origin", 'rev-parse', 'main') | Should -Be $commit
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'status', '--porcelain') | Should -BeNullOrEmpty
+    }
+
     It 'Reads the selected Git revision contract rather than trusting a different working-copy manifest' {
         Set-TestWorkloadContract -Root $root -WorkloadRoot workloads
         Invoke-TestWorkloadGit -Arguments @('init', '--initial-branch=main', $root) | Out-Null

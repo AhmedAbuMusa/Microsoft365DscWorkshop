@@ -140,7 +140,7 @@ function Get-M365DscAzureLabOperation
             FollowUp = 'After success: none for provisioning. On failure, review partial changes, fix the cause, then rerun only affected pipelines; use requeue for canceled runs only.'
             DependsOn = @('devops', 'agents'); DependsOnAny = @()
             PrerequisiteNotes = 'Alternative to sequential, not a follow-up. Workers must be running (start if stopped); push the branch and validate with yaml first.'
-            Description = 'Queue selected pipelines in parallel and wait for completion.'
+            Description = 'Run independent pipelines in parallel. When selected together, require export -> deltaReport and push -> reapply -> test to succeed in order. Separate batches and manual runs are not locked.'
             Impact = 'Runs pushed pipeline content on the current development Git branch; push/reapply can change tenants.'
         }
         @{

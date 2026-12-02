@@ -19,7 +19,7 @@ param (
 
 . "$PSScriptRoot\..\InteractiveInput.ps1"
 $pipelineNamesForConfirmation = $PipelineNames -join ', '
-$queueAction = 'Queue all pipelines in parallel and wait for completion'
+$queueAction = 'Queue independent pipelines in parallel, respecting dependencies, and wait for completion'
 if ($WhatIfPreference)
 {
     $previewBranch = if ($PipelineBranch) { "refs/heads/$PipelineBranch" } else { 'selection from configured Azure DevOps repository required' }
@@ -62,6 +62,11 @@ if (-not $PSCmdlet.ShouldProcess("$organizationName/$projectName/$($datum.Global
 Write-Host "Using selected pipeline branch '$branchRef'. Azure DevOps runs the branch's pushed version; uncommitted local changes are not included."
 $projectPath = [System.Uri]::EscapeDataString($projectName)
 $pipelineRuns = [System.Collections.Generic.List[object]]::new()
+$dependencies = @{
+    deltaReport = @('export')
+    reapply = @('push')
+    test = @('push', 'reapply')
+}
 
 foreach ($pipelineName in $PipelineNames)
 {
@@ -79,6 +84,8 @@ foreach ($pipelineName in $PipelineNames)
         MonitorFailures = 0
         MonitorError    = $null
         LastKnownState  = $null
+        DependsOn  = @($dependencies[$pipelineName] | Where-Object { $_ -in $PipelineNames } |
+            ForEach-Object { "M365DSC $_" })
     })
 }
 
@@ -92,42 +99,11 @@ $runRequest = @{
     }
 } | ConvertTo-Json -Depth 10 -Compress
 
-foreach ($pipelineRun in $pipelineRuns)
-{
-    if ($pipelineRun.Name -eq 'M365DSC deltaReport' -and 'export' -in $PipelineNames)
-    {
-        continue
-    }
-
-    $runsUri = "https://dev.azure.com/$organizationName/$projectPath/_apis/pipelines/$($pipelineRun.PipelineId)/runs?api-version=7.1"
-    try
-    {
-        $run = Invoke-VSTeamRequest -Url $runsUri -Method Post -ContentType 'application/json' -Body $runRequest -ErrorAction Stop
-        if (-not $run.id)
-        {
-            throw 'Azure DevOps did not return a run ID.'
-        }
-
-        $pipelineRun.RunId = $run.id
-        $pipelineRun.State = $run.state
-        $pipelineRun.Result = $run.result
-        $pipelineRun.RunUri = "https://dev.azure.com/$organizationName/$projectPath/_apis/pipelines/$($pipelineRun.PipelineId)/runs/$($run.id)?api-version=7.1"
-        Write-Host "Queued $($pipelineRun.Name) as run $($run.id)." -ForegroundColor Cyan
-    }
-    catch
-    {
-        $pipelineRun.State = 'queue-unconfirmed'
-        $pipelineRun.Error = "Azure DevOps did not confirm whether a run was queued. Verify the pipeline run list before retrying. $($_.Exception.Message)"
-    }
-}
-
 $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
 $terminalStates = 'completed', 'queue-unconfirmed', 'skipped', 'monitoring-unavailable', 'monitoring-timed-out'
-$deferredDeltaReport = $pipelineRuns | Where-Object { $_.Name -eq 'M365DSC deltaReport' -and $_.State -eq 'not-queued' } | Select-Object -First 1
-$exportRun = $pipelineRuns | Where-Object { $_.Name -eq 'M365DSC export' } | Select-Object -First 1
-if ($deferredDeltaReport)
+foreach ($pipelineRun in $pipelineRuns | Where-Object { $_.DependsOn.Count -gt 0 })
 {
-    Write-Host 'M365DSC deltaReport is pending; it will be queued after M365DSC export succeeds.' -ForegroundColor Yellow
+    Write-Host "$($pipelineRun.Name) is pending; it requires success from: $($pipelineRun.DependsOn -join ', ')." -ForegroundColor Yellow
 }
 
 $totalRuns = $pipelineRuns.Count
@@ -171,38 +147,48 @@ while (@($pipelineRuns | Where-Object { $_.State -notin $terminalStates }).Count
         }
     }
 
-    if ($deferredDeltaReport -and $exportRun.State -in $terminalStates)
+    foreach ($pipelineRun in @($pipelineRuns | Where-Object { $_.State -eq 'not-queued' }))
     {
-        if ($exportRun.State -eq 'completed' -and $exportRun.Result -eq 'succeeded')
+        $prerequisites = @($pipelineRuns | Where-Object { $_.Name -in $pipelineRun.DependsOn })
+        $blockedBy = @($prerequisites | Where-Object {
+            $_.State -in $terminalStates -and ($_.State -ne 'completed' -or $_.Result -ne 'succeeded')
+        })
+        if ($blockedBy.Count -gt 0)
         {
-            $runsUri = "https://dev.azure.com/$organizationName/$projectPath/_apis/pipelines/$($deferredDeltaReport.PipelineId)/runs?api-version=7.1"
-            try
-            {
-                $run = Invoke-VSTeamRequest -Url $runsUri -Method Post -ContentType 'application/json' -Body $runRequest -ErrorAction Stop
-                if (-not $run.id)
-                {
-                    throw 'Azure DevOps did not return a run ID.'
-                }
-
-                $deferredDeltaReport.RunId = $run.id
-                $deferredDeltaReport.State = $run.state
-                $deferredDeltaReport.Result = $run.result
-                $deferredDeltaReport.RunUri = "https://dev.azure.com/$organizationName/$projectPath/_apis/pipelines/$($deferredDeltaReport.PipelineId)/runs/$($run.id)?api-version=7.1"
-                Write-Host "Queued $($deferredDeltaReport.Name) as run $($run.id), after export succeeded." -ForegroundColor Cyan
-            }
-            catch
-            {
-                $deferredDeltaReport.State = 'queue-unconfirmed'
-                $deferredDeltaReport.Error = "Azure DevOps did not confirm whether a run was queued. Verify the pipeline run list before retrying. $($_.Exception.Message)"
-            }
+            $pipelineRun.State = 'skipped'
+            $reasons = @($blockedBy | ForEach-Object { "$($_.Name) (state: $($_.State), result: $($_.Result))" })
+            $pipelineRun.Error = "Not queued because prerequisites were not confirmed successful: $($reasons -join '; ')."
+            continue
         }
-        else
+        if (@($prerequisites | Where-Object { $_.State -ne 'completed' }).Count -gt 0)
         {
-            $deferredDeltaReport.State = 'skipped'
-            $deferredDeltaReport.Error = "Not queued because M365DSC export was not confirmed successful (state: $($exportRun.State), result: $($exportRun.Result))."
+            continue
         }
-
-        $deferredDeltaReport = $null
+        if ((Get-Date) -ge $deadline)
+        {
+            $pipelineRun.State = 'skipped'
+            $pipelineRun.Error = 'Not queued because the orchestration deadline expired before prerequisites were confirmed successful.'
+            continue
+        }
+        $runsUri = "https://dev.azure.com/$organizationName/$projectPath/_apis/pipelines/$($pipelineRun.PipelineId)/runs?api-version=7.1"
+        try
+        {
+            $run = Invoke-VSTeamRequest -Url $runsUri -Method Post -ContentType 'application/json' -Body $runRequest -ErrorAction Stop
+            if (-not $run.id)
+            {
+                throw 'Azure DevOps did not return a run ID.'
+            }
+            $pipelineRun.RunId = $run.id
+            $pipelineRun.State = $run.state
+            $pipelineRun.Result = $run.result
+            $pipelineRun.RunUri = "https://dev.azure.com/$organizationName/$projectPath/_apis/pipelines/$($pipelineRun.PipelineId)/runs/$($run.id)?api-version=7.1"
+            Write-Host "Queued $($pipelineRun.Name) as run $($run.id)." -ForegroundColor Cyan
+        }
+        catch
+        {
+            $pipelineRun.State = 'queue-unconfirmed'
+            $pipelineRun.Error = "Azure DevOps did not confirm whether a run was queued. Verify the pipeline run list before retrying. $($_.Exception.Message)"
+        }
     }
 
     $completedRuns = @($pipelineRuns | Where-Object { $_.State -eq 'completed' }).Count

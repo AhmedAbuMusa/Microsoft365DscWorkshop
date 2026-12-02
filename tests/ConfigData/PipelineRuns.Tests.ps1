@@ -203,3 +203,153 @@ Describe '<Runner> pipeline branch selection' -ForEach @(
         Should -Invoke Invoke-VSTeamRequest -Times 0 -Exactly
     }
 }
+
+Describe 'Parallel pipeline dependency scheduling' {
+    BeforeEach {
+        $scriptPath = Join-Path $fixtureAzure '41 Run Pipelines In Parallel.ps1'
+        $events = [Collections.Generic.List[string]]::new()
+        $queued = [Collections.Generic.List[int]]::new()
+        $polls = @{}
+        $names = @('build', 'export', 'deltaReport', 'push', 'reapply', 'test')
+        $failureMode = ''
+        $failedId = 4
+        Mock Import-Module {}
+        Mock New-DatumStructure {
+            @{ Global = @{ ProjectSettings = @{
+                OrganizationName = 'synthetic-org'; ProjectName = 'synthetic-project'
+                RepositoryName = 'configured-workload'; PersonalAccessToken = 'synthetic-pat'
+            } } }
+        }
+        Mock Get-M365DscProjectSecrets { $Datum }
+        Mock Set-VSTeamAccount {}
+        Mock Get-VSTeamGitRepository { @{ id = 'configured-repository-id'; name = 'configured-workload' } }
+        Mock Write-Host {}
+        Mock Write-Warning {}
+        Mock Start-Sleep {}
+        Mock Read-Host { throw "Unexpected prompt: $Prompt" }
+        Mock Invoke-VSTeamRequest {
+            if ($Url -match '/_apis/pipelines\?api-version=')
+            {
+                return @{ value = @(for ($index = 0; $index -lt $names.Count; $index++) {
+                    @{ id = $index + 1; name = "M365DSC $($names[$index])" }
+                }) }
+            }
+            if ($Url -match '/_apis/build/definitions/(\d+)\?api-version=')
+            {
+                $id = [int]$Matches[1]
+                return @{
+                    id = $id; name = "M365DSC $($names[$id - 1])"; process = @{ type = 2 }
+                    repository = @{ id = 'configured-repository-id'; type = 'TfsGit' }
+                }
+            }
+            if ($Url -match '/stats/branches\?api-version=')
+            {
+                return @{ value = @(@{ name = 'feature/workload' }) }
+            }
+            if ($Url -match '/_apis/pipelines/(\d+)/runs')
+            {
+                $id = [int]$Matches[1]
+                if ($Method -eq 'Post')
+                {
+                    $events.Add("queue:$id")
+                    $queued.Add($id)
+                    if ($id -eq $failedId -and $failureMode -eq 'queue-unconfirmed')
+                    {
+                        throw 'Synthetic queue response lost.'
+                    }
+                    return @{ id = 100 + $id; state = 'inProgress' }
+                }
+                $polls[$id] = 1 + [int]$polls[$id]
+                if ($id -eq $failedId -and $failureMode -eq 'monitoring-unavailable')
+                {
+                    throw 'HTTP 401: synthetic monitoring authorization failure.'
+                }
+                if ($id -eq $failedId -and $failureMode -eq 'transient' -and $polls[$id] -eq 1)
+                {
+                    $events.Add("transient:$id")
+                    throw 'HTTP 503: synthetic transient failure.'
+                }
+                if ($polls[$id] -eq 1) { return @{ state = 'inProgress' } }
+                $result = if ($id -eq $failedId -and $failureMode -in 'failed', 'canceled') { $failureMode } else { 'succeeded' }
+                $events.Add("${result}:$id")
+                return @{ state = 'completed'; result = $result }
+            }
+            throw "Unexpected API request: $Method $Url"
+        }
+    }
+
+    It 'Waits for writer success in reverse input order while retaining independent parallel queues' {
+        & $scriptPath -PipelineNames test,reapply,push,deltaReport,export,build -PipelineBranch feature/workload -PollIntervalSeconds 1 -Confirm:$false
+
+        $events.IndexOf('queue:5') | Should -BeGreaterThan $events.IndexOf('succeeded:4')
+        $events.IndexOf('queue:6') | Should -BeGreaterThan $events.IndexOf('succeeded:5')
+        $events.IndexOf('queue:3') | Should -BeGreaterThan $events.IndexOf('succeeded:2')
+        $events.IndexOf('queue:1') | Should -BeLessThan $events.IndexOf('succeeded:4')
+        $events.IndexOf('queue:2') | Should -BeLessThan $events.IndexOf('succeeded:4')
+        @($queued | Sort-Object) | Should -Be @(1,2,3,4,5,6)
+    }
+
+    It 'Enforces selected pair <Selection> without requiring an unselected predecessor' -ForEach @(
+        @{ Selection = @('test','push'); Before = 4; After = 6 }
+        @{ Selection = @('test','reapply'); Before = 5; After = 6 }
+        @{ Selection = @('reapply','push'); Before = 4; After = 5 }
+    ) {
+        & $scriptPath -PipelineNames $Selection -PipelineBranch feature/workload -PollIntervalSeconds 1 -Confirm:$false
+
+        @($queued) | Should -Be @($Before,$After)
+        $events.IndexOf("queue:$After") | Should -BeGreaterThan $events.IndexOf("succeeded:$Before")
+    }
+
+    It 'Leaves standalone <Pipeline> available for an already provisioned environment' -ForEach @(
+        @{ Pipeline = 'reapply'; Id = 5 }
+        @{ Pipeline = 'test'; Id = 6 }
+        @{ Pipeline = 'deltaReport'; Id = 3 }
+    ) {
+        & $scriptPath -PipelineNames $Pipeline -PipelineBranch feature/workload -PollIntervalSeconds 1 -Confirm:$false
+        @($queued) | Should -Be @($Id)
+    }
+
+    It 'Does not queue dependent writers or validation after push becomes <Mode>' -ForEach @(
+        @{ Mode = 'failed' }
+        @{ Mode = 'canceled' }
+        @{ Mode = 'queue-unconfirmed' }
+        @{ Mode = 'monitoring-unavailable' }
+        @{ Mode = 'monitoring-timed-out' }
+    ) {
+        $failureMode = $Mode
+        if ($Mode -eq 'monitoring-timed-out')
+        {
+            $clock = [datetime]'2026-12-02T18:00:00Z'
+            Mock Get-Date { if ($queued.Count) { $clock.AddHours(1) } else { $clock } }
+        }
+        { & $scriptPath -PipelineNames test,reapply,push -PipelineBranch feature/workload -PollIntervalSeconds 1 -TimeoutMinutes 1 -Confirm:$false } |
+            Should -Throw '*Could not confirm success*'
+
+        @($queued) | Should -Be @(4)
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            [string]$Object -match 'M365DSC test\s+Skipped'
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            [string]$Object -match 'M365DSC reapply\s+Skipped'
+        }
+    }
+
+    It 'Skips test when reapply fails after a successful push' {
+        $failedId = 5
+        $failureMode = 'failed'
+        { & $scriptPath -PipelineNames test,reapply,push -PipelineBranch feature/workload -PollIntervalSeconds 1 -Confirm:$false } |
+            Should -Throw '*Could not confirm success*'
+        @($queued) | Should -Be @(4,5)
+        $events | Should -Contain 'succeeded:4'
+    }
+
+    It 'Keeps dependents pending across transient monitoring failures without retrying the queue' {
+        $failureMode = 'transient'
+        & $scriptPath -PipelineNames test,reapply,push -PipelineBranch feature/workload -PollIntervalSeconds 1 -Confirm:$false
+
+        @($queued) | Should -Be @(4,5,6)
+        $events.IndexOf('queue:5') | Should -BeGreaterThan $events.IndexOf('succeeded:4')
+        $events.IndexOf('succeeded:4') | Should -BeGreaterThan $events.IndexOf('transient:4')
+        Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like '*keeping its last known state*' }
+    }
+}

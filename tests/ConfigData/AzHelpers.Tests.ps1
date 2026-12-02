@@ -1465,7 +1465,7 @@ Describe 'Pipeline environment selection parameters' -Tag Integration {
         $content | Should -Not -Match "-join ' \| '"
         $content | Should -Match '\$pipelineRun\.MonitorFailures\+\+'
         $content | Should -Match "keeping its last known state"
-        $content | Should -Match '\$deferredDeltaReport\.State = ''skipped'''
+        $content | Should -Match '\$pipelineRun\.State = ''skipped'''
         $content | Should -Not -Match 'monitor-failed|queue-failed'
     }
 

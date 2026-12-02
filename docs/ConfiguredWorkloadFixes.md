@@ -5,6 +5,8 @@
 This report distinguishes workload defects from optional compatibility support,
 normal deployment configuration, and external dependency bugs. A development-only
 workaround is not evidence that the configured workload has received it.
+Development-owned orchestration findings are recorded separately and are not
+configured-workload owner repair requests.
 
 The configured workload is a legacy flat-layout repository imported from
 `AhmedMahmoudMS/Microsoft365DscWorkshop`. Temporary adaptations are owned by the
@@ -238,15 +240,18 @@ separately from WL-001; it does not by itself mean the checkout repair failed.
   not exist` and instructs the caller to use `Start-DscConfiguration -Path`
   first. Retrying `-UseExisting` cannot create that initial configuration.
 - **Temporary implementation:** No code change is needed for this error.
-  Complete a new Test-only push from the repaired branch, then run Test-only
-  reapply after push and its validation succeed. Module initialization alone
-  does not establish a current DSC configuration. Do not silently substitute
-  push or download/apply a new MOF when reapply was selected.
+  Push establishes the initial configuration; run Test-only reapply after that
+  deployment and its validation succeed. Module initialization alone does not
+  establish a current DSC configuration. Do not silently substitute push or
+  download/apply a new MOF when reapply was selected.
 - **Validation evidence:** The operator's screenshot shows Test's patched-module
   initialization succeeding, the missing-current-configuration error, and a
   successful Prod reapply deployment. Dev also shows a failed deployment, but
   its task error is not visible; the Test diagnosis must not be assigned to Dev
-  without its log. No subsequent successful Test push/reapply is established.
+  without its log. A later-supplied screenshot of push run **430** shows Test
+  deployment and validation passing. A successful Test reapply after that
+  deployment is not yet established; run numbers alone do not prove completion
+  order or exclude overlap.
 - **Execution blocker:** Preflight access checks for an assistant-run Test-only
   push returned HTTP 401 from the Azure DevOps pipeline API. The integrated
   browser also requires sign-in. No push or reapply was queued by the assistant,
@@ -330,14 +335,15 @@ separately from WL-001; it does not by itself mean the checkout repair failed.
   repair. The owner's DSC task script, dependency manifest and export template
   were preserved, including the intervening owner export change. No upstream
   GitHub changes or pipeline runs were made.
-- **Live validation still required:** A real Test-only push and subsequent state
-  validation remain required; the integration tests do not prove that run 429's
-  exact inner failure is resolved. Start a **new** push run, selecting only Test,
-  from the repaired branch; retrying an old run's job uses its old source version.
-  Confirm the patch/verification
-  tasks succeed on the deployment worker, DSC completes, and state validation
-  passes. Exercise reapply separately afterward. Do not select Prod or run these
-  tenant-changing operations concurrently for initial verification.
+- **Runtime validation update:** The operator's screenshot of push run **430**
+  (`20261202.5`) shows successful deployment in Prod, Test and Dev, with successful
+  validation in Prod and Test. Dev validation reports one different resource,
+  AADAuthorizationPolicy (INV-001), rather than the earlier AADGroupsSettings
+  null-method exception. This is live progress beyond the previous failure;
+  the screenshot does not establish the exact source commit or whether the
+  previously failing AADGroupsSettings Set branch executed. A successful
+  Test reapply after its initial push remains to be verified separately.
+  Do not run tenant-changing pipelines concurrently during verification.
 - **Permanent owner-side change:** Microsoft365DSC maintainers should fix the
   resource; the workload owner should consume a verified fixed version, or apply
   a narrowly version-checked workaround until then. Ensure that the repaired
@@ -345,6 +351,85 @@ separately from WL-001; it does not by itself mean the checkout repair failed.
   starts, rather than relying solely on initialization in an earlier job.
 - **Removal condition:** A fixed dependency passes missing-value, existing-policy
   and missing-policy cases and the workaround is removed from module initialization.
+
+## DEV-001 - Parallel launcher queues dependent stateful operations together
+
+- **Category:** Confirmed development orchestration defect; not a configured
+  workload defect or a required upstream workload-owner change.
+- **Reproduction:** The previous parallel launcher queued push, reapply and test
+  without waiting for one another. Only deltaReport was gated on export.
+  Consequently, selecting all pipelines did not respect their deployment-state
+  prerequisites and permitted conflicting operations or premature validation.
+  This source-level defect is confirmed independently of INV-001.
+- **Temporary implementation:** The development parallel runner now waits for
+  selected predecessors to succeed: `push -> reapply -> test`, plus the existing
+  `export -> deltaReport` chain. Selected pairs work without requiring an
+  unselected operation. Failed, canceled, queue-unconfirmed, monitoring-unavailable
+  or timed-out prerequisites skip their dependents. Independent operations still
+  run in parallel; standalone reapply/test do not silently trigger a push.
+- **Validation evidence:** **45 focused tests pass**, covering runner branch and
+  repository safeguards, dependency ordering with reversed selection order,
+  standalone and pair selections, prerequisite failures, monitoring uncertainty
+  and transient poll retries without duplicate queue requests. These are mocked
+  execution tests, not hosted pipeline runs. All **55 management-menu tests**
+  also pass (**100 targeted tests total**), along with parser and whitespace
+  checks. The repair is in the development checkout; it does not require
+  republishing workload templates or changing the legacy module patch.
+- **Permanent owner-side change:** None in the configured workload is needed for
+  this development-owned launcher repair. Retain the dependency-aware operator
+  orchestration. Separate invocations, manual runs and scheduled triggers are
+  outside this guard; they require operational coordination or an independently
+  configured cross-run concurrency mechanism.
+- **Removal condition:** No temporary workload patch to remove. A future
+  orchestration replacement must preserve confirmed-success dependency gates.
+- **Relationship to INV-001:** This removes a confirmed race opportunity but does
+  not prove that overlap caused Dev's authorization-policy mismatch in run 430.
+  The live mismatch remains unverified until an isolated deployment is observed.
+
+## INV-001 - Dev authorization policy differs after a successful deployment task
+
+- **Category:** Observed desired-state mismatch; root cause remains unclassified.
+  This is not yet a confirmed workload defect or external dependency bug.
+- **Reproduction:** Push run **430** (`20261202.5`) reports successful Dev
+  deployment, then fails Dev validation on AADAuthorizationPolicy `Yes`:
+  `AllowInvitesFrom` is expected to be `Everyone`, but reads
+  `adminsAndGuestInviters`. Prod and Test deployment/validation are green in the
+  same screenshot.
+- **Temporary implementation:** No resource or desired-policy patch has been
+  justified. DEV-001 repairs the confirmed parallel-launcher ordering defect,
+  without assuming it caused this particular mismatch. Keep validation enabled
+  and preserve the intended policy. Changing desired state merely to match the
+  observed value would be a policy decision, not a demonstrated technical repair.
+- **Validation evidence:** The configured workload's
+  `source/1-AllTenantsConfig/AzureAd/cAADAuthorizationPolicy.yml` declares
+  `AllowInvitesFrom: everyone`, consistent with the screenshot's desired value.
+  The local pinned resource's Get reads the policy value and Set constructs an
+  authorization-policy update for changed bound properties. This source
+  inspection does not prove which update executed on Dev or its API result.
+  Public environment configuration maps Dev, Test and Prod to distinct tenant
+  names, so no shared-tenant-name collision was found.
+  An isolated execution of the locally restored pinned AADAuthorizationPolicy
+  Set method, with supplied desired/current state and a captured non-network SDK
+  call, constructs `allowInvitesFrom=Everyone` for current
+  `adminsAndGuestInviters`. This checks the update argument construction, not
+  actual worker execution, Graph serialization, API permissions or propagation.
+- **Next verification:** Inspect Dev's AADAuthorizationPolicy deployment log,
+  including whether Set executed and the update result. Compare push 430 and
+  reapply 431 execution timelines and source versions for overlapping writes
+  to Dev; different or concurrent existing configurations are a hypothesis, not
+  a confirmed cause. Check the policy again after all competing operations are
+  idle to distinguish persistent drift from delayed read-back. The screenshot
+  alone cannot establish update failure, propagation delay or another writer.
+  A cached Azure sign-in was also checked for read-only access to the run
+  timelines, but Azure DevOps resource authentication requires additional user
+  interaction/MFA. No run logs or timelines were retrieved and no tenant update
+  or pipeline run was issued during this investigation.
+- **Permanent owner-side change:** Pending root-cause evidence. Repair the
+  resource/update path if defective, or enforce appropriate orchestration if
+  competing operations are established. Do not suppress the failed assertion.
+- **Removal condition:** Dev validation passes with the intended authorization
+  policy after the identified cause is addressed; document the verified repair
+  under the appropriate owner/category before retiring any temporary code.
 
 ## Further dependency findings
 

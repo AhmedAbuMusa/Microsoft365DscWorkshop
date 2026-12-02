@@ -230,8 +230,7 @@ function Read-M365DscAzureLabArgument
     }
     if ($Operation.Id -eq 'yaml')
     {
-        $arguments.PipelineBranch = Read-M365DscValidatedInput -Prompt 'Pipeline branch' `
-            -Rules 'Enter the existing pipeline branch short name, for example main or feature/lab.'
+        $arguments.PipelineBranch = Read-M365DscPipelineBranch
     }
     if ($Operation.Id -in 'parallel', 'sequential', 'cancel')
     {
@@ -377,6 +376,10 @@ function Invoke-M365DscAzureLabOperation
     Show-M365DscAzureLabOperationDetail -Operation $operation -Status $status
     Write-M365DscAzureLabDetail -Label Checkout -Text $repositoryRoot -ForegroundColor DarkGray -NoWrap
     $arguments = Read-M365DscAzureLabArgument -Operation $operation
+    if ($arguments.PipelineBranch)
+    {
+        Write-Host "Pipeline branch: refs/heads/$($arguments.PipelineBranch)" -ForegroundColor Cyan
+    }
     if ($Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove')
     {
         $scope = if ($arguments.EnvironmentName) { $arguments.EnvironmentName -join ', ' } else { 'ALL configured environments' }

@@ -11,24 +11,19 @@ param (
 
     [Parameter()]
     [ValidateRange(1, 3600)]
-    [int]$PollIntervalSeconds = 15
+    [int]$PollIntervalSeconds = 15,
+
+    [Parameter()]
+    [string]$PipelineBranch
 )
 
-$repositoryRoot = (Resolve-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..\..') -ErrorAction Stop).Path
-$branchName = (& git -C $repositoryRoot branch --show-current).Trim()
-if ($LASTEXITCODE -ne 0)
-{
-    throw "Could not determine the current Git branch in '$repositoryRoot'."
-}
-if (-not $branchName)
-{
-    throw 'The repository is in a detached HEAD state. Check out a branch before queueing pipelines.'
-}
-$branchRef = "refs/heads/$branchName"
-
+. "$PSScriptRoot\..\InteractiveInput.ps1"
 $pipelineNamesForConfirmation = $PipelineNames -join ' -> '
-if (-not $PSCmdlet.ShouldProcess("M365DSC pipelines on '$branchRef': $pipelineNamesForConfirmation", 'Queue each pipeline in order and wait for success'))
+$queueAction = 'Queue each pipeline in order and wait for success'
+if ($WhatIfPreference)
 {
+    $previewBranch = if ($PipelineBranch) { "refs/heads/$PipelineBranch" } else { 'selection from configured Azure DevOps repository required' }
+    $null = $PSCmdlet.ShouldProcess("M365DSC pipelines on '$previewBranch': $pipelineNamesForConfirmation", $queueAction)
     return
 }
 
@@ -55,22 +50,25 @@ if (-not $organizationName -or $organizationName -eq '<OrganizationName>' -or
 
 Set-VSTeamAccount -Account "https://dev.azure.com/$organizationName/" -PersonalAccessToken $personalAccessToken -ErrorAction Stop
 
-Write-Host "Using current Git branch '$branchRef'. Azure DevOps runs the branch's pushed version; uncommitted local changes are not included."
+. "$PSScriptRoot\PipelineRuns.ps1"
+$pipelines = @(Get-M365DscPipelineRunDefinition -Settings $datum.Global.ProjectSettings -PipelineNames $PipelineNames)
+$PipelineBranch = Select-M365DscPipelineRunBranch -Settings $datum.Global.ProjectSettings `
+    -RepositoryId $pipelines[0].repository.id -RequestedBranch $PipelineBranch
+$branchRef = "refs/heads/$PipelineBranch"
+if (-not $PSCmdlet.ShouldProcess("$organizationName/$projectName/$($datum.Global.ProjectSettings.RepositoryName) on '$branchRef': $pipelineNamesForConfirmation", $queueAction))
+{
+    return
+}
+Write-Host "Using selected pipeline branch '$branchRef'. Azure DevOps runs the branch's pushed version; uncommitted local changes are not included."
 $projectPath = [System.Uri]::EscapeDataString($projectName)
-$pipelinesUri = "https://dev.azure.com/$organizationName/$projectPath/_apis/pipelines?api-version=7.1"
-$pipelines = (Invoke-VSTeamRequest -Url $pipelinesUri -Method Get -ErrorAction Stop).value
 
 foreach ($pipelineName in $PipelineNames)
 {
     $displayName = "M365DSC $pipelineName"
-    $pipeline = @($pipelines | Where-Object name -EQ $displayName)
-    if ($pipeline.Count -ne 1)
-    {
-        throw "Expected exactly one Azure DevOps pipeline named '$displayName'; found $($pipeline.Count)."
-    }
+    $pipeline = $pipelines | Where-Object name -EQ $displayName
 
     Write-Host "Queueing '$displayName' and waiting for it to complete."
-    $pipelineId = $pipeline[0].id
+    $pipelineId = $pipeline.id
     $runsUri = "https://dev.azure.com/$organizationName/$projectPath/_apis/pipelines/$pipelineId/runs?api-version=7.1"
     $runRequest = @{
         resources = @{

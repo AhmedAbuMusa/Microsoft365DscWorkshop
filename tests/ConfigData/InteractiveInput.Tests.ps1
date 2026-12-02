@@ -43,6 +43,21 @@ Describe 'Validated interactive input' {
             Should -Throw '*Synthetic unexpected failure*'
         Should -Invoke Read-Host -Times 0 -ParameterFilter { $Prompt -like 'Input retry:*' }
     }
+    It 'Requires explicit branch selection and retries empty, invalid, and fully qualified names' {
+        $answers = [Collections.Generic.Queue[string]]::new()
+        foreach ($value in '', 'bad branch', 'refs/heads/main', 'feature/lab') { $answers.Enqueue($value) }
+        Mock Read-Host { $answers.Dequeue() } -ParameterFilter { $Prompt -eq 'Pipeline branch' }
+        Mock Read-Host { '1' } -ParameterFilter { $Prompt -like 'Input retry:*' }
+
+        Read-M365DscPipelineBranch | Should -Be 'feature/lab'
+
+        Should -Invoke Read-Host -Times 4 -Exactly -ParameterFilter { $Prompt -eq 'Pipeline branch' }
+        Should -Invoke Read-Host -Times 3 -Exactly -ParameterFilter { $Prompt -like 'Input retry:*' }
+    }
+    It 'Accepts an explicit branch without prompting or consulting the checkout branch' {
+        Read-M365DscPipelineBranch -Branch 'ahmed/deltareport-2x' | Should -Be 'ahmed/deltareport-2x'
+        Should -Invoke Read-Host -Times 0 -Exactly
+    }
     It 'Checks the worker password threshold and character-class requirement for <PasswordText>' -ForEach @(
         @{ PasswordText = 'Abcdefghij12'; Valid = $true }
         @{ PasswordText = 'Abcdefghij1'; Valid = $false }

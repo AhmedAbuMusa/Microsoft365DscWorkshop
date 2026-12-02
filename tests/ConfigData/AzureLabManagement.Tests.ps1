@@ -609,6 +609,27 @@ Describe 'Azure lab menu and dispatch' {
         $invocation.Arguments.PipelineNames | Should -Be @('build', 'test')
     }
 
+    It 'Defers authenticated branch discovery to the isolated <Operation> runner' -ForEach @(
+        @{ Operation = 'parallel' }, @{ Operation = 'sequential' }
+    ) {
+        foreach ($answer in 'export,deltaReport', 'RUN') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id $Operation
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json
+        $invocation.Arguments.PSObject.Properties.Name | Should -Not -Contain PipelineBranch
+        $invocation.Arguments.PipelineNames | Should -Be @('export', 'deltaReport')
+        Should -Invoke Read-Host -ModuleName AzureLabManagement -Times 0 -Exactly -ParameterFilter {
+            $Prompt -eq 'Pipeline branch'
+        }
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Cancels parallel input without dispatching a runner' {
+        foreach ($answer in 'parallel', 'q', '0') { $answers.Enqueue($answer) }
+        Start-M365DscAzureLabMenu
+        Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
+        $answers.Count | Should -Be 0
+    }
+
     It 'Defaults drift exercises to a non-mutating preview' {
         $answers.Enqueue('')
         Invoke-M365DscAzureLabOperation -Id drift

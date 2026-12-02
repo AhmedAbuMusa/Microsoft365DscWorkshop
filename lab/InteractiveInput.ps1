@@ -65,6 +65,30 @@ function Read-M365DscValidatedInput
     }
 }
 
+function Read-M365DscPipelineBranch
+{
+    param([string]$Branch)
+
+    $parameters = @{
+        Prompt = 'Pipeline branch'
+        Rules = 'Enter the existing Azure DevOps branch short name, for example main or feature/lab. No branch is selected automatically.'
+        Validate = {
+            param($Value)
+            if ($Value.StartsWith('refs/'))
+            {
+                return 'Enter a short branch name without refs/heads/.'
+            }
+            & git check-ref-format --branch $Value 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0)
+            {
+                'Enter a valid Git branch name, for example main or feature/lab.'
+            }
+        }
+    }
+    if ($Branch) { $parameters.InitialValue = $Branch }
+    Read-M365DscValidatedInput @parameters
+}
+
 function Get-M365DscBuildAgentPasswordValidationError
 {
     param([Parameter(Mandatory)][securestring]$Password)

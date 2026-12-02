@@ -46,6 +46,9 @@ applications are not migrated or removed by selecting KDBX.
 - `pipelines/credentialInitTemplate.yml` and
   `pipelines/scripts/PipelineCredentials.psm1`: shared worker credential initialization;
   these never open the operator database.
+- `pipelines/scripts/WorkloadKeyVault.psm1` and `DscRuntime.psm1`: workload-owned
+  Key Vault consumption and DSC runtime behavior. Workload tasks do not import lab
+  provisioning helpers. See [component contracts and legacy compatibility](Architecture.md).
 
 Shared VM, agent installation, repository import, and lifecycle scripts call
 the neutral router. They do not duplicate the storage implementations.

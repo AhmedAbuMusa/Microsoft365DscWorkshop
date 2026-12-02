@@ -59,6 +59,13 @@ Both modes import the configured GitHub repository into Azure DevOps and clone i
 
 ### Repository ownership
 
+See [provisioning/workload architecture and contract v1](Architecture.md) for the
+configuration interface and legacy-repository compatibility. Existing file paths
+and the configured upstream repository URL remain supported. An imported repository
+without `M365Dsc.Workload.json` uses the legacy flat-layout adapter; one declaring
+v1 owns its runtime assets and can place its workload at the root or in a nested
+component directory.
+
 | Content or operation | Authoritative checkout |
 | --- | --- |
 | Bootstrap, preparation, tenant applications, connection tests, VM creation, and agent installation | Development checkout from which `lab/Start Azure Lab.ps1` was launched. |
@@ -70,7 +77,7 @@ Both modes import the configured GitHub repository into Azure DevOps and clone i
 
 The bootstrap does not execute build or provisioning scripts from the imported checkout, copy provisioning dependencies into it, or require identical dependency manifests between the repositories. Pipelines restore their own dependencies on the agents. The imported repository may contain provisioning scripts, but they are not used by the bootstrap. Its selected backend's pipeline entry points must exist.
 
-The development checkout's non-secret project/environment YAML is copied into the pipeline checkout on every run and synchronized to the hosted branch after registration. Edit provisioning settings in development, not in imported copies. `Azure.yml` contains only `AzTenantName`, `HasSharePointOnline`, `HasExchangeOnline`, and `Identities` entries containing only `Name`. KDBX supplies credentials and discovered identifiers in memory; identifiers are never written back into public YAML. Legacy YAML identifiers migrate into encrypted KDBX records on initialization; conflicting identifiers stop explicitly. Shared workers combine public YAML with authorized, environment-scoped identifier variables, without published metadata JSON or database access.
+The development checkout's non-secret project/environment configuration is synchronized into the pipeline checkout on every run and to the hosted branch after registration. Legacy repositories retain their existing YAML copy behavior. Contract v1 repositories receive only `ProjectName` in their workload `ProjectSettings.yml`, plus the name-only tenant manifest; operator paths and settings are not transferred. Edit provisioning settings in development, not in imported copies. `Azure.yml` contains only `AzTenantName`, `HasSharePointOnline`, `HasExchangeOnline`, and `Identities` entries containing only `Name`. KDBX supplies credentials and discovered identifiers in memory; identifiers are never written back into public YAML. Legacy YAML identifiers migrate into encrypted KDBX records on initialization; conflicting identifiers stop explicitly. Shared workers combine public YAML with authorized, environment-scoped identifier variables, without published metadata JSON or database access.
 
 Existing KDBX definitions migrate to normal pipeline paths without recreating the project or pipeline IDs. Phase 11 includes Azure DevOps YAML previews after secret delivery; a successful definition-creation response alone is no longer sufficient. Previews compile the selected branch without queuing deployment runs. Resume without `-Restart` to retain completed tenant, VM, and agent work.
 

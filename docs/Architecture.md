@@ -1,0 +1,123 @@
+# Provisioning and workload boundaries
+
+The repository has two logical components, connected by a versioned configuration
+contract rather than a shared implementation folder:
+
+| Component | Owned content | Responsibility |
+| --- | --- | --- |
+| Provisioning and management | `lab/`, the root management launcher, operator project/environment settings | Prepare machines, credentials, tenant applications, Azure DevOps resources, and workers; manage their lifecycle. |
+| DSC workloads | `pipelines/`, `.build/`, `source/` DSC configuration, `export/`, workload build and dependency manifests | Build, export, compare, test, and apply desired tenant configuration. |
+
+Existing file locations and entry points are retained. The architecture boundary
+does not depend on first moving files into new folders. In particular, operator
+settings remain at `source/Global/ProjectSettings.yml`; the workload receives a
+separate, restricted projection, not ownership of the operator settings.
+
+Workload tasks consume workload-owned runtime modules under `pipelines/scripts/`.
+`WorkloadKeyVault.psm1` consumes Key Vault credentials and metadata;
+`PipelineCredentials.psm1` consumes native Azure DevOps credentials and legacy
+metadata; `DscRuntime.psm1` owns DSC status and LCM runtime operations.
+They do not load operator provisioning helpers. Provisioning does not execute
+scripts from the imported workload checkout. Each workload restores the versions
+in its own `RequiredModules.psd1`; dependency versions are not compared to those
+used by the provisioning checkout.
+
+The operator-side `lab/Secrets/Kdbx/PipelinePublisher.psm1` publishes authorized
+credentials without importing a workload module or consuming worker credential
+environment overrides. The old `PipelineSecrets.psm1` import remains as a legacy
+compatibility facade for callers that previously used publishing and worker APIs
+together; current provisioning and workload entry points use their own APIs directly.
+
+## Contract v1
+
+A workload repository opts in by committing `M365Dsc.Workload.json` at its Git root:
+
+```json
+{
+  "contractVersion": 1,
+  "workloadRoot": ".",
+  "credentialDelivery": ["KeyVault", "AzureDevOps"]
+}
+```
+
+- `contractVersion` is the integer `1`. Unknown versions, unknown properties,
+  malformed JSON, and empty manifests fail explicitly; they do not enable legacy mode.
+- `workloadRoot` is `.` for a workload-only repository or the repository-relative
+  component directory, for example `workloads`. Nested paths use forward slashes.
+  Absolute paths, traversal, and workload-root symlinks/junctions are rejected.
+- `credentialDelivery` is a nonempty array of supported delivery modes:
+  `KeyVault`, `AzureDevOps`, or both. KDBX operator storage uses `AzureDevOps`
+  delivery, never direct worker access to the database.
+
+Paths inside the component retain their normal shape: `pipelines/build.yml`,
+`build.ps1`, `build.yaml`, `RequiredModules.psd1`, and `source/Datum.yml`.
+Provisioning prefixes Azure DevOps YAML definition paths and synchronized public
+configuration paths with `workloadRoot`. For a nested component, its own YAML must
+set task working directories and script paths appropriately for that component;
+provisioning does not rewrite workload task implementations or their internal paths.
+
+The six standard entry points are `build`, `export`, `push`, `reapply`, `test`,
+and `deltaReport`; Key Vault deployments also use
+`pipelines/Troubleshooting/winrmDiagnostics.yml`.
+Workloads own their templates, credential initialization, and runtime modules.
+Provisioning validates required inputs, configures entry-point environment/pool
+defaults and credential-delivery variables, and creates/wires Azure DevOps pipeline
+definitions. It does not replace runtime assets or inject steps into templates
+when the workload declares a contract.
+
+Public configuration transferred into the workload is:
+
+| File relative to the workload root | Contract v1 contents |
+| --- | --- |
+| `source/Global/ProjectSettings.yml` | `ProjectName` only. |
+| `source/Global/Azure.yml` | Environment aliases with `AzTenantName`, Boolean workload flags, and identity names only. |
+
+The contract does not transfer PATs, worker passwords, operator database paths,
+local checkout paths, Git identity, or infrastructure settings. Pipeline credentials
+and discovered identifiers use the existing authorized Key Vault or Secure
+Files/variable-group channels. No operator database is published.
+
+Configured entry points receive `M365DSC_WORKLOAD_CONTRACT_VERSION: '1'`.
+An absent version remains compatible with existing pipelines; an unsupported
+version is rejected by the workload runtime checks.
+Full bootstrap retains the historical stage/checkpoint names, but contract-aware
+workloads perform their build initialization in their own pipelines, not in the
+development provisioning process.
+
+## Legacy repositories remain supported
+
+When `M365Dsc.Workload.json` is absent, provisioning uses the existing flat layout
+and compatibility adapter. No manifest or folder restructuring is required in
+repositories such as
+[AhmedMahmoudMS/Microsoft365DscWorkshop](https://github.com/AhmedMahmoudMS/Microsoft365DscWorkshop).
+The configured upstream repository URL is not changed.
+
+The legacy adapter preserves the existing public settings copy, pipeline YAML
+adaptation, credential-runtime asset publication, and normal pipeline paths.
+It does not copy an operator database, provision from the imported checkout,
+or require matching provisioning/workload dependency manifests.
+This compatibility path is intentionally distinct from the contract-aware path:
+the latter never repairs a missing runtime asset by copying provisioning-owned code.
+
+To opt a legacy workload into v1, first supply its workload-owned runtime files,
+templates, and supported parameter interfaces, then add the manifest. A missing
+or incompatible input stops setup with an actionable error. Existing pipeline
+IDs are reused when repository and expected YAML paths still match; a manifest
+does not authorize redirecting unrelated pipelines.
+
+## Operating and evolving the boundary
+
+- Keep desired tenant state in the workload component and platform lifecycle
+  state/checkpoints in provisioning.
+- Review changes to contract fields and credential/resource naming as interface
+  changes. Incompatible changes require a new contract version and explicit support.
+- Test workload-only checkouts without `lab/`, as well as legacy flat and nested
+  layouts. Service YAML previews remain the authoritative compilation check.
+- Upgrade runtime dependencies in the workload, not by automatically taking helper
+  changes from a provisioning checkout.
+- Introduce a version-pinned package only if both components demonstrably need a
+  small stable executable API. There is no shared-helper package or package feed
+  prerequisite today.
+- Rolling back source code does not undo tenant changes, revoke credentials, or
+  restore deleted infrastructure. Retain the existing explicit confirmations,
+  bootstrap checkpoints, and exercise-specific recovery procedures.

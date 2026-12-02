@@ -4,7 +4,7 @@ Describe 'KDBX pipeline publisher script environment selection' {
         $publisherScript = "$PSScriptRoot\..\..\lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1"
     }
     BeforeEach {
-        Mock Import-Module {} -ParameterFilter { $Name -like '*Store.psm1' -or $Name -like '*PipelineSecrets.psm1' }
+        Mock Import-Module {} -ParameterFilter { $Name -like '*Store.psm1' -or $Name -like '*PipelinePublisher.psm1' }
         Mock Publish-M365DscKdbxPipelineSecrets {}
         $datum = @{ Global = @{ Azure = @{ Environments = @{} } } }
     }
@@ -362,12 +362,12 @@ Describe 'Explicit Kdbx native pipeline delivery' {
                     Azure = @{ Environments = $script:metadata.environments }
                 }
             }
-            Mock Get-M365DscKdbxProjectSettings -ModuleName PipelineSecrets { $Datum }
-            Mock Update-M365DscDatumFromKdbx -ModuleName PipelineSecrets { $Datum }
-            Mock Get-M365DscStoredCertificate -ModuleName PipelineSecrets {
+            Mock Get-M365DscKdbxProjectSettings -ModuleName PipelinePublisher { $Datum }
+            Mock Update-M365DscDatumFromKdbx -ModuleName PipelinePublisher { $Datum }
+            Mock Get-M365DscStoredCertificate -ModuleName PipelinePublisher {
                 @{ Pfx = $script:pfxBytes; Password = ConvertTo-SecureString 'test-pfx-password' -AsPlainText -Force; Thumbprint = $script:testCertificate.Thumbprint }
             }
-            Mock Invoke-RestMethod -ModuleName PipelineSecrets {
+            Mock Invoke-RestMethod -ModuleName PipelinePublisher {
                 param($Uri, $Method, $Headers, $Body, $InFile, $ContentType)
                 $script:requests += @{ Uri = $Uri; Method = $Method; Body = $Body }
                 if ($Uri -like '*_apis/projects/*') { return @{ id = 'project-id' } }
@@ -401,6 +401,44 @@ Describe 'Explicit Kdbx native pipeline delivery' {
                 }
                 throw "Unexpected URI '$Uri'"
             }
+        }
+
+        It 'Uses operator metadata rather than inheriting worker credential environment overrides' {
+            $previous = $env:M365DSC_DEV_TENANT_ID
+            try
+            {
+                $env:M365DSC_DEV_TENANT_ID = 'not-an-operator-tenant'
+                $result = Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev
+                $result.PipelineIds | Should -Be @(7, 8)
+                $script:uploads | Should -HaveCount 1
+            }
+            finally
+            {
+                $env:M365DSC_DEV_TENANT_ID = $previous
+            }
+        }
+
+        It 'Authorizes only the declared nested workload pipeline paths' {
+            $checkout = Join-Path $TestDrive 'contract-pipeline-checkout'
+            New-Item -ItemType Directory -Path "$checkout\workloads" -Force | Out-Null
+            @{
+                contractVersion = 1
+                workloadRoot = 'workloads'
+                credentialDelivery = @('AzureDevOps')
+            } | ConvertTo-Json | Set-Content -LiteralPath "$checkout\M365Dsc.Workload.json"
+            $script:publisherDatum.Global.ProjectSettings.LocalPath = $checkout
+
+            { Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev } |
+                Should -Throw '*expected shared entry point*workloads/pipelines/build.yml*'
+            $script:uploads | Should -HaveCount 0
+            Mock Invoke-RestMethod -ModuleName PipelinePublisher {
+                if ($Uri -like '*definitions/7?*') { return @{ process = @{ yamlFilename = 'workloads/pipelines/build.yml' } } }
+                return @{ process = @{ yamlFilename = 'workloads/pipelines/export.yml' } }
+            } -ParameterFilter { $Uri -like '*build/definitions/7?*' -or $Uri -like '*build/definitions/8?*' }
+
+            $result = Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev
+            $result.PipelineIds | Should -Be @(7, 8)
+            $script:uploads | Should -HaveCount 1
         }
 
         It 'Publishes certificates and scoped runtime identifiers without publishing workload configuration or database credentials' {
@@ -479,13 +517,13 @@ Describe 'Explicit Kdbx native pipeline delivery' {
         }
 
         It 'Cleans the local staging directory when native upload fails' {
-            Mock Invoke-RestMethod -ModuleName PipelineSecrets { throw 'upload failed' } -ParameterFilter { $Method -eq 'Post' -and $Uri -like '*securefiles*' }
+            Mock Invoke-RestMethod -ModuleName PipelinePublisher { throw 'upload failed' } -ParameterFilter { $Method -eq 'Post' -and $Uri -like '*securefiles*' }
             { Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev -TrustedPipelineId 7 } | Should -Throw '*upload failed*'
             Get-ChildItem -Path . -Directory -Filter '.kdbx-publish-*' | Should -BeNullOrEmpty
         }
 
         It 'Renames the legacy variable group using the same resource ID and removes public metadata variables' {
-            Mock Invoke-RestMethod -ModuleName PipelineSecrets {
+            Mock Invoke-RestMethod -ModuleName PipelinePublisher {
                 @{ value = @(@{ id = 84; name = 'M365DSC-Dev-Kdbx' }) }
             } -ParameterFilter { $Uri -like '*variablegroups?groupName=M365DSC-Dev-Kdbx&*' }
             Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev | Out-Null
@@ -496,7 +534,7 @@ Describe 'Explicit Kdbx native pipeline delivery' {
         }
 
         It 'Refuses trusted names pointing to an unrelated YAML entry point' {
-            Mock Invoke-RestMethod -ModuleName PipelineSecrets {
+            Mock Invoke-RestMethod -ModuleName PipelinePublisher {
                 @{ process = @{ yamlFilename = 'pipelines/unrelated.yml' } }
             } -ParameterFilter { $Uri -like '*build/definitions/7?*' }
             { Publish-M365DscKdbxPipelineSecrets -Datum $script:publisherDatum -EnvironmentName Dev } | Should -Throw '*expected shared entry point*'

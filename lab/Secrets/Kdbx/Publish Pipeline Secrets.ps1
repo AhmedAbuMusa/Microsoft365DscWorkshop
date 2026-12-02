@@ -8,7 +8,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot\Store.psm1" -Force -ErrorAction Stop
-Import-Module "$PSScriptRoot\PipelineSecrets.psm1" -Force -ErrorAction Stop
+Import-Module "$PSScriptRoot\PipelinePublisher.psm1" -Force -ErrorAction Stop
 if (-not $Datum)
 {
     if (-not (Get-Module -Name Datum))

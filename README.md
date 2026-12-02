@@ -29,3 +29,7 @@ To get started, please refer to the [technical guide](./docs/readme.md).
 For Azure lab management, run `.\Start-Azure-Lab-Bootstrapper.ps1` from this checkout.
 The [Azure management menu guide](./docs/GettingStarted%20Azure.md#azure-lab-management-menu)
 covers setup, validation, pipelines, worker lifecycle, and cleanup operations.
+
+Provisioning and DSC workloads communicate through an optional versioned workload
+contract, while repositories with the existing flat layout remain supported.
+See [component ownership and legacy compatibility](./docs/Architecture.md).

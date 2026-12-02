@@ -1,3 +1,5 @@
+. "$PSScriptRoot\WorkloadContract.ps1"
+
 function Get-M365DscPipelineCredentialAssetPaths
 {
     @(
@@ -5,6 +7,8 @@ function Get-M365DscPipelineCredentialAssetPaths
         'pipelines\deltaReport.yml'
         'pipelines\scripts\PipelineCredentials.psm1'
         'pipelines\scripts\TestBuildRuntime.ps1'
+        'pipelines\scripts\WorkloadKeyVault.psm1'
+        'pipelines\scripts\DscRuntime.psm1'
         '.build\ConfigDataPreparation.ps1'
         '.build\Export\ExportTenantData.ps1'
         '.build\Export\DeltaReport.ps1'
@@ -15,6 +19,7 @@ function Get-M365DscPipelineCredentialAssetPaths
 function Get-M365DscPipelineCredentialAssetIssues
 {
     param([Parameter(Mandatory)][string]$SourceRoot)
+    $SourceRoot = (Get-M365DscWorkloadContract -RepositoryRoot $SourceRoot).Root
     foreach ($relativePath in Get-M365DscPipelineCredentialAssetPaths)
     {
         if (-not (Test-Path -LiteralPath (Join-Path $SourceRoot $relativePath) -PathType Leaf))
@@ -39,8 +44,17 @@ function Sync-M365DscPipelineCredentialAssets
     {
         throw 'KDBX worker artifacts must be published outside the development checkout.'
     }
+    $contract = Get-M365DscWorkloadContract -RepositoryRoot $target
+    if (-not $contract.IsLegacy)
+    {
+        $issues = @(Get-M365DscPipelineCredentialAssetIssues -SourceRoot $target)
+        if ($issues.Count) { throw ($issues -join ' ') }
+        Write-Host "[Workload contract v1] Runtime assets belong to the workload repository; no development-owned runtime files were copied."
+        return
+    }
     $issues = @(Get-M365DscPipelineCredentialAssetIssues -SourceRoot $source)
     if ($issues.Count) { throw ($issues -join ' ') }
+    $source = (Get-M365DscWorkloadContract -RepositoryRoot $source).Root
     $gitRoot = git -C $target rev-parse --show-toplevel
     if ($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath([string]$gitRoot).TrimEnd('\') -ne $target)
     {

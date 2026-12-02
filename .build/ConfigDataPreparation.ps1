@@ -15,7 +15,7 @@ task ConfigDataPreparation {
         {
             throw 'BuildEnvironment is required with M365DSC_METADATA_PATH; no Key Vault fallback is allowed.'
         }
-        Import-Module -Name (Join-Path $BuildRoot 'lab\Secrets\Kdbx\PipelineSecrets.psm1') -Force -ErrorAction Stop
+        Import-Module -Name (Join-Path $BuildRoot 'pipelines\scripts\PipelineCredentials.psm1') -Force -ErrorAction Stop
         $datum = Update-M365DscDatumFromPipelineMetadata -Datum $datum -Path $env:M365DSC_METADATA_PATH -EnvironmentName $env:BuildEnvironment
     }
     elseif ($env:M365DSC_SECRET_BACKEND -eq 'Kdbx')
@@ -64,7 +64,7 @@ task ConfigDataPreparation {
             throw "Failed to load the pinned Azure PowerShell modules. $($_.Exception.Message)"
         }
 
-        Import-Module -Name (Join-Path -Path $BuildRoot -ChildPath 'lab\AutomatedLab\AzHelpers.psm1') -Force -ErrorAction Stop
+        Import-Module -Name (Join-Path -Path $BuildRoot -ChildPath 'pipelines\scripts\WorkloadKeyVault.psm1') -Force -ErrorAction Stop
         if ($env:BuildEnvironment)
         {
             $datum = Update-M365DscDatumFromKeyVault `

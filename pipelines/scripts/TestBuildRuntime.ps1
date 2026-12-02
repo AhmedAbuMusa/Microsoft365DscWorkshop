@@ -8,6 +8,13 @@ param
 
 $ErrorActionPreference = 'Stop'
 
+# An unset version is the legacy workload contract. Reject newer contracts before
+# loading modules so an older worker cannot silently run incompatible task code.
+if ($env:M365DSC_WORKLOAD_CONTRACT_VERSION -and $env:M365DSC_WORKLOAD_CONTRACT_VERSION -cne '1')
+{
+    throw "Unsupported workload contract version '$($env:M365DSC_WORKLOAD_CONTRACT_VERSION)'. This worker supports version '1' or an unset legacy version."
+}
+
 $repositoryRoot = (Resolve-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..\..')).Path
 $requiredModulesPath = Join-Path -Path $repositoryRoot -ChildPath 'output\RequiredModules'
 $requiredModulesFile = Join-Path -Path $repositoryRoot -ChildPath 'RequiredModules.psd1'

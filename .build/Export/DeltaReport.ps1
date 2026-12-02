@@ -136,7 +136,7 @@ task NewM365DscDeltaReport {
         }
         elseif ($env:M365DSC_METADATA_PATHS -or $env:M365DSC_METADATA_PATH)
         {
-            Import-Module -Name (Join-Path $ProjectPath 'lab\Secrets\Kdbx\PipelineSecrets.psm1') -Force -ErrorAction Stop
+            Import-Module -Name (Join-Path $ProjectPath 'pipelines\scripts\PipelineCredentials.psm1') -Force -ErrorAction Stop
             $metadataPaths = if ($env:M365DSC_METADATA_PATHS)
             {
                 $paths = ConvertFrom-Json -InputObject $env:M365DSC_METADATA_PATHS -NoEnumerate -ErrorAction Stop
@@ -187,7 +187,7 @@ task NewM365DscDeltaReport {
             $requiredModuleVersions = Import-PowerShellDataFile -Path (Join-Path -Path $ProjectPath -ChildPath 'RequiredModules.psd1')
             Import-Module -Name Az.Accounts -RequiredVersion $requiredModuleVersions['Az.Accounts'] -ErrorAction Stop
             Import-Module -Name Az.KeyVault -RequiredVersion $requiredModuleVersions['Az.KeyVault'] -ErrorAction Stop
-            Import-Module -Name (Join-Path -Path $ProjectPath -ChildPath 'lab\AutomatedLab\AzHelpers.psm1') -Force -ErrorAction Stop
+            Import-Module -Name (Join-Path -Path $ProjectPath -ChildPath 'pipelines\scripts\WorkloadKeyVault.psm1') -Force -ErrorAction Stop
             $datum = New-DatumStructure -DefinitionFile (Join-Path -Path $ProjectPath -ChildPath 'source\Datum.yml')
             Update-M365DscDatumFromKeyVault `
                 -Datum $datum `

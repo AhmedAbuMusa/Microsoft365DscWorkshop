@@ -24,14 +24,12 @@ task InitLab {
         # Exception is expected
     }
 
-    Write-Host "Importing module 'AzHelpers' from path '$ProjectPath\lab\AutomatedLab\AzHelpers.psm1'." -ForegroundColor Yellow
-    Import-Module -Name $ProjectPath\lab\AutomatedLab\AzHelpers.psm1 -Force
-
-    Write-Host "Importing module 'CertHelpers' from path '$ProjectPath\lab\AutomatedLab\CertHelpers.psm1'." -ForegroundColor Yellow
-    Import-Module -Name $ProjectPath\lab\AutomatedLab\CertHelpers.psm1 -Force
-
-    Write-Host "Importing module 'M365DscHelpers' from path '$ProjectPath\lab\AutomatedLab\M365DscHelpers.psm1'." -ForegroundColor Yellow
-    Import-Module -Name $ProjectPath\lab\AutomatedLab\M365DscHelpers.psm1 -Force
+    foreach ($runtimeModule in 'WorkloadKeyVault', 'PipelineCredentials', 'DscRuntime')
+    {
+        $runtimeModulePath = Join-Path $ProjectPath "pipelines\scripts\$runtimeModule.psm1"
+        Write-Host "Importing workload module '$runtimeModule' from '$runtimeModulePath'." -ForegroundColor Yellow
+        Import-Module -Name $runtimeModulePath -Force -ErrorAction Stop
+    }
 
     if ($PSVersionTable.PSEdition -eq 'Core')
     {
@@ -41,26 +39,6 @@ task InitLab {
     else
     {
         Write-Host "The module 'MofConvert.psm1' cannot be loaded on Windows PowerShell."
-    }
-
-    if (Get-Module -Name AutomatedLab -ListAvailable)
-    {
-        Write-Host "Importing module 'AutomatedLab'..." -NoNewline -ForegroundColor Yellow
-
-        try
-        {
-            #Import-Module -Name AutomatedLab -Force -ErrorAction Stop
-        }
-        catch
-        {
-            Write-Host 'failed, retrying...' -NoNewline -ForegroundColor Yellow
-            #Import-Module -Name AutomatedLab -Force -ErrorAction Stop
-            Write-Host 'succeeded.' -ForegroundColor Yellow
-        }
-    }
-    else
-    {
-        Write-Host "Module 'AutomatedLab' is not installed, module will not be imported." -ForegroundColor Yellow
     }
 
     Write-Host ''

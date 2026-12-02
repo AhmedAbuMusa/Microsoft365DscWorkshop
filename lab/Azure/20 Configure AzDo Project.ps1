@@ -41,7 +41,7 @@ function Resolve-AzureDevOpsPipelineRepository
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged pipeline checkout changes.' }
     $changedPaths = @(git -C $resolvedPath diff --name-only HEAD)
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect pipeline checkout changes.' }
-    $configurationPaths = @('source/Global/ProjectSettings.yml', 'source/Global/Azure.yml')
+    $configurationPaths = @(Get-M365DscWorkloadConfigurationPaths -Contract (Get-M365DscWorkloadContract -RepositoryRoot $resolvedPath))
     if ($stagedPaths.Count -gt 0 -or @($changedPaths | Where-Object { $_ -notin $configurationPaths }).Count -gt 0)
     {
         throw 'The pipeline checkout has staged changes or edits outside local configuration. Commit or stash them before configuring pipelines.'
@@ -158,6 +158,12 @@ $settings = $datum.Global.ProjectSettings
 $expectedRemote = "https://dev.azure.com/$($settings.OrganizationName)/$([Uri]::EscapeDataString($settings.ProjectName))/_git/$([Uri]::EscapeDataString($settings.RepositoryName))"
 $PipelineRepositoryPath = Resolve-AzureDevOpsPipelineRepository -Path $PipelineRepositoryPath `
     -SourceRoot $sourceRepositoryRoot -ExpectedRemote $expectedRemote
+$workloadContract = Get-M365DscWorkloadContract -RepositoryRoot $PipelineRepositoryPath
+$delivery = if ($secretBackend -eq 'Kdbx') { 'AzureDevOps' } else { 'KeyVault' }
+if ($delivery -notin $workloadContract.CredentialDelivery)
+{
+    throw "Workload contract does not support credential delivery '$delivery'."
+}
 $checkoutBranch = git -C $PipelineRepositoryPath symbolic-ref --short HEAD
 if ($LASTEXITCODE -ne 0) { throw 'The pipeline checkout must be on a named branch.' }
 if ($PipelineBranch -and $checkoutBranch -cne $PipelineBranch)
@@ -165,7 +171,7 @@ if ($PipelineBranch -and $checkoutBranch -cne $PipelineBranch)
     throw "The pipeline checkout is on '$checkoutBranch', not selected branch '$PipelineBranch'."
 }
 $PipelineBranch = [string]$checkoutBranch
-if ($secretBackend -eq 'Kdbx')
+if ($secretBackend -eq 'Kdbx' -and $workloadContract.IsLegacy)
 {
     $artifactIssues = @(Get-M365DscPipelineCredentialAssetIssues -SourceRoot $sourceRepositoryRoot)
     if ($artifactIssues.Count) { throw ($artifactIssues -join ' ') }
@@ -200,20 +206,19 @@ if ($datum.Global.ProjectSettings.AgentPoolName -eq '<AgentPoolName>' -or $null 
     $datum.Global.ProjectSettings | ConvertTo-Yaml | Out-File $PSScriptRoot\..\..\source\Global\ProjectSettings.yml
 }
 
-$pipelineSettingsPath = Join-Path $PipelineRepositoryPath 'source\Global\ProjectSettings.yml'
-$null = New-Item -ItemType Directory -Path (Split-Path $pipelineSettingsPath -Parent) -Force
-Copy-Item -LiteralPath "$sourceRepositoryRoot\source\Global\ProjectSettings.yml" -Destination $pipelineSettingsPath -Force
-$settingsChanges = @(git -C $PipelineRepositoryPath diff --name-only -- source/Global/ProjectSettings.yml)
+$settingsGitPath = "$($workloadContract.Prefix)source/Global/ProjectSettings.yml"
+Sync-M365DscPipelinePublicConfiguration -SourceRoot $sourceRepositoryRoot -TargetRoot $PipelineRepositoryPath
+$settingsChanges = @(git -C $PipelineRepositoryPath diff --name-only -- $settingsGitPath)
 if ($LASTEXITCODE -ne 0) { throw 'Failed to inspect pipeline ProjectSettings.yml changes.' }
 if ($secretBackend -eq 'KeyVault' -and $settingsChanges.Count -gt 0)
 {
-    git -C $PipelineRepositoryPath add -- source/Global/ProjectSettings.yml
+    git -C $PipelineRepositoryPath add -- $settingsGitPath
     if ($LASTEXITCODE -ne 0)
     {
         throw 'Failed to stage ProjectSettings.yml.'
     }
 
-    git -C $PipelineRepositoryPath commit --only -m 'Updated Azure DevOps Organization Data' -- source/Global/ProjectSettings.yml | Out-Null
+    git -C $PipelineRepositoryPath commit --only -m 'Updated Azure DevOps Organization Data' -- $settingsGitPath | Out-Null
     if ($LASTEXITCODE -ne 0)
     {
         throw 'Failed to commit ProjectSettings.yml.'
@@ -368,12 +373,15 @@ Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRepositoryRoot -TargetRo
 $delivery = if ($secretBackend -eq 'Kdbx') { 'AzureDevOps' } else { 'KeyVault' }
 Set-M365DscPipelineConfiguration -RepositoryPath $PipelineRepositoryPath -EnvironmentName $environments `
     -PoolName $datum.Global.ProjectSettings.AgentPoolName -CredentialDelivery $delivery -TenantName $tenantNames
+$workloadContract = Get-M365DscWorkloadContract -RepositoryRoot $PipelineRepositoryPath
+$configurationPaths = @(Get-M365DscWorkloadConfigurationPaths -Contract $workloadContract)
+$pipelinePattern = '^' + [regex]::Escape($workloadContract.Prefix) + 'pipelines/(?:[^/]+/)*[^/]+\.yml$'
 $changedFiles = @(git -C $PipelineRepositoryPath diff --name-only | Where-Object {
-    $_ -match '^pipelines/(?:[^/]+/)*[^/]+\.yml$' -or $_ -in 'source/Global/Azure.yml','source/Global/ProjectSettings.yml'
+    $_ -match $pipelinePattern -or $_ -in $configurationPaths
 })
 if ($LASTEXITCODE -ne 0) { throw 'Could not inspect configured pipeline YAML.' }
 $newPublicFiles = @(git -C $PipelineRepositoryPath ls-files --others --exclude-standard -- `
-    'source/Global/Azure.yml' 'source/Global/ProjectSettings.yml')
+    $configurationPaths)
 if ($LASTEXITCODE -ne 0) { throw 'Could not inspect new public configuration files.' }
 $changedFiles = @(@($changedFiles) + $newPublicFiles | Select-Object -Unique)
 if ($changedFiles.Count)
@@ -399,8 +407,7 @@ $repo = Get-VSTeamGitRepository -Name $repositoryName -ProjectName $datum.Global
 foreach ($pipelineName in $pipelineNames)
 {
     $displayName = if ($pipelineName -eq 'winrmDiagnostics') { 'M365DSC WinRM Diagnostics' } else { "M365DSC $pipelineName" }
-    $pipelinePath = if ($pipelineName -eq 'winrmDiagnostics') { 'pipelines/Troubleshooting/winrmDiagnostics.yml' }
-    else { "pipelines/$pipelineName.yml" }
+    $pipelinePath = Get-M365DscWorkloadPipelinePath -Contract $workloadContract -Name $pipelineName
     $existingPipeline = @(Invoke-VSTeamRequest -Area pipelines -Version 7.1 -Method Get -ProjectName $datum.Global.ProjectSettings.ProjectName |
             Select-Object -ExpandProperty value | Where-Object { $_.name -eq $displayName })
     if ($existingPipeline.Count -gt 1) { throw "More than one pipeline named '$displayName' exists." }

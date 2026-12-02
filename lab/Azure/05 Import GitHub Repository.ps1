@@ -24,6 +24,7 @@ param (
 )
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\PipelineConfiguration.ps1"
 
 if ($PSVersionTable.PSVersion -lt [version]'7.6.10')
 {
@@ -498,6 +499,12 @@ function Copy-WorkshopConfiguration
         [string]$TargetRoot
     )
 
+    $contract = Get-M365DscWorkloadContract -RepositoryRoot $TargetRoot
+    if (-not $contract.IsLegacy)
+    {
+        Sync-M365DscPipelinePublicConfiguration -SourceRoot $SourceRoot -TargetRoot $TargetRoot
+        return
+    }
     foreach ($relativePath in @('source\Global\ProjectSettings.yml', 'source\Global\Azure.yml'))
     {
         $sourcePath = Join-Path -Path $SourceRoot -ChildPath $relativePath
@@ -616,7 +623,10 @@ function Sync-GitHubRepository
 
     $gitPrefix = @('-C', $RepositoryPath)
     $localBranch = Invoke-RepositoryGit -Arguments ($gitPrefix + @('symbolic-ref', '--short', 'HEAD'))
-    $configurationPaths = @('source/Global/ProjectSettings.yml', 'source/Global/Azure.yml')
+    $configurationPaths = @(Get-M365DscWorkloadConfigurationPaths -Contract (Get-M365DscWorkloadContract -RepositoryRoot $RepositoryPath))
+    Invoke-RepositoryGit -Arguments ($gitPrefix + @('fetch', '--no-tags', $RepositoryUrl, "+refs/heads/${Branch}:refs/bootstrap/github-selected")) | Out-Null
+    $incomingContract = Get-M365DscWorkloadContract -RepositoryRoot $RepositoryPath -Revision 'refs/bootstrap/github-selected'
+    $configurationPaths = @($configurationPaths + @(Get-M365DscWorkloadConfigurationPaths -Contract $incomingContract) | Select-Object -Unique)
     $stagedPaths = @(Invoke-RepositoryGit -Arguments ($gitPrefix + @('diff', '--cached', '--name-only')))
     $changedPaths = @(Invoke-RepositoryGit -Arguments ($gitPrefix + @('diff', '--name-only', 'HEAD')))
     if ($stagedPaths.Count -gt 0 -or @($changedPaths | Where-Object { $_ -notin $configurationPaths }).Count -gt 0)
@@ -624,7 +634,6 @@ function Sync-GitHubRepository
         throw 'Local checkout has staged changes or edits outside ProjectSettings.yml and Azure.yml. Commit or stash them before synchronizing.'
     }
 
-    Invoke-RepositoryGit -Arguments ($gitPrefix + @('fetch', '--no-tags', $RepositoryUrl, "+refs/heads/${Branch}:refs/bootstrap/github-selected")) | Out-Null
     $sourceCommit = Invoke-RepositoryGit -Arguments ($gitPrefix + @('rev-parse', 'refs/bootstrap/github-selected'))
     $configurationBackups = @{}
     try

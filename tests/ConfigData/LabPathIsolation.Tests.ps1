@@ -1884,8 +1884,18 @@ Describe 'Pipeline checkout mutation isolation' {
         $developmentAzurePath = Join-Path $sourceRoot 'lab\Azure'
         $configurationPath = Join-Path $sourceRoot 'source\Global'
         New-Item -ItemType Directory -Path $developmentAzurePath, $configurationPath -Force | Out-Null
-        "Environments:`n  Dev: {}`n  Test: {}" |
-            Set-Content -LiteralPath (Join-Path $configurationPath 'Azure.yml')
+        @{
+            Environments = @{
+                Dev = @{
+                    AzTenantName = 'dev.example.com'; HasExchangeOnline = $false; HasSharePointOnline = $false
+                    Identities = @(@{ Name = 'M365DscExportApplication' })
+                }
+                Test = @{
+                    AzTenantName = 'test.example.com'; HasExchangeOnline = $false; HasSharePointOnline = $false
+                    Identities = @(@{ Name = 'M365DscExportApplication' })
+                }
+            }
+        } | ConvertTo-Yaml | Set-Content -LiteralPath (Join-Path $configurationPath 'Azure.yml')
         "ProjectName: Workshop`nPersonalAccessToken: <StoredInKdbx>`nBuildAgents:`n  Password: <StoredInKdbx>" |
             Set-Content -LiteralPath (Join-Path $configurationPath 'ProjectSettings.yml')
         $yaml = @'

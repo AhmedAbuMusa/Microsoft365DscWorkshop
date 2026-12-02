@@ -23,7 +23,7 @@ task ExportTenantData {
         {
             throw 'Kdbx export requires BuildEnvironment, M365DSC_EXPORT_PFX_PATH and M365DSC_EXPORT_PFX_PASSWORD; no Key Vault fallback is allowed.'
         }
-        Import-Module -Name (Join-Path $ProjectPath 'lab\Secrets\Kdbx\PipelineSecrets.psm1') -Force -ErrorAction Stop
+        Import-Module -Name (Join-Path $ProjectPath 'pipelines\scripts\PipelineCredentials.psm1') -Force -ErrorAction Stop
         $datum = Update-M365DscDatumFromPipelineMetadata -Datum $datum -Path $env:M365DSC_METADATA_PATH -EnvironmentName $env:BuildEnvironment
         $exportIdentity = @($datum.Global.Azure.Environments[$env:BuildEnvironment].Identities |
             Where-Object Name -EQ 'M365DscExportApplication')[0]
@@ -37,7 +37,7 @@ task ExportTenantData {
     }
     else
     {
-        Import-Module -Name (Join-Path -Path $ProjectPath -ChildPath 'lab\AutomatedLab\AzHelpers.psm1') -Force -ErrorAction Stop
+        Import-Module -Name (Join-Path -Path $ProjectPath -ChildPath 'pipelines\scripts\WorkloadKeyVault.psm1') -Force -ErrorAction Stop
         $selectedEnvironmentNames = if ($env:BuildEnvironment)
         {
             @([string]$env:BuildEnvironment)

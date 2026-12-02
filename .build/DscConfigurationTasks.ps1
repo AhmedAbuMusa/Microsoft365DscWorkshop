@@ -1,4 +1,4 @@
-Import-Module -Name $ProjectPath\Lab\AutomatedLab\M365DscHelpers.psm1
+Import-Module -Name (Join-Path $ProjectPath 'pipelines\scripts\DscRuntime.psm1') -ErrorAction Stop
 
 task StartDscConfiguration {
 

@@ -41,6 +41,7 @@ param
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\InteractiveInput.ps1"
 . "$PSScriptRoot\Azure\PipelineCredentials.ps1"
+. "$PSScriptRoot\Azure\PipelineConfiguration.ps1"
 $script:BootstrapPhase = 0
 $script:BootstrapPhaseCount = 13
 $previousSecretBackend = $env:M365DSC_SECRET_BACKEND
@@ -1082,19 +1083,26 @@ function Get-PipelineRepositoryIssues
         [Parameter(Mandatory)][ValidateSet('KeyVault', 'Kdbx')][string]$Backend,
         [string]$SourceRoot = $repositoryRoot
     )
-    Get-M365DscPipelineCredentialAssetIssues -SourceRoot $SourceRoot
+    $contract = Get-M365DscWorkloadContract -RepositoryRoot $RepositoryPath
+    $delivery = if ($Backend -eq 'Kdbx') { 'AzureDevOps' } else { 'KeyVault' }
+    if ($delivery -notin $contract.CredentialDelivery)
+    {
+        "Workload contract does not support credential delivery '$delivery'."
+    }
+    if ($contract.IsLegacy) { Get-M365DscPipelineCredentialAssetIssues -SourceRoot $SourceRoot }
+    else { Get-M365DscPipelineCredentialAssetIssues -SourceRoot $RepositoryPath }
     $paths = @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') |
         ForEach-Object { "pipelines\$_.yml" }
     $paths += 'build.ps1', 'build.yaml', 'RequiredModules.psd1', 'source\Datum.yml'
     if ($Backend -eq 'KeyVault') { $paths += 'pipelines\Troubleshooting\winrmDiagnostics.yml' }
     foreach ($relativePath in $paths)
     {
-        if ($relativePath -eq 'pipelines\deltaReport.yml' -and
+        if ($contract.IsLegacy -and $relativePath -eq 'pipelines\deltaReport.yml' -and
             (Test-Path -LiteralPath (Join-Path $SourceRoot $relativePath) -PathType Leaf))
         {
             continue
         }
-        if (-not (Test-Path -LiteralPath (Join-Path $RepositoryPath $relativePath) -PathType Leaf))
+        if (-not (Test-Path -LiteralPath (Join-Path $contract.Root $relativePath) -PathType Leaf))
         {
             "Required pipeline input '$relativePath' is missing from '$RepositoryPath'."
         }
@@ -1107,6 +1115,12 @@ function Sync-PipelineRepositoryConfiguration
         [Parameter(Mandatory)][string]$SourceRoot,
         [Parameter(Mandatory)][string]$TargetRoot
     )
+    $contract = Get-M365DscWorkloadContract -RepositoryRoot $TargetRoot
+    if (-not $contract.IsLegacy)
+    {
+        Sync-M365DscPipelinePublicConfiguration -SourceRoot $SourceRoot -TargetRoot $TargetRoot
+        return
+    }
     foreach ($relativePath in @('source\Global\ProjectSettings.yml', 'source\Global\Azure.yml'))
     {
         $targetPath = Join-Path $TargetRoot $relativePath
@@ -1540,15 +1554,22 @@ try
                 }
             }
 
-                $artifactPaths = @(Get-M365DscPipelineCredentialAssetPaths) + @(
+                $pipelineContract = Get-M365DscWorkloadContract -RepositoryRoot $resolvedLocalPath
+                $artifactPaths = @(
+                    if ($pipelineContract.IsLegacy) { Get-M365DscPipelineCredentialAssetPaths }
+                    'lab\Azure\WorkloadContract.ps1',
                     'lab\Azure\PipelineCredentials.ps1', 'lab\Azure\PipelineConfiguration.ps1',
                     'lab\Azure\20 Configure AzDo Project.ps1', 'lab\Azure\21 Test Pipeline YAML.ps1',
-                    'lab\Secrets\Kdbx\PipelineSecrets.psm1'
+                    'lab\Secrets\Kdbx\PipelinePublisher.psm1'
                 )
         $artifactHashes = foreach ($relativePath in $artifactPaths)
         {
             $hash = (Get-FileHash -LiteralPath (Join-Path $repositoryRoot $relativePath) -Algorithm SHA256 -ErrorAction Stop).Hash
             "$relativePath`:$hash"
+        }
+        if (-not $pipelineContract.IsLegacy)
+        {
+            $artifactHashes += 'workload-contract:' + (Get-FileHash -LiteralPath (Join-Path $resolvedLocalPath 'M365Dsc.Workload.json') -Algorithm SHA256 -ErrorAction Stop).Hash
         }
         $artifactRevision = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
                 [Text.Encoding]::UTF8.GetBytes($artifactHashes -join "`n")
@@ -1577,6 +1598,11 @@ try
         Invoke-BootstrapStage -Index 8 -Name 'initialize-target-build' `
             -Description 'Initialize the development Azure build' `
             -Action {
+                if (-not (Get-M365DscWorkloadContract -RepositoryRoot $resolvedLocalPath).IsLegacy)
+                {
+                    Write-Host 'Workload contract v1: build initialization belongs to the workload pipelines; no development workload build was executed.'
+                    return
+                }
                 $sourceBuildScript = Join-Path -Path $repositoryRoot -ChildPath 'build.ps1'
                 Write-Host "Running file: '$sourceBuildScript' -Tasks azureinit in a clean PowerShell process."
                 Invoke-BootstrapChildScript -Path $sourceBuildScript -Arguments @{ Tasks = 'azureinit' }

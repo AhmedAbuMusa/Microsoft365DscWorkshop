@@ -1,3 +1,5 @@
+. "$PSScriptRoot\WorkloadContract.ps1"
+
 function Sync-M365DscPipelinePublicConfiguration
 {
     [CmdletBinding()]
@@ -35,6 +37,29 @@ function Sync-M365DscPipelinePublicConfiguration
                 throw 'Public Azure.yml identities must contain only Name, not application IDs, secrets or certificate thumbprints.'
             }
         }
+    }
+    $contract = Get-M365DscWorkloadContract -RepositoryRoot $TargetRoot
+    if (-not $contract.IsLegacy)
+    {
+        if ([string]::IsNullOrWhiteSpace([string]$settings.ProjectName) -or [string]$settings.ProjectName -match '^<.+>$')
+        {
+            throw 'A configured ProjectName is required for workload contract v1.'
+        }
+        foreach ($relativePath in 'source', 'source\Global', 'source\Global\ProjectSettings.yml', 'source\Global\Azure.yml')
+        {
+            $destination = Join-Path $contract.Root $relativePath
+            if ((Test-Path -LiteralPath $destination) -and
+                ((Get-Item -LiteralPath $destination -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint))
+            {
+                throw "Workload configuration destination '$destination' cannot traverse symbolic links or junctions."
+            }
+        }
+        $globalPath = Join-Path $contract.Root 'source\Global'
+        New-Item -ItemType Directory -Path $globalPath -Force -ErrorAction Stop | Out-Null
+        @{ ProjectName = [string]$settings.ProjectName } | ConvertTo-Yaml |
+            Set-Content -LiteralPath (Join-Path $globalPath 'ProjectSettings.yml') -Encoding utf8 -ErrorAction Stop
+        Copy-Item -LiteralPath $azurePath -Destination (Join-Path $globalPath 'Azure.yml') -Force -ErrorAction Stop
+        return
     }
     foreach ($relativePath in 'source\Global\ProjectSettings.yml', 'source\Global\Azure.yml')
     {
@@ -193,6 +218,12 @@ function Set-M365DscPipelineConfiguration
         [string[]]$TenantName
     )
 
+    $contract = Get-M365DscWorkloadContract -RepositoryRoot $RepositoryPath
+    if ($CredentialDelivery -notin $contract.CredentialDelivery)
+    {
+        throw "Workload contract does not support credential delivery '$CredentialDelivery'."
+    }
+    $RepositoryPath = $contract.Root
     if (-not $EnvironmentName.Count -or @($EnvironmentName | Where-Object { $_ -notmatch '^[A-Za-z][A-Za-z0-9_]*$' }).Count)
     {
         throw 'Configure at least one valid environment alias in Azure.yml before configuring pipelines.'
@@ -216,6 +247,7 @@ function Set-M365DscPipelineConfiguration
         }
         if ($yaml.variables -isnot [System.Collections.IDictionary]) { throw "Pipeline '$path' must declare named variables as a mapping." }
         $yaml.variables['M365DSC_CREDENTIAL_DELIVERY'] = $CredentialDelivery
+        if (-not $contract.IsLegacy) { $yaml.variables['M365DSC_WORKLOAD_CONTRACT_VERSION'] = '1' }
         $parameters = [System.Collections.Generic.List[object]]::new()
         $defaults = @()
         foreach ($parameter in @($yaml.parameters))
@@ -252,7 +284,7 @@ function Set-M365DscPipelineConfiguration
             if (-not $stage.template -or $stage.template -match 'environmentMatrixTemplate\.yml$') { continue }
             $templatePath = Join-Path (Split-Path $path -Parent) $stage.template
             if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) { throw "Pipeline stage template '$templatePath' is missing." }
-            [void]$templates.Add($templatePath)
+            if ($contract.IsLegacy) { [void]$templates.Add($templatePath) }
             if (-not $stage.parameters) { $stage.parameters = [ordered]@{} }
             if ($stage.parameters.Contains('buildEnvironments')) { $stage.parameters.buildEnvironments = $configured }
             $stage.parameters['environments'] = '${{ parameters.environments }}'

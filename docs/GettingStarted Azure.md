@@ -27,20 +27,21 @@ Use an elevated PowerShell 7.6.10 or later terminal for **bootstrap** or **prep*
     Format-List Id, Category, Description, DependsOn, DependsOnAny, PrerequisiteNotes, FollowUp
 ```
 
-The menu includes the full bootstrap, standalone KDBX initialization, and every numbered operation in `lab/Azure`: machine preparation, project Key Vault credentials, repository import, application registration, connection tests, Azure DevOps configuration, YAML previews, VM creation, agent setup, pipeline execution/cancellation/requeue, drift exercises, and worker start/stop/removal. Helper libraries are intentionally not executable menu entries. The app-registration operation is `10 Setup App Registrations.ps1`. The adjacent credential-storage options are:
+The menu includes 22 operations: the full bootstrap, a read-only **status** report, standalone KDBX initialization, and every numbered operation in `lab/Azure`: machine preparation, project Key Vault credentials, repository import, application registration, connection tests, Azure DevOps configuration, YAML previews, VM creation, agent setup, pipeline execution/cancellation/requeue, drift exercises, and worker start/stop/removal. Helper libraries are intentionally not executable menu entries. The app-registration operation is `10 Setup App Registrations.ps1`. The adjacent credential-storage options are:
 
 - **credentials**: `04 Setup Project Settings Key Vault.ps1`, for the KeyVault backend only.
 - **kdbx-credentials**: `lab/Azure/04 Setup Project Settings KDBX.ps1`, to create or unlock the operator database and initialize project credentials without Key Vault access. It reuses the configured database path (or the initializer's default), with passphrase and credential prompts inside the isolated child.
 
 The KDBX initializer saves the database path but does not switch the selected secret backend. Use the full bootstrap to select and persist the backend used by subsequent operations. Unlocking the database in this operation does not leave it unlocked in later child processes.
 
-- Each operation line ends with the called script's filename in brackets. Select a displayed number or operation ID. `0`, `q`, `quit`, or `exit` leaves the menu. Invalid entries offer Retry/Cancel. Cancelling an operation's input returns to the menu.
+- The main menu is a compact, aligned overview: number, operation ID, status badge, and short label. Blank lines and headings separate setup, workers, pipelines, optional drift exercises, and shutdown. Detailed descriptions and script paths no longer repeat on every redraw.
+- Select a displayed number or operation ID to run it. Use **details &lt;number/ID&gt;** (for example `details create` or `details 11`) to inspect an operation without running it. Details pause until Enter; cancelling the pause returns to the menu. **help** (or `?`) shows commands, the color legend, and safety notes. `0`, `q`, `quit`, or `exit` leaves the menu. Invalid entries offer Retry/Cancel.
 - The order follows the standalone workflow: preparation, backend credentials, repository/app setup and validation, worker creation/start/agent setup, pipeline execution and recovery, drift previews and exercises, then shutdown and removal. Full **bootstrap** remains the first shortcut for complete setup. Use operation IDs for stable selections; displayed numbers can change.
-- Every operation has a **Depends on** line listing direct prerequisites by operation ID; those operations' own prerequisites also apply. `+` means all listed prerequisites; `OR` means the credential initializer for the selected backend, not both. Notes identify conditional steps such as starting stopped workers, deploying the Test baseline before applying drift, and needing a canceled run before requeue. A completed bootstrap can satisfy setup prerequisites. These are guidance, not live readiness checks: selecting an operation does not automatically run its dependencies.
-- Every operation also has a yellow **Follow-up** line describing the remaining operations needed to finish setup, recover from changes, or return to service. The guidance is repeated after successful execution. `->` means then; `OR` means choose an alternative, not run both. Skip unchanged completed setup stages; initial setup is most safely handled by **bootstrap**. These plans do not inspect live readiness or automatically execute additional operations.
+- Every operation's **details** include a **Depends on** field listing direct prerequisites by operation ID; those operations' own prerequisites also apply. `+` means all listed prerequisites; `OR` means the credential initializer for the selected backend, not both. Notes identify conditional steps such as starting stopped workers, deploying the Test baseline before applying drift, and needing a canceled run before requeue. A completed bootstrap can satisfy setup prerequisites. These are guidance, not live readiness checks: selecting an operation does not automatically run its dependencies.
+- Details also show a yellow **Follow-up** field describing the remaining operations needed to finish setup, recover from changes, or return to service. For runnable scripts, details appear before input/confirmation, and the follow-up is repeated after successful execution. Long explanations wrap with aligned indentation. `->` means then; `OR` means choose an alternative, not run both. Skip unchanged completed setup stages; initial setup is most safely handled by **bootstrap**. These plans do not inspect live readiness or automatically execute additional operations.
 - **Stable provisioning** here means working tenant application connections, delivered pipeline credentials, compiled pipeline YAML, and configured/running workers whose expected agents are Online with the correct environment capabilities. This does not require deploying DSC configuration or running every pipeline. Intentionally stopped/decommissioned workers are valid lifecycle end states, but are not pipeline-ready. Drift previews need no recovery; applied drift requires the same exercise's restore mode and rollback file, followed by verification.
-- Color legend (also displayed in the menu): **Cyan** = setup/provisioning; **Green** = read-only validation/previews; **Magenta** = pipeline execution/tenant-changing exercises; **Yellow** = follow-up guidance, worker power changes, and pipeline interruption; **Red** = destructive cleanup; **DarkGray** = dependency guidance. Colors identify operation type or guidance, never completion or readiness. Labels and notes remain readable without color; existing change confirmations still apply.
-- Operations run **one at a time**, in new profile-free PowerShell processes, with interactive secret-store and authentication prompts. No terminal restart is needed before or afterward. Parent-session modules, location, and variables remain unchanged; in-memory credentials are not transferred.
+- Colors now primarily describe **status**, matching the badges: **Green** = Complete; **Cyan** = Ready; **Yellow** = Blocked/Cancelled/Interrupted (review details); **Red** = Failed or destructive cleanup; **Magenta** = Running; **DarkGray** = Unknown/Not applicable. Removal remains explicitly labeled destructive and red regardless of its status. The full legend is available through **help**, rather than repeated above every menu. Details use yellow follow-up guidance and gray dependency/script information. Text labels remain readable without relying on color; existing change confirmations still apply.
+- Operations run **one at a time**, in new profile-free PowerShell processes, with interactive secret-store and authentication prompts. The read-only **status** operation instead runs locally in the menu process and needs no restored dependencies or sign-in. No terminal restart is needed before or afterward. Child operations do not transfer in-memory credentials back to the parent.
 - Execution uses only the explicit catalog of scripts in this development checkout, never arbitrary command text or scripts from the imported pipeline checkout. Child working directories and restored dependency search paths are set to this checkout.
 - Environment-aware operations accept comma-separated environment names. Enter selects all configured environments except for YAML previews, which require explicit environments and a pipeline branch. Pipeline operations accept selected pipeline names; their existing defaults and branch behavior remain unchanged.
 - Operations that change state display their impact and require `RUN`; worker removal requires `REMOVE WORKERS`. Enter defaults to cancellation. Existing script confirmations remain in place. Drift exercises default to `WhatIf` previews and also offer explicit apply/restore modes with rollback-file selection.
@@ -48,6 +49,112 @@ The KDBX initializer saves the database path but does not switch the selected se
 - Preparation and full bootstrap can restore/install their own prerequisites. Other operations require restored dependencies and their normal prerequisite stages. The launcher does not automatically provision missing resources. Standalone operations use the saved secret backend. Advanced script-specific options (for example credential rotation, bootstrap `-Restart`, or pipeline timeouts) remain available by invoking the underlying scripts directly.
 
 The full bootstrap retains its existing private logs. The menu does not create transcripts or persist entered credentials.
+
+### Bootstrap status and readiness
+
+Every operation has a status badge, refreshed whenever the menu is redrawn.
+Choose **status** to report all operations using this checkout's current deployment
+checkpoint automatically. Normal use never lists historical hash-named files.
+The report never provisions, retries, restores dependencies, authenticates, or
+unlocks KDBX. One-time legacy adoption saves a local selection binding; ordinary
+status reads do not modify checkpoints or bindings.
+
+Row and status-detail colors follow this legend (destructive removal is always red):
+
+| Badge | Color | Meaning |
+| --- | --- | --- |
+| Complete | Green | The mapped bootstrap phase has a saved completion marker. |
+| Ready | Cyan | No unmet **recorded** standalone prerequisites; runtime requirements in the dependency notes still apply. |
+| Blocked | Yellow | Named prerequisites lack completion records. |
+| Failed | Red | An explicit bootstrap failure was saved; inspect its log before retrying. |
+| Running | Magenta | The recorded bootstrap PID and process start time still match. |
+| Interrupted | Yellow | The recorded bootstrap process ended without a final outcome. Review possible partial changes before retrying. |
+| Cancelled | Yellow | An explicit operator cancellation, not failure. |
+| Unknown | DarkGray | Checkpoint/deployment selection or the recorded outcome cannot be established. |
+| Not applicable | DarkGray | Credential initializer for the other backend. |
+
+These are **checkpoint evidence, not live resource health checks**. Complete does
+not prove that workers are still running, agents are Online, credentials remain
+valid, or resources still exist after standalone stop/removal or external changes.
+Ready does not verify elevation, authentication, installed tools, active/canceled
+pipeline runs, or a deployed drift baseline. Do not equate either badge with stable
+provisioning without the operational checks described above.
+
+Full **bootstrap** summarizes all 11 resumable phases, including import verification,
+dependency/configuration synchronization and build initialization, not just the
+visible standalone operations. It orchestrates its own dependencies, so pending
+work can be Ready even when individual standalone operations are Blocked.
+**devops** and **yaml** share one composite bootstrap checkpoint, which includes
+credential publication and YAML previews. A composite failure does not identify
+which sub-operation failed; consult the bootstrap log. Standalone actions do not
+set these aggregate completion markers, especially when run for only some
+environments. Repeatable pipeline, lifecycle and exercise operations report
+dependency readiness rather than historical completion.
+
+### One current checkpoint per deployment
+
+The deployment ID depends on the secret backend, the KDBX deployment identity
+(when applicable), and the Azure DevOps organization/project/repository. KeyVault
+deployments also distinguish the credential-vault tenant. Mutable settings such
+as checkout/clone paths, Git identity, upstream URL, pool, VM sizing, and tenant
+workload configuration do not create a new deployment ID.
+
+Local checkpoint storage under
+`%LOCALAPPDATA%\Microsoft365DscWorkshop\AzureLabBootstrap` contains:
+
+- `deployments\<deploymentId>\current.json`: one current checkpoint, overwritten
+  as stages progress rather than creating a new snapshot after each operation.
+- `bindings\<checkoutHash>.json`: remembers this checkout's active deployment
+  across PowerShell sessions, so status does not choose the newest file globally.
+- `deployments\<deploymentId>\archive`: preserved current-checkpoint copies when
+  `-Restart` deliberately starts the deployment over.
+- `archive\legacy`: the exact legacy checkpoint moved here only after its migrated
+  current checkpoint and active binding have been saved successfully.
+
+Bootstrap compares separate configuration-group hashes and invalidates affected
+completion and failure markers. For example, Git identity changes recheck local
+preparation; worker sizing/count changes recheck VM creation and agent setup;
+pool changes also recheck DevOps configuration; tenant changes recheck tenant
+applications/connections and their pipeline/worker consumers. Unrelated successful
+stages remain complete. Checkout/clone or upstream changes recheck import/local
+setup, DevOps and agents, retaining successful tenant and VM provisioning.
+An exclusive deployment lease prevents concurrent bootstrap writers.
+
+When public YAML changes after a run, the offline report shows Unknown rather than
+displaying stale completion or asking you to select another historical checkpoint.
+Run bootstrap to validate the deployment identity and reconcile affected phases.
+This still does not unlock encrypted storage during status reads or check live
+resource health. Missing/corrupt current checkpoints or bindings are reported
+explicitly; older progress is never silently substituted.
+
+On the next bootstrap, an old root-level checkpoint whose full fingerprint exactly
+matches the validated configuration is migrated automatically. No newest-file
+guessing is used. Alternatively, with no active binding, **status** offers a
+**one-time legacy adoption**, identified by saved time, phase count and last phase
+rather than a menu of opaque paths. Choose only progress known to belong to the
+deployment. The choice persists across sessions, while authenticated bootstrap
+still verifies its exact legacy identity before resuming; a mismatched choice
+cannot make bootstrap skip another deployment's work. Other legacy files and
+other deployments are preserved, not automatically deleted.
+
+Legacy in-progress markers alone never imply Failed, and legacy credential
+checkpoints cannot identify the selected backend. Reading an old schema applies
+existing invalidations in memory. Newly saved checkpoints retain per-stage
+outcomes/process identity and configuration hashes, not credentials or exception
+text. Revision/branch/credential invalidation remains part of bootstrap resume.
+
+For scriptable output without opening the menu:
+
+```powershell
+& '.\lab\Get Azure Lab Status.ps1' |
+    Format-Table Id, Status, Reason -Wrap
+
+# Explicitly inspect a known legacy or otherwise ambiguous checkpoint:
+& '.\lab\Get Azure Lab Status.ps1' -CheckpointPath 'C:\path\to\checkpoint.json'
+
+# Adopt known legacy progress once if no active deployment is bound:
+& '.\lab\Get Azure Lab Status.ps1' -SelectCheckpoint
+```
 
 ### Standalone KDBX credential follow-up
 
@@ -258,7 +365,7 @@ After a failure, rerun `lab/Start Azure Lab.ps1` to resume automatically. Succes
 
 If an older checkpoint has no recorded revision, local setup (phases 06-08) is revalidated while successful cloud provisioning remains completed. Checkpoints track the development revision, not the imported pipeline revision. Checkpoints are completion records, not continuous cloud drift or credential-expiration checks. To apply changed provisioning code to already completed cloud phases, deliberately use `-Restart`; ordinary bug fixes still reach failed or pending phases without repeating successful ones.
 
-Checkpoint data is stored under the current user's local application data and is bound to the checkout path and project/environment settings plus the selected backend/deployment identity; it does not contain tenant IDs, subscription IDs, or credentials. A change to these identity settings selects a separate checkpoint. Use `-Restart` to discard saved progress and start over; it does not force package refresh. Use `-ForceDependencyRestore` only when installed dependency packages need to be refreshed. Restarting from scratch may repeat previously completed tenant or DevOps operations. A stage interrupted mid-operation is retried from its beginning, so its underlying operation may have partially completed before the failure. Completion markers already discarded by an earlier bootstrap version cannot be recovered automatically.
+Checkpoint data is stored under the current user's local application data with one current checkpoint per stable deployment ID and a checkout-to-deployment binding (see above). It does not contain tenant IDs, subscription IDs, or credentials. Mutable configuration changes invalidate affected stages in the same deployment instead of creating additional identity files. Selecting another project/backend/store deployment retains the previous deployment separately. Use `-Restart` to archive current progress and start over; it does not force package refresh. Use `-ForceDependencyRestore` only when installed dependency packages need to be refreshed. Restarting from scratch may repeat previously completed tenant or DevOps operations. A stage interrupted mid-operation is retried from its beginning, so its underlying operation may have partially completed before the failure. Completion markers already discarded by an earlier bootstrap version cannot be recovered automatically.
 
 When resuming from a checkpoint created before repository separation, local preparation/build setup and Azure DevOps configuration are retried once using development-owned code. Completed tenant application, connection, VM, and agent phases are preserved.
 

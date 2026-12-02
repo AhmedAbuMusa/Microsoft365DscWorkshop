@@ -1,5 +1,6 @@
 BeforeAll {
     . "$PSScriptRoot\..\..\lab\InteractiveInput.ps1"
+    . "$PSScriptRoot\..\..\lab\BootstrapCheckpointStore.ps1"
     Import-Module "$PSScriptRoot\..\..\lab\BootstrapLogging.psm1" -Force
     $bootstrapPath = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Start Azure Lab.ps1'
     $tokens = $null
@@ -20,6 +21,7 @@ BeforeAll {
                 'Write-BootstrapStatus',
                 'Test-SourceDependencyRestoreComplete',
                 'Save-BootstrapCheckpoint',
+                'Set-BootstrapStageState',
                 'Update-BootstrapCheckpointSchema',
                 'Invoke-BootstrapStage',
                 'Update-BootstrapRepositoryCheckpoint',
@@ -71,6 +73,10 @@ Describe 'Bootstrap project recovery state' {
         $script:repositoryRoot = $TestDrive
         $script:sourceSettingsPath = Join-Path $TestDrive 'ProjectSettings.yml'
         $script:BootstrapCheckpointPath = Join-Path $TestDrive 'old-checkpoint.json'
+        $script:BootstrapCheckpointStoreDirectory = $TestDrive
+        $script:BootstrapCheckpointLease = $null
+        $script:BootstrapLegacyCheckpointPath = $null
+        $script:BootstrapIdentityNames = @{}
         $script:BootstrapCheckpoint = @{
             SchemaVersion = 4; Fingerprint = 'old'; CurrentStage = $null
             CompletedStages = @('bootstrap-project-settings','configure-devops','create-vms','configure-agents')
@@ -79,6 +85,7 @@ Describe 'Bootstrap project recovery state' {
         $script:resumeIdentity = [ordered]@{
             OrganizationName = 'synthetic-org'; ProjectName = 'DSC'; RepositoryName = 'DSC'
             LocalPath = $resolvedLocalPath; DeploymentId = 'unchanged-deployment'
+            SecretBackend = 'Kdbx'; SecretStoreIdentity = 'synthetic-store'
         }
         $script:RecoverySettings = @{
             OrganizationName = 'synthetic-org'; ProjectName = 'DSC42'; RepositoryName = 'DSC'
@@ -88,6 +95,11 @@ Describe 'Bootstrap project recovery state' {
         Mock Write-Host {}
         Mock Invoke-LabScript {}
         Mock Invoke-BootstrapChildScript { $script:LASTEXITCODE = 0 }
+    }
+    AfterEach {
+        if ($script:BootstrapCheckpointLease) { $script:BootstrapCheckpointLease.Dispose(); $script:BootstrapCheckpointLease = $null }
+        $script:BootstrapCheckpointStoreDirectory = $null
+        $script:BootstrapLegacyCheckpointPath = $null
     }
 
     It 'Refreshes the project and local path and preserves the previous checkpoint under a different identity' {
@@ -122,6 +134,23 @@ Describe 'Bootstrap project recovery state' {
         $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'configure-devops'
     }
 
+    It 'Keeps the same deployment checkpoint and tenant/VM progress when only the clone path changes' {
+        $script:RecoverySettings.ProjectName = 'DSC'
+        $script:BootstrapCheckpoint.DeploymentId = Get-M365DscBootstrapDeploymentId -Identity $resumeIdentity
+        $script:BootstrapCheckpoint.ConfigurationHashes = Get-M365DscBootstrapConfigurationHashes -Identity $resumeIdentity
+        $script:BootstrapCheckpoint.CompletedStages += 'register-applications', 'test-connections'
+        $originalPath = $script:BootstrapCheckpointPath
+
+        Update-BootstrapProjectRecoveryCheckpoint -Settings $script:RecoverySettings -Identity $resumeIdentity | Should -BeTrue
+
+        $script:BootstrapCheckpointPath | Should -Be $originalPath
+        $script:BootstrapCheckpoint.DeploymentId | Should -Be (Get-M365DscBootstrapDeploymentId -Identity $resumeIdentity)
+        $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'register-applications'
+        $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'create-vms'
+        $script:BootstrapCheckpoint.CompletedStages | Should -Not -Contain 'configure-devops'
+        $script:BootstrapCheckpoint.CompletedStages | Should -Not -Contain 'configure-agents'
+    }
+
     It 'Continues the KDBX bootstrap with recovered YAML settings instead of the previous project and clone' {
         $SecretBackend = 'Kdbx'
         . $script:ImportStageAction
@@ -145,6 +174,175 @@ Describe 'Bootstrap project recovery state' {
 
         $script:BootstrapCheckpoint.CompletedStages | Should -BeNullOrEmpty
         Should -Invoke Invoke-BootstrapChildScript -Times 1 -Exactly -ParameterFilter { $Path -like '*04 Setup Project Settings Key Vault.ps1' }
+    }
+}
+
+Describe 'Bootstrap current deployment persistence' {
+    BeforeEach {
+        $script:repositoryRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString())
+        $globalPath = Join-Path $script:repositoryRoot 'source\Global'
+        $null = New-Item -ItemType Directory -Path $globalPath -Force
+        Set-Content -LiteralPath (Join-Path $globalPath 'ProjectSettings.yml') -Value 'ProjectName: Example'
+        Set-Content -LiteralPath (Join-Path $globalPath 'Azure.yml') -Value 'Environments: {}'
+        $script:BootstrapCheckpointStoreDirectory = Join-Path $script:repositoryRoot 'checkpoints'
+        $script:BootstrapCheckpointLease = $null
+        $script:BootstrapLegacyCheckpointPath = $null
+        $script:SecretBackend = 'Kdbx'
+        $script:PersistenceIdentity = [ordered]@{
+            SecretBackend = 'Kdbx'; SecretStoreIdentity = 'synthetic-store'
+            OrganizationName = 'org'; ProjectName = 'project'; RepositoryName = 'repo'
+            RepositoryRoot = $script:repositoryRoot; LocalPath = (Join-Path $TestDrive 'clone')
+            BuildAgentVmSize = 'small'
+        }
+    }
+    AfterEach {
+        if ($script:BootstrapCheckpointLease) { $script:BootstrapCheckpointLease.Dispose(); $script:BootstrapCheckpointLease = $null }
+        $script:BootstrapCheckpointStoreDirectory = $null
+        $script:BootstrapLegacyCheckpointPath = $null
+    }
+
+    It 'Updates the same current file and binding while rechecking only changed worker stages' {
+        $hash = Get-BootstrapIdentityHash -Identity $script:PersistenceIdentity
+        $plan = Get-M365DscBootstrapCheckpointPlan -Identity $script:PersistenceIdentity -LegacyFingerprint $hash `
+            -RepositoryRoot $script:repositoryRoot -CheckpointDirectory $script:BootstrapCheckpointStoreDirectory
+        $script:BootstrapCheckpointLease = $plan.Lease
+        $script:BootstrapCheckpointPath = $plan.Path
+        $script:BootstrapCheckpoint = $plan.Checkpoint
+        $null = Update-M365DscBootstrapCheckpointConfiguration -Checkpoint $script:BootstrapCheckpoint `
+            -ConfigurationHashes (Get-M365DscBootstrapConfigurationHashes -Identity $script:PersistenceIdentity)
+        $script:BootstrapCheckpoint.CompletedStages = @('register-applications', 'configure-devops', 'create-vms', 'configure-agents')
+        Save-BootstrapCheckpoint
+        $originalPath = $script:BootstrapCheckpointPath
+        $script:BootstrapCheckpointLease.Dispose()
+        $script:BootstrapCheckpointLease = $null
+
+        $script:PersistenceIdentity.BuildAgentVmSize = 'large'
+        $newHash = Get-BootstrapIdentityHash -Identity $script:PersistenceIdentity
+        $plan = Get-M365DscBootstrapCheckpointPlan -Identity $script:PersistenceIdentity -LegacyFingerprint $newHash `
+            -RepositoryRoot $script:repositoryRoot -CheckpointDirectory $script:BootstrapCheckpointStoreDirectory
+        $script:BootstrapCheckpointLease = $plan.Lease
+        $script:BootstrapCheckpointPath = $plan.Path
+        $script:BootstrapCheckpoint = $plan.Checkpoint
+        $null = Update-M365DscBootstrapCheckpointConfiguration -Checkpoint $script:BootstrapCheckpoint `
+            -ConfigurationHashes (Get-M365DscBootstrapConfigurationHashes -Identity $script:PersistenceIdentity)
+        $script:BootstrapCheckpoint.Fingerprint = $newHash
+        Save-BootstrapCheckpoint
+
+        $script:BootstrapCheckpointPath | Should -Be $originalPath
+        $saved = Get-Content -LiteralPath $originalPath -Raw | ConvertFrom-Json -AsHashtable
+        $saved.CompletedStages | Should -Be @('register-applications', 'configure-devops')
+        $binding = Get-M365DscBootstrapCheckpointBinding -RepositoryRoot $script:repositoryRoot -CheckpointDirectory $script:BootstrapCheckpointStoreDirectory
+        $binding.Kind | Should -Be Active
+        $binding.ContextMatches | Should -BeTrue
+        $binding.CheckpointPath | Should -Be $originalPath
+        @(Get-ChildItem -LiteralPath $script:BootstrapCheckpointStoreDirectory -Filter current.json -Recurse).Count | Should -Be 1
+    }
+
+    It 'Archives exact legacy progress only after the current checkpoint and active binding are saved' {
+        $hash = Get-BootstrapIdentityHash -Identity $script:PersistenceIdentity
+        $null = New-Item -ItemType Directory -Path $script:BootstrapCheckpointStoreDirectory -Force
+        $legacyPath = Join-Path $script:BootstrapCheckpointStoreDirectory "$hash.json"
+        @{ SchemaVersion = 4; Fingerprint = $hash; CompletedStages = @('register-applications'); CurrentStage = $null } |
+            ConvertTo-Json | Set-Content -LiteralPath $legacyPath
+        $plan = Get-M365DscBootstrapCheckpointPlan -Identity $script:PersistenceIdentity -LegacyFingerprint $hash `
+            -RepositoryRoot $script:repositoryRoot -CheckpointDirectory $script:BootstrapCheckpointStoreDirectory
+        $script:BootstrapCheckpointLease = $plan.Lease
+        $script:BootstrapCheckpointPath = $plan.Path
+        $script:BootstrapCheckpoint = $plan.Checkpoint
+        $script:BootstrapLegacyCheckpointPath = $plan.LegacyPath
+
+        Save-BootstrapCheckpoint
+
+        Test-Path -LiteralPath $legacyPath | Should -BeFalse
+        $archives = @(Get-ChildItem -LiteralPath (Join-Path $script:BootstrapCheckpointStoreDirectory 'archive\legacy') -Filter '*.json')
+        $archives.Count | Should -Be 1
+        (Get-Content -LiteralPath $archives[0].FullName -Raw | ConvertFrom-Json).CompletedStages | Should -Contain 'register-applications'
+        (Get-M365DscBootstrapCheckpointBinding -RepositoryRoot $script:repositoryRoot -CheckpointDirectory $script:BootstrapCheckpointStoreDirectory).Kind |
+            Should -Be Active
+    }
+
+    It 'Preserves the original legacy checkpoint if the active binding cannot be saved' {
+        $hash = Get-BootstrapIdentityHash -Identity $script:PersistenceIdentity
+        $null = New-Item -ItemType Directory -Path $script:BootstrapCheckpointStoreDirectory -Force
+        $legacyPath = Join-Path $script:BootstrapCheckpointStoreDirectory "$hash.json"
+        @{ SchemaVersion = 4; Fingerprint = $hash; CompletedStages = @('register-applications'); CurrentStage = $null } |
+            ConvertTo-Json | Set-Content -LiteralPath $legacyPath
+        $plan = Get-M365DscBootstrapCheckpointPlan -Identity $script:PersistenceIdentity -LegacyFingerprint $hash `
+            -RepositoryRoot $script:repositoryRoot -CheckpointDirectory $script:BootstrapCheckpointStoreDirectory
+        $script:BootstrapCheckpointLease = $plan.Lease
+        $script:BootstrapCheckpointPath = $plan.Path
+        $script:BootstrapCheckpoint = $plan.Checkpoint
+        $script:BootstrapLegacyCheckpointPath = $plan.LegacyPath
+        Mock Set-M365DscBootstrapCheckpointBinding { throw 'Synthetic binding failure' }
+
+        { Save-BootstrapCheckpoint } | Should -Throw '*Synthetic binding failure*'
+
+        Test-Path -LiteralPath $legacyPath | Should -BeTrue
+        Test-Path -LiteralPath $script:BootstrapCheckpointPath | Should -BeTrue
+    }
+}
+
+Describe 'Bootstrap checkpoint source context' {
+    BeforeEach {
+        $script:repositoryRoot = Join-Path $TestDrive 'source-context-repository'
+        $globalPath = Join-Path $script:repositoryRoot 'source\Global'
+        $null = New-Item -ItemType Directory -Path $globalPath -Force
+        $script:ContextProjectPath = Join-Path $globalPath 'ProjectSettings.yml'
+        $script:ContextAzurePath = Join-Path $globalPath 'Azure.yml'
+        Set-Content -LiteralPath $script:ContextProjectPath -Value 'synthetic-project-config'
+        Set-Content -LiteralPath $script:ContextAzurePath -Value 'synthetic-azure-config'
+        $script:BootstrapCheckpointPath = Join-Path $TestDrive 'context-checkpoint.json'
+        $script:BootstrapCheckpoint = @{
+            SchemaVersion = 4; CompletedStages = @(); CurrentStage = 'legacy-stage'
+        }
+    }
+
+    It 'Hashes source files afresh on every save and records only context metadata' {
+        $SecretBackend = 'Kdbx'
+        Save-BootstrapCheckpoint
+        $first = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json -AsHashtable
+        $first.StatusContext.RepositoryRoot | Should -Be ([IO.Path]::GetFullPath($repositoryRoot))
+        $first.StatusContext.SecretBackend | Should -Be 'Kdbx'
+        $first.StatusContext.ProjectSettingsHash | Should -Be (Get-FileHash $script:ContextProjectPath -Algorithm SHA256).Hash
+        $first.StatusContext.AzureHash | Should -Be (Get-FileHash $script:ContextAzurePath -Algorithm SHA256).Hash
+
+        Set-Content -LiteralPath $script:ContextProjectPath -Value 'recovered-project-config'
+        Set-Content -LiteralPath $script:ContextAzurePath -Value 'edited-azure-config'
+        Save-BootstrapCheckpoint
+        $json = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw
+        $second = $json | ConvertFrom-Json -AsHashtable
+        $second.StatusContext.ProjectSettingsHash | Should -Not -Be $first.StatusContext.ProjectSettingsHash
+        $second.StatusContext.AzureHash | Should -Not -Be $first.StatusContext.AzureHash
+        $second.StatusContext.ProjectSettingsHash | Should -Be (Get-FileHash $script:ContextProjectPath -Algorithm SHA256).Hash
+        $second.StatusContext.AzureHash | Should -Be (Get-FileHash $script:ContextAzurePath -Algorithm SHA256).Hash
+        $json | Should -Not -Match 'recovered-project-config|edited-azure-config|synthetic-'
+        $second.ContainsKey('StageStates') | Should -BeFalse
+    }
+
+    It 'Omits an unavailable backend under StrictMode without requiring YAML parsing' {
+        Set-StrictMode -Version Latest
+        Mock Get-Variable { $null } -ParameterFilter { $Name -eq 'SecretBackend' }
+        Save-BootstrapCheckpoint
+        $saved = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json -AsHashtable
+        $saved.StatusContext.ContainsKey('SecretBackend') | Should -BeFalse
+    }
+
+    It 'Saves legacy checkpoints without context when <Missing> is unavailable' -ForEach @(
+        @{ Missing = 'repositoryRoot' }
+        @{ Missing = 'ProjectSettings.yml' }
+        @{ Missing = 'Azure.yml' }
+    ) {
+        if ($Missing -eq 'repositoryRoot')
+        {
+            Mock Get-Variable { $null } -ParameterFilter { $Name -eq 'repositoryRoot' }
+        }
+        else { Remove-Item -LiteralPath (Join-Path $repositoryRoot "source\Global\$Missing") }
+        Set-StrictMode -Version Latest
+        Save-BootstrapCheckpoint
+        $saved = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json -AsHashtable
+        $saved.ContainsKey('StatusContext') | Should -BeFalse
+        $saved.ContainsKey('StageStates') | Should -BeFalse
+        $saved.CurrentStage | Should -Be 'legacy-stage'
     }
 }
 
@@ -232,6 +430,96 @@ Describe 'Azure lab bootstrap checkpoint' {
         $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'test-stage'
         (Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json).CompletedStages |
             Should -Contain 'test-stage'
+    }
+
+    It 'Persists Running with UTC process identity before invoking the action' {
+        Invoke-BootstrapStage -Index 3 -Name 'test-stage' -Description 'Test stage' -Action {
+            $saved = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json -AsHashtable
+            $state = $saved.StageStates['test-stage']
+            $state.Status | Should -Be 'Running'
+            $state.ProcessId | Should -Be $PID
+            $json = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw
+            $json | Should -Match '"UpdatedAtUtc":\s*"\d{4}-\d{2}-\d{2}T[^"]+Z"'
+            $json | Should -Match '"ProcessStartTimeUtc":\s*"\d{4}-\d{2}-\d{2}T[^"]+Z"'
+            ([datetime]$state.ProcessStartTimeUtc) | Should -Be ([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime())
+            $saved.CompletedStages | Should -Not -Contain 'test-stage'
+        }
+        $saved = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json -AsHashtable
+        $saved.StageStates['test-stage'].Status | Should -Be 'Completed'
+        $saved.SchemaVersion | Should -Be 4
+    }
+
+    It 'Persists an explicit failure without exception contents or unrelated inferred failures' {
+        $script:BootstrapCheckpoint.CurrentStage = 'legacy-interrupted-stage'
+        { Invoke-BootstrapStage -Index 3 -Name 'test-stage' -Description 'Test stage' -Action {
+                throw 'synthetic-sensitive-error-value'
+            } } | Should -Throw 'synthetic-sensitive-error-value'
+
+        $json = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw
+        $saved = $json | ConvertFrom-Json -AsHashtable
+        $saved.StageStates['test-stage'].Status | Should -Be 'Failed'
+        $saved.StageStates.Keys | Should -Not -Contain 'legacy-interrupted-stage'
+        $saved.StageStates['test-stage'].Keys | Sort-Object |
+            Should -Be @('ProcessId', 'ProcessStartTimeUtc', 'Status', 'UpdatedAtUtc')
+        $saved.CompletedStages | Should -Not -Contain 'test-stage'
+        $saved.CurrentStage | Should -Be 'test-stage'
+        $json | Should -Not -Match 'synthetic-sensitive-error-value'
+    }
+
+    It 'Clears only the attempted completion marker when the final save fails transiently' {
+        $script:BootstrapCheckpoint.CompletedStages = @('import-repository', 'register-applications')
+        $script:CheckpointSaveImplementation = ${function:Save-BootstrapCheckpoint}
+        $script:CheckpointSaveCount = 0
+        Mock Save-BootstrapCheckpoint {
+            $script:CheckpointSaveCount++
+            if ($script:CheckpointSaveCount -eq 2)
+            {
+                throw 'Synthetic final checkpoint save failure'
+            }
+            & $script:CheckpointSaveImplementation
+        }
+
+        { Invoke-BootstrapStage -Index 12 -Name 'create-vms' -Description 'Create VMs' -Action {
+                $script:StageActionCount++
+                $saved = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json -AsHashtable
+                $saved.StageStates['create-vms'].Status | Should -Be 'Running'
+            } } | Should -Throw 'Synthetic final checkpoint save failure'
+
+        $script:StageActionCount | Should -Be 1
+        $script:CheckpointSaveCount | Should -Be 3
+        $script:BootstrapCheckpoint.CompletedStages | Should -Be @('import-repository', 'register-applications')
+        $saved = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json -AsHashtable
+        $saved.CompletedStages | Should -Be @('import-repository', 'register-applications')
+        $saved.StageStates['create-vms'].Status | Should -Be 'Failed'
+        $saved.CurrentStage | Should -Be 'create-vms'
+    }
+
+    It 'Warns if outcome persistence fails while preserving the original <Outcome> error' -ForEach @(
+        @{ Outcome = 'Failed' }
+        @{ Outcome = 'Cancelled' }
+    ) {
+        Mock Save-BootstrapCheckpoint {
+            if ($script:BootstrapCheckpoint.StageStates['test-stage'].Status -ne 'Running')
+            {
+                throw 'Synthetic persistence failure'
+            }
+        }
+        Mock Write-Warning {}
+        $action = if ($Outcome -eq 'Cancelled')
+        {
+            { throw [OperationCanceledException]::new('Input cancelled: Original cancellation') }
+        }
+        else { { throw 'Original action failure' } }
+        $caught = $null
+        try { Invoke-BootstrapStage -Index 3 -Name 'test-stage' -Description 'Test stage' -Action $action }
+        catch { $caught = $_ }
+
+        $caught.Exception.Message | Should -Match 'Original '
+        $script:BootstrapCheckpoint.StageStates['test-stage'].Status | Should -Be $Outcome
+        (Test-M365DscInputCancellation -ErrorRecord $caught) | Should -Be ($Outcome -eq 'Cancelled')
+        Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter {
+            $Message -like '*Unable to persist*' -and $WarningAction -eq 'Continue'
+        }
     }
 
     It 'Repeats only local setup when the GitHub revision changes, preserving all successful provisioning phases' {
@@ -366,12 +654,20 @@ Describe 'Azure lab bootstrap checkpoint' {
             Should -Throw 'Simulated failure'
 
         $script:BootstrapCheckpoint.CurrentStage | Should -Be 'test-stage'
+        $script:BootstrapCheckpoint = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json -AsHashtable
+        $script:BootstrapCheckpoint.StageStates['test-stage'].Status | Should -Be 'Failed'
 
-        Invoke-BootstrapStage -Index 3 -Name 'test-stage' -Description 'Test stage' -Action { $script:StageActionCount++ }
+        Invoke-BootstrapStage -Index 3 -Name 'test-stage' -Description 'Test stage' -Action {
+            $saved = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json -AsHashtable
+            $saved.StageStates['test-stage'].Status | Should -Be 'Running'
+            $script:StageActionCount++
+        }
 
         $script:StageActionCount | Should -Be 1
         $script:BootstrapCheckpoint.CurrentStage | Should -BeNullOrEmpty
         $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'test-stage'
+        $saved = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json -AsHashtable
+        $saved.StageStates['test-stage'].Status | Should -Be 'Completed'
     }
 
     It 'Reports timestamps and measured elapsed seconds for a successful phase <PhaseIndex>' -ForEach @(
@@ -466,6 +762,7 @@ Describe 'Azure lab bootstrap checkpoint' {
         $saved = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json -AsHashtable
         $saved.CompletedStages | Should -Be @('import-repository')
         $saved.CurrentStage | Should -Be 'register-applications'
+        $saved.StageStates['register-applications'].Status | Should -Be 'Cancelled'
         ($script:PhaseMessages -join "`n") | Should -Match 'Status: Cancelled'
         ($script:PhaseMessages -join "`n") | Should -Not -Match 'Status: Failed'
         (Get-Content -LiteralPath $script:BootstrapLogPath -Raw) | Should -Not -Match '\[Error\]'

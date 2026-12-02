@@ -1,4 +1,6 @@
 . "$PSScriptRoot\InteractiveInput.ps1"
+. "$PSScriptRoot\BootstrapCheckpointStore.ps1"
+. "$PSScriptRoot\AzureLabStatus.ps1"
 
 function Get-M365DscAzureLabOperation
 {
@@ -8,6 +10,7 @@ function Get-M365DscAzureLabOperation
     @(
         @{
             Id = 'bootstrap'; Category = 'Setup'; Script = 'lab\Start Azure Lab.ps1'
+            MenuGroup = 'Start here'; MenuLabel = 'Full setup / resume'
             FollowUp = 'None after a successful full run; confirm expected agents are Online. Deploying tenant configuration is a separate workflow.'
             DependsOn = @(); DependsOnAny = @()
             PrerequisiteNotes = 'None; orchestrates setup through agents and retains completed checkpoints.'
@@ -15,7 +18,17 @@ function Get-M365DscAzureLabOperation
             Impact = 'Provisions cloud resources and configures the machine, tenants, and Azure DevOps. Azure charges apply.'
         }
         @{
+            Id = 'status'; Category = 'Validation'; Script = 'lab\Get Azure Lab Status.ps1'
+            MenuGroup = 'Start here'; MenuLabel = 'Check provisioning status'
+            FollowUp = 'Review failed/interrupted phases before retrying bootstrap. Complete is checkpoint evidence, not live resource health; no provisioning is performed.'
+            DependsOn = @(); DependsOnAny = @()
+            PrerequisiteNotes = 'Uses this checkout''s current deployment checkpoint. Legacy progress can be adopted once; historical checkpoints are not listed during normal use.'
+            Description = 'Check bootstrap completion, dependency readiness, blocked steps, and recorded failures.'
+            Impact = ''
+        }
+        @{
             Id = 'prep'; Category = 'Setup'; Script = 'lab\Azure\00 Prep.ps1'
+            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Prepare local machine'
             FollowUp = 'Initial setup: (credentials OR kdbx-credentials) -> import -> apps -> connections -> devops -> yaml -> create -> agents; or use bootstrap.'
             DependsOn = @(); DependsOnAny = @()
             PrerequisiteNotes = 'None; use elevation. Standalone steps also need restored workshop dependencies.'
@@ -24,6 +37,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'credentials'; Category = 'Setup'; Script = 'lab\Azure\04 Setup Project Settings Key Vault.ps1'
+            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Configure Key Vault credentials'
             FollowUp = 'Initial setup: import -> apps -> connections -> devops -> yaml -> create -> agents. For an existing lab, revisit only consumers affected by credential changes.'
             DependsOn = @('prep'); DependsOnAny = @()
             PrerequisiteNotes = 'KeyVault backend only; alternative to kdbx-credentials.'
@@ -32,6 +46,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'kdbx-credentials'; Category = 'Setup'; Script = 'lab\Azure\04 Setup Project Settings KDBX.ps1'
+            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Initialize / unlock KDBX'
             FollowUp = 'Unlock only: none. Initial setup: import -> apps -> connections -> devops -> publish pipeline secrets (see guide) -> yaml -> create -> agents.'
             DependsOn = @('prep'); DependsOnAny = @()
             PrerequisiteNotes = 'Kdbx backend only; alternative to credentials. Select the backend through bootstrap.'
@@ -40,6 +55,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'import'; Category = 'Setup'; Script = 'lab\Azure\05 Import GitHub Repository.ps1'
+            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Import / sync pipeline repository'
             FollowUp = 'Initial setup: apps -> connections -> devops -> yaml -> create -> agents. After a branch/content change: devops -> yaml; Kdbx secrets must be published before yaml.'
             DependsOn = @('prep'); DependsOnAny = @('credentials', 'kdbx-credentials')
             PrerequisiteNotes = 'Use the credential operation for the selected backend.'
@@ -48,6 +64,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'apps'; Category = 'Setup'; Script = 'lab\Azure\10 Setup App Registrations.ps1'
+            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Set up tenant applications'
             FollowUp = 'connections -> devops -> yaml; then create -> agents if workers are missing, or agents if certificates changed. Kdbx: publish pipeline secrets before yaml.'
             DependsOn = @('prep'); DependsOnAny = @('credentials', 'kdbx-credentials')
             PrerequisiteNotes = 'Use the credential operation for the selected backend.'
@@ -56,6 +73,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'connections'; Category = 'Validation'; Script = 'lab\Azure\11 Test Connection.ps1'
+            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Test tenant connections'
             FollowUp = 'If setup is incomplete: devops -> yaml -> create -> agents (skip unchanged completed stages). Otherwise none; this test does not create missing resources.'
             DependsOn = @('apps'); DependsOnAny = @()
             PrerequisiteNotes = ''
@@ -64,6 +82,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'devops'; Category = 'Setup'; Script = 'lab\Azure\20 Configure AzDo Project.ps1'
+            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Configure Azure DevOps'
             FollowUp = 'Kdbx: publish pipeline secrets separately (see guide), then yaml. Next create -> agents if missing, or agents if registration/configuration changed.'
             DependsOn = @('import', 'apps'); DependsOnAny = @()
             PrerequisiteNotes = 'Run connections first to verify tenant authentication.'
@@ -72,6 +91,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'yaml'; Category = 'Validation'; Script = 'lab\Azure\21 Test Pipeline YAML.ps1'
+            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Validate pipeline YAML'
             FollowUp = 'If workers are missing: create -> agents; if only agent setup is missing: agents. Otherwise none; YAML compilation does not verify agent health.'
             DependsOn = @('devops'); DependsOnAny = @()
             PrerequisiteNotes = 'Needs the configured pipeline branch; does not need running workers.'
@@ -80,6 +100,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'create'; Category = 'Workers'; Script = 'lab\Azure\30 Create Agent VMs.ps1'
+            MenuGroup = 'Workers'; MenuLabel = 'Create worker VMs'
             FollowUp = 'agents is required for new/recreated workers; run devops -> yaml first if not configured. VM creation alone does not make workers pipeline-ready.'
             DependsOn = @('apps'); DependsOnAny = @('credentials', 'kdbx-credentials')
             PrerequisiteNotes = 'Bicep must be installed; bootstrap installs it when needed.'
@@ -88,6 +109,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'start'; Category = 'Workers'; Script = 'lab\Azure\88 Start Workers.ps1'
+            MenuGroup = 'Workers'; MenuLabel = 'Start workers'
             FollowUp = 'Confirm expected agents return Online; use agents only if registration/certificates need repair. Use requeue only for interrupted runs that should finish.'
             DependsOn = @('create'); DependsOnAny = @()
             PrerequisiteNotes = 'Only needed when existing workers are stopped; newly created VMs are already running.'
@@ -96,6 +118,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'agents'; Category = 'Workers'; Script = 'lab\Azure\31 Agent Setup.ps1'
+            MenuGroup = 'Workers'; MenuLabel = 'Configure worker agents'
             FollowUp = 'Confirm expected agents are Online with the correct environment capabilities; run yaml if not yet validated. No tenant deployment is required to complete provisioning.'
             DependsOn = @('create', 'devops', 'apps'); DependsOnAny = @()
             PrerequisiteNotes = 'Workers must be running; use start if stopped.'
@@ -104,6 +127,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'sequential'; Category = 'Pipelines'; Script = 'lab\Azure\41 Run Pipelines Sequentially.ps1'
+            MenuGroup = 'Pipelines'; MenuLabel = 'Run pipelines sequentially'
             FollowUp = 'After success: none for provisioning. On failure, review partial changes, fix the cause, then rerun the selected pipeline; use requeue for canceled runs only.'
             DependsOn = @('devops', 'agents'); DependsOnAny = @()
             PrerequisiteNotes = 'Workers must be running (start if stopped); push the current development branch to Azure DevOps. Validate with yaml first.'
@@ -112,6 +136,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'parallel'; Category = 'Pipelines'; Script = 'lab\Azure\41 Run Pipelines In Parallel.ps1'
+            MenuGroup = 'Pipelines'; MenuLabel = 'Run pipelines in parallel'
             FollowUp = 'After success: none for provisioning. On failure, review partial changes, fix the cause, then rerun only affected pipelines; use requeue for canceled runs only.'
             DependsOn = @('devops', 'agents'); DependsOnAny = @()
             PrerequisiteNotes = 'Alternative to sequential, not a follow-up. Workers must be running (start if stopped); push the branch and validate with yaml first.'
@@ -120,6 +145,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'cancel'; Category = 'Pipelines'; Script = 'lab\Azure\42 Cancel Running Pipelines.ps1'
+            MenuGroup = 'Pipelines'; MenuLabel = 'Cancel pipeline runs'
             FollowUp = 'Review partially applied tenant changes. Use requeue only if canceled work should finish, then verify its result; cancellation does not roll back changes.'
             DependsOn = @('devops'); DependsOnAny = @()
             PrerequisiteNotes = 'Needs active runs, queued by sequential, parallel, or Azure DevOps directly.'
@@ -128,6 +154,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'requeue'; Category = 'Pipelines'; Script = 'lab\Azure\43 Requeue Canceled Pipelines.ps1'
+            MenuGroup = 'Pipelines'; MenuLabel = 'Requeue canceled runs'
             FollowUp = 'Monitor replacement runs in Azure DevOps through successful completion; requeue only queues runs, it does not wait. Resolve failures before rerunning.'
             DependsOn = @('devops', 'agents'); DependsOnAny = @()
             PrerequisiteNotes = 'Needs canceled runs (cancel or Azure DevOps); workers must be running (start if stopped).'
@@ -136,6 +163,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'preview-drift'; Category = 'Validation'; Script = 'lab\Azure\46 Preview Delta Report Drift.ps1'
+            MenuGroup = 'Optional drift exercises'; MenuLabel = 'Preview drift exercises'
             FollowUp = 'None: preview changes no tenant state. drift and drift-remaining are optional exercises, not requirements for stable provisioning.'
             DependsOn = @('apps'); DependsOnAny = @()
             PrerequisiteNotes = 'For meaningful results, first deploy the Test baseline using sequential or parallel with the push pipeline.'
@@ -144,6 +172,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'drift'; Category = 'Exercises'; Script = 'lab\Azure\44 Introduce Delta Report Drift.ps1'
+            MenuGroup = 'Optional drift exercises'; MenuLabel = 'Drift: first resources'
             FollowUp = 'Preview: none. After apply: run drift in restore mode with its rollback file. After restore: verify the Test tenant, using the test pipeline via sequential OR parallel.'
             DependsOn = @('apps'); DependsOnAny = @()
             PrerequisiteNotes = 'Apply needs the Test baseline deployed via sequential or parallel (push); review preview-drift first. Restore needs this exercise''s rollback file.'
@@ -152,6 +181,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'drift-remaining'; Category = 'Exercises'; Script = 'lab\Azure\45 Introduce Remaining Delta Report Drift.ps1'
+            MenuGroup = 'Optional drift exercises'; MenuLabel = 'Drift: remaining resources'
             FollowUp = 'Preview: none. After apply: run drift-remaining in restore mode with its own rollback file. After restore: verify the Test tenant, using the test pipeline via sequential OR parallel.'
             DependsOn = @('apps'); DependsOnAny = @()
             PrerequisiteNotes = 'Same baseline as drift, but does not require running drift. Review preview-drift first; restore needs this exercise''s rollback file.'
@@ -160,6 +190,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'stop'; Category = 'Workers'; Script = 'lab\Azure\89 Stop Workers.ps1'
+            MenuGroup = 'Shutdown and cleanup'; MenuLabel = 'Stop / deallocate workers'
             FollowUp = 'None if intentionally parked (not pipeline-ready). To resume: start -> confirm agents Online; use requeue only for interrupted runs that should finish.'
             DependsOn = @('create'); DependsOnAny = @()
             PrerequisiteNotes = 'Wait for pipeline runs to finish, or use cancel before stopping active workers.'
@@ -168,6 +199,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'remove'; Category = 'Cleanup'; Script = 'lab\Azure\96 Remove Workers.ps1'
+            MenuGroup = 'Shutdown and cleanup'; MenuLabel = 'REMOVE workers (destructive)'
             FollowUp = 'None if intentionally decommissioned (not pipeline-ready). To reprovision workers: create -> agents; run devops -> yaml first if that configuration also needs rebuilding.'
             DependsOn = @('create', 'devops', 'apps'); DependsOnAny = @()
             PrerequisiteNotes = 'Finish or cancel active runs first. stop is optional; removal is irreversible.'
@@ -236,6 +268,88 @@ function Read-M365DscAzureLabArgument
     return $arguments
 }
 
+function Write-M365DscAzureLabDetail
+{
+    param(
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter(Mandatory)][string]$Text,
+        [ConsoleColor]$ForegroundColor = 'Gray',
+        [switch]$NoWrap
+    )
+
+    $prefix = '  {0,-11}: ' -f $Label
+    if ($NoWrap)
+    {
+        Write-Host "$prefix$Text" -ForegroundColor $ForegroundColor
+        return
+    }
+    $line = $prefix
+    foreach ($word in ($Text -split '\s+'))
+    {
+        if ($line.Length -gt $prefix.Length -and $line.Length + $word.Length + 1 -gt 78)
+        {
+            Write-Host $line -ForegroundColor $ForegroundColor
+            $line = ' ' * $prefix.Length
+        }
+        if ($line.Length -gt $prefix.Length) { $line += ' ' }
+        $line += $word
+    }
+    Write-Host $line -ForegroundColor $ForegroundColor
+}
+
+function Show-M365DscAzureLabOperationDetail
+{
+    param(
+        [Parameter(Mandatory)]$Operation,
+        [Parameter(Mandatory)]$Status,
+        [switch]$IncludeImpact
+    )
+
+    Write-Host ("`n  {0} - {1} [{2}]`n" -f $Operation.Id, $Operation.MenuLabel, $Status.Status) `
+        -ForegroundColor (Get-M365DscAzureLabStatusColor -Status $Status.Status)
+    Write-M365DscAzureLabDetail -Label Purpose -Text $Operation.Description
+    $dependencies = @(
+        if ($Operation.DependsOn.Count) { $Operation.DependsOn -join ' + ' }
+        if ($Operation.DependsOnAny.Count) { '(' + ($Operation.DependsOnAny -join ' OR ') + '; selected backend)' }
+    )
+    $dependencyText = if ($dependencies.Count) { $dependencies -join ' + ' } else { 'none' }
+    Write-M365DscAzureLabDetail -Label 'Depends on' -Text "$dependencyText. $($Operation.PrerequisiteNotes)" -ForegroundColor DarkGray
+    Write-M365DscAzureLabDetail -Label Status -Text $Status.Reason -ForegroundColor (Get-M365DscAzureLabStatusColor -Status $Status.Status)
+    Write-M365DscAzureLabDetail -Label 'Follow-up' -Text $Operation.FollowUp -ForegroundColor Yellow
+    if ($IncludeImpact -and $Operation.Impact)
+    {
+        Write-M365DscAzureLabDetail -Label Impact -Text $Operation.Impact -ForegroundColor Yellow
+    }
+    Write-M365DscAzureLabDetail -Label Script -Text $Operation.Script -ForegroundColor DarkGray -NoWrap
+    Write-Host ''
+}
+
+function Show-M365DscAzureLabMenuHelp
+{
+    Write-Host "`n  Menu help`n" -ForegroundColor Cyan
+    Write-Host '  Number or ID       Run one operation (existing confirmations still apply).'
+    Write-Host '  details <number/ID> Inspect prerequisites, status, follow-up, and script.'
+    Write-Host '  status             Full checkpoint report; no cloud changes.'
+    Write-Host '  0 / q / quit / exit Leave the menu.'
+    Write-Host "`n  Colors and status"
+    foreach ($entry in @(
+            @{ Color = 'Green'; Text = 'Complete - saved bootstrap completion' }
+            @{ Color = 'Cyan'; Text = 'Ready - no unmet recorded prerequisites' }
+            @{ Color = 'Yellow'; Text = 'Blocked / Cancelled / Interrupted - review details' }
+            @{ Color = 'Red'; Text = 'Failed, or a destructive cleanup operation' }
+            @{ Color = 'Magenta'; Text = 'Running - recorded bootstrap process is active' }
+            @{ Color = 'DarkGray'; Text = 'Unknown / Not applicable - unavailable or other backend' }
+        ))
+    {
+        Write-Host ("    {0}: {1}" -f $entry.Color, $entry.Text) -ForegroundColor $entry.Color
+    }
+    Write-Host "`n  Complete is not live health; Ready does not check runtime conditions."
+    Write-Host '  Depends on: + means all; OR means the selected backend. Prerequisites'
+    Write-Host '  have their own dependencies. Follow-ups are guidance, not automatic runs.'
+    Write-Host '  Standalone actions do not set full-bootstrap completion markers.'
+    Write-Host ''
+}
+
 function Invoke-M365DscAzureLabOperation
 {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'Interactive operation summary and completion status.')]
@@ -254,9 +368,14 @@ function Invoke-M365DscAzureLabOperation
         throw "The selected operation script is missing: '$scriptPath'. Update this development checkout before retrying."
     }
     if (-not $PSCmdlet.ShouldProcess($scriptPath, "Run Azure lab operation '$Id'")) { return }
-    Write-Host "`n$($operation.Description)" -ForegroundColor Cyan
-    Write-Host "Development checkout: $repositoryRoot"
-    Write-Host "Script: $($operation.Script)"
+    if ($Id -eq 'status')
+    {
+        Show-M365DscAzureLabStatus -SelectCheckpoint
+        return
+    }
+    $status = Get-M365DscAzureLabStatus | Where-Object Id -EQ $Id
+    Show-M365DscAzureLabOperationDetail -Operation $operation -Status $status
+    Write-M365DscAzureLabDetail -Label Checkout -Text $repositoryRoot -ForegroundColor DarkGray -NoWrap
     $arguments = Read-M365DscAzureLabArgument -Operation $operation
     if ($Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove')
     {
@@ -306,54 +425,51 @@ function Start-M365DscAzureLabMenu
     param ()
 
     $operations = @(Get-M365DscAzureLabOperation)
-    $legend = [ordered]@{
-        Cyan = 'Setup and provisioning (changes resources/configuration)'
-        Green = 'Read-only validation and previews'
-        Magenta = 'Pipeline execution and tenant-changing exercises'
-        Yellow = 'Follow-up actions, worker power changes, and pipeline interruption'
-        Red = 'Destructive cleanup'
-        DarkGray = 'Dependency guidance (not a live readiness check)'
-    }
     while ($true)
     {
-        Write-Host "`nAzure lab management" -ForegroundColor Cyan
-        Write-Host 'Select one operation at a time. Full bootstrap resumes its saved checkpoints.'
-        Write-Host 'Legend (colors describe operation type, not completion status):'
-        foreach ($color in $legend.Keys)
+        $statuses = @{}
+        foreach ($status in Get-M365DscAzureLabStatus) { $statuses[$status.Id] = $status }
+        Write-Host "`n  Azure lab management" -ForegroundColor Cyan
+        Write-Host ("  Bootstrap: [{0}] | Saved progress, not live resource health." -f $statuses['bootstrap'].Status)
+        $tip = switch ($statuses['bootstrap'].Status)
         {
-            Write-Host ("  {0}: {1}" -f $color, $legend[$color]) -ForegroundColor $color
+            Complete { 'Recorded setup is complete; status shows the evidence.' }
+            Ready { 'Next: bootstrap resumes setup; details <ID> shows prerequisites.' }
+            Running { 'Bootstrap is running. Avoid starting another provisioning operation.' }
+            Unknown { 'Next: status explains unknown progress and legacy adoption.' }
+            default { 'Review details bootstrap before explicitly retrying setup.' }
         }
-        Write-Host 'Dependencies are direct prerequisites; their own prerequisites also apply. Bootstrap can satisfy setup prerequisites.'
-        Write-Host 'Provisioning target: tenant connections, pipeline credentials/YAML, and running workers with Online agents. Tenant deployment is separate.'
-        Write-Host 'Follow-up plans are conditional guidance, not live readiness checks or automatic execution. -> means then; OR means choose one.'
+        Write-Host "  $tip" -ForegroundColor DarkGray
+        $previousGroup = $null
         for ($index = 0; $index -lt $operations.Count; $index++)
         {
             $operation = $operations[$index]
-            $color = if ($operation.Id -eq 'remove') { 'Red' }
-                elseif ($operation.Id -in 'start', 'stop', 'cancel') { 'Yellow' }
-                elseif ($operation.Category -eq 'Validation') { 'Green' }
-                elseif ($operation.Category -in 'Pipelines', 'Exercises') { 'Magenta' }
-                else { 'Cyan' }
-            Write-Host ('[{0,2}] [{1}] {2} - {3} [{4}]' -f ($index + 1), $operation.Category, $operation.Id, $operation.Description, (Split-Path -Path $operation.Script -Leaf)) -ForegroundColor $color
-            $dependencies = @(
-                if ($operation.DependsOn.Count) { $operation.DependsOn -join ' + ' }
-                if ($operation.DependsOnAny.Count) { '(' + ($operation.DependsOnAny -join ' OR ') + '; selected backend)' }
-            )
-            $dependencyText = if ($dependencies.Count) { $dependencies -join ' + ' } else { 'none' }
-            Write-Host ("     Depends on: {0}. {1}" -f $dependencyText, $operation.PrerequisiteNotes).TrimEnd() -ForegroundColor DarkGray
-            Write-Host "     Follow-up: $($operation.FollowUp)" -ForegroundColor Yellow
+            if ($operation.MenuGroup -ne $previousGroup)
+            {
+                Write-Host ''
+                Write-Host "  $($operation.MenuGroup)" -ForegroundColor Cyan
+                $previousGroup = $operation.MenuGroup
+            }
+            $status = $statuses[$operation.Id]
+            $color = if ($operation.Id -eq 'remove') { 'Red' } else { Get-M365DscAzureLabStatusColor -Status $status.Status }
+            Write-Host ('  [{0,2}] {1,-16} {2,-16} {3}' -f ($index + 1), $operation.Id, "[$($status.Status)]", $operation.MenuLabel) -ForegroundColor $color
         }
-        Write-Host '[ 0] Exit'
+        Write-Host "`n  [ 0] Exit     details <number/ID>     help (colors and safety notes)"
+        Write-Host '  Details are shown before execution; existing confirmations still apply.' -ForegroundColor DarkGray
         try
         {
             $selection = Read-M365DscValidatedInput -Prompt 'Operation' `
-                -Rules "Choose 1-$($operations.Count), an operation ID, or 0 to exit." -Validate {
+                -Rules 'ID/number; details; help' -Validate {
                     param($Value)
+                    if ($Value -in 'help', '?') { return }
+                    $isDetails = $Value -match '^(?:details|d)\s+(.+)$'
+                    $target = if ($isDetails) { $Matches[1] } else { $Value }
                     $number = 0
-                    if ($Value -notin $operations.Id -and
-                        (-not [int]::TryParse($Value, [ref]$number) -or $number -lt 0 -or $number -gt $operations.Count))
+                    $minimum = if ($isDetails) { 1 } else { 0 }
+                    if ($target -notin $operations.Id -and
+                        (-not [int]::TryParse($target, [ref]$number) -or $number -lt $minimum -or $number -gt $operations.Count))
                     {
-                        'Choose a displayed operation number or ID.'
+                        'Choose a displayed number/ID, details <number/ID>, help, or 0.'
                     }
                 }
         }
@@ -362,15 +478,31 @@ function Start-M365DscAzureLabMenu
             if (Test-M365DscInputCancellation -ErrorRecord $_) { return }
             throw
         }
-        $number = 0
-        if ([int]::TryParse($selection, [ref]$number))
-        {
-            if ($number -eq 0) { return }
-            $selection = $operations[$number - 1].Id
-        }
         try
         {
-            Invoke-M365DscAzureLabOperation -Id $selection -ErrorAction Stop
+            $isHelp = $selection -in 'help', '?'
+            $detailsOnly = $selection -match '^(?:details|d)\s+(.+)$'
+            if ($detailsOnly) { $selection = $Matches[1] }
+            $number = 0
+            if ([int]::TryParse($selection, [ref]$number))
+            {
+                if ($number -eq 0) { return }
+                $selection = $operations[$number - 1].Id
+            }
+            if ($isHelp) { Show-M365DscAzureLabMenuHelp }
+            elseif ($detailsOnly)
+            {
+                $operation = $operations | Where-Object Id -EQ $selection
+                Show-M365DscAzureLabOperationDetail -Operation $operation -Status $statuses[$selection] -IncludeImpact
+            }
+            else
+            {
+                Invoke-M365DscAzureLabOperation -Id $selection -ErrorAction Stop
+                continue
+            }
+            $null = Read-M365DscValidatedInput -Prompt 'Back' -Rules 'Enter returns to menu.' -AllowEmpty -Validate {
+                param($Value) if ($Value) { 'Press Enter, or q to return to the menu.' }
+            }
         }
         catch
         {
@@ -387,4 +519,4 @@ function Start-M365DscAzureLabMenu
     }
 }
 
-Export-ModuleMember -Function Get-M365DscAzureLabOperation, Invoke-M365DscAzureLabOperation, Start-M365DscAzureLabMenu
+Export-ModuleMember -Function Get-M365DscAzureLabOperation, Get-M365DscAzureLabStatus, Invoke-M365DscAzureLabOperation, Start-M365DscAzureLabMenu

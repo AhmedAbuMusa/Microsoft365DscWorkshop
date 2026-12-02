@@ -18,7 +18,8 @@
     Every start lists GitHub branches and synchronizes the runner's selected pipeline
     branch into Azure DevOps and its local checkout. A changed development revision repeats local preparation and build setup,
     not successful tenant, DevOps, VM, or agent provisioning. Completed checkpoints
-    are retained until -Restart or a change to the deployment configuration.
+    are retained per deployment. Configuration changes invalidate affected phases;
+    -Restart archives the current checkpoint before starting over.
     Routine output is written to a private, timestamped log under
     %LOCALAPPDATA%\Microsoft365DscWorkshop\AzureLabBootstrap\Logs.
 #>
@@ -40,10 +41,15 @@ param
 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\InteractiveInput.ps1"
+. "$PSScriptRoot\BootstrapCheckpointStore.ps1"
 . "$PSScriptRoot\Azure\PipelineCredentials.ps1"
 . "$PSScriptRoot\Azure\PipelineConfiguration.ps1"
 $script:BootstrapPhase = 0
 $script:BootstrapPhaseCount = 13
+$script:BootstrapCheckpointLease = $null
+$script:BootstrapCheckpointStoreDirectory = $null
+$script:BootstrapLegacyCheckpointPath = $null
+$script:BootstrapIdentityNames = @{}
 $previousSecretBackend = $env:M365DSC_SECRET_BACKEND
 $previousPublicOnly = $env:M365DSC_KEYVAULT_PUBLIC_ONLY
 
@@ -242,13 +248,38 @@ function Install-BicepCliFromRelease
 
 function Save-BootstrapCheckpoint
 {
+    $rootVariable = Get-Variable -Name repositoryRoot -ErrorAction SilentlyContinue
+    if ($rootVariable -and -not [string]::IsNullOrWhiteSpace($rootVariable.Value))
+    {
+        $contextArguments = @{ RepositoryRoot = $rootVariable.Value }
+        $backendVariable = Get-Variable -Name SecretBackend -ErrorAction SilentlyContinue
+        if ($backendVariable -and -not [string]::IsNullOrWhiteSpace($backendVariable.Value))
+        {
+            $contextArguments.SecretBackend = $backendVariable.Value
+        }
+        $context = Get-M365DscBootstrapCheckpointContext @contextArguments
+        if ($context) { $script:BootstrapCheckpoint.StatusContext = $context }
+    }
     $checkpointDirectory = Split-Path -Path $script:BootstrapCheckpointPath -Parent
-    $null = New-Item -ItemType Directory -Path $checkpointDirectory -Force
+    $null = New-Item -ItemType Directory -Path $checkpointDirectory -Force -ErrorAction Stop
     $temporaryPath = "$($script:BootstrapCheckpointPath).$PID.tmp"
     $script:BootstrapCheckpoint |
-        ConvertTo-Json -Depth 5 |
-        Set-Content -LiteralPath $temporaryPath -Encoding utf8
-    Move-Item -LiteralPath $temporaryPath -Destination $script:BootstrapCheckpointPath -Force
+        ConvertTo-Json -Depth 10 |
+        Set-Content -LiteralPath $temporaryPath -Encoding utf8 -ErrorAction Stop
+    Move-Item -LiteralPath $temporaryPath -Destination $script:BootstrapCheckpointPath -Force -ErrorAction Stop
+    $storeVariable = Get-Variable -Name BootstrapCheckpointStoreDirectory -Scope Script -ErrorAction SilentlyContinue
+    if ($storeVariable -and $storeVariable.Value -and $script:BootstrapCheckpoint['DeploymentId'])
+    {
+        Set-M365DscBootstrapCheckpointBinding -RepositoryRoot $rootVariable.Value `
+            -CheckpointDirectory $storeVariable.Value -DeploymentId $script:BootstrapCheckpoint.DeploymentId `
+            -Context $script:BootstrapCheckpoint.StatusContext
+        if ($script:BootstrapLegacyCheckpointPath)
+        {
+            Complete-M365DscBootstrapCheckpointMigration -CheckpointDirectory $storeVariable.Value `
+                -LegacyPath $script:BootstrapLegacyCheckpointPath -CheckpointPath $script:BootstrapCheckpointPath
+            $script:BootstrapLegacyCheckpointPath = $null
+        }
+    }
 }
 
 function Update-BootstrapCheckpointSchema
@@ -281,6 +312,35 @@ function Update-BootstrapCheckpointSchema
     }
 }
 
+function Set-BootstrapStageState
+{
+    param
+    (
+        [Parameter(Mandatory)]
+        [string]$Name,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('Running', 'Completed', 'Failed', 'Cancelled')]
+        [string]$Status
+    )
+
+    if (-not $script:BootstrapCheckpoint['StageStates'])
+    {
+        $script:BootstrapCheckpoint['StageStates'] = @{}
+    }
+    $process = [Diagnostics.Process]::GetCurrentProcess()
+    try
+    {
+        $script:BootstrapCheckpoint.StageStates[$Name] = @{
+            Status = $Status
+            UpdatedAtUtc = [DateTime]::UtcNow.ToString('o')
+            ProcessId = $PID
+            ProcessStartTimeUtc = $process.StartTime.ToUniversalTime().ToString('o')
+        }
+    }
+    finally { $process.Dispose() }
+}
+
 function Invoke-BootstrapStage
 {
     param
@@ -311,6 +371,7 @@ function Invoke-BootstrapStage
             return
         }
         $script:BootstrapCheckpoint.CurrentStage = $Name
+        Set-BootstrapStageState -Name $Name -Status Running
         Save-BootstrapCheckpoint
         & $Action *>&1 | Write-M365DscBootstrapOutput -LogPath $script:BootstrapLogPath
         $script:BootstrapCheckpoint.CompletedStages = @(
@@ -318,6 +379,7 @@ function Invoke-BootstrapStage
             $Name
         ) | Select-Object -Unique
         $script:BootstrapCheckpoint.CurrentStage = $null
+        Set-BootstrapStageState -Name $Name -Status Completed
         Save-BootstrapCheckpoint
         $phaseStatus = 'Completed'
     }
@@ -327,6 +389,22 @@ function Invoke-BootstrapStage
         if (Test-M365DscInputCancellation -ErrorRecord $_)
         {
             $phaseStatus = 'Cancelled'
+        }
+        try
+        {
+            $script:BootstrapCheckpoint.CompletedStages = @(
+                $script:BootstrapCheckpoint.CompletedStages | Where-Object { $_ -ne $Name }
+            )
+            $script:BootstrapCheckpoint.CurrentStage = $Name
+            Set-BootstrapStageState -Name $Name -Status $phaseStatus
+            Save-BootstrapCheckpoint
+        }
+        catch
+        {
+            Write-Warning 'Unable to persist the bootstrap stage outcome; the saved checkpoint may be stale.' -WarningAction Continue
+        }
+        if ($phaseStatus -eq 'Cancelled')
+        {
             Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message 'Input cancelled by the operator.' -Level Phase
         }
         else { Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message "$($_ | Out-String)`n$($_.Exception)`n$($_.ScriptStackTrace)" -Level Error }
@@ -408,17 +486,33 @@ function Update-BootstrapProjectRecoveryCheckpoint
     $Identity.ProjectName = $projectName
     $Identity.LocalPath = $localPath
     $identityHash = Get-BootstrapIdentityHash -Identity $Identity
-    $script:BootstrapCheckpointPath = Join-Path (Split-Path $script:BootstrapCheckpointPath -Parent) "$identityHash.json"
-    $script:BootstrapCheckpoint = @{
-        SchemaVersion = 4
-        Fingerprint = $identityHash
-        CompletedStages = @()
-        CurrentStage = 'import-repository'
+    $deploymentId = Get-M365DscBootstrapDeploymentId -Identity $Identity
+    $configurationHashes = Get-M365DscBootstrapConfigurationHashes -Identity $Identity -IdentityNames $script:BootstrapIdentityNames
+    if ($script:BootstrapCheckpoint['DeploymentId'] -eq $deploymentId)
+    {
+        $null = Update-M365DscBootstrapCheckpointConfiguration -Checkpoint $script:BootstrapCheckpoint -ConfigurationHashes $configurationHashes
+        $script:BootstrapCheckpoint.Fingerprint = $identityHash
     }
+    else
+    {
+        $storeDirectory = if ($script:BootstrapCheckpointStoreDirectory) { $script:BootstrapCheckpointStoreDirectory }
+            else { Split-Path $script:BootstrapCheckpointPath -Parent }
+        $plan = Get-M365DscBootstrapCheckpointPlan -Identity $Identity -LegacyFingerprint $identityHash `
+            -RepositoryRoot $repositoryRoot -CheckpointDirectory $storeDirectory -Restart
+        if ($script:BootstrapCheckpointLease) { $script:BootstrapCheckpointLease.Dispose() }
+        $script:BootstrapCheckpointLease = $plan.Lease
+        $script:BootstrapCheckpointStoreDirectory = $storeDirectory
+        $script:BootstrapCheckpointPath = $plan.Path
+        $script:BootstrapCheckpoint = $plan.Checkpoint
+        $script:BootstrapLegacyCheckpointPath = $plan.LegacyPath
+        $null = Update-M365DscBootstrapCheckpointConfiguration -Checkpoint $script:BootstrapCheckpoint -ConfigurationHashes $configurationHashes
+    }
+    $script:BootstrapCheckpoint.CurrentStage = 'import-repository'
+    Set-BootstrapStageState -Name import-repository -Status Running
     $script:ProjectName = $projectName
     $script:ResolvedLocalPath = $localPath
     Save-BootstrapCheckpoint
-    Write-Host "[Project recovery] Selected '$projectName' at '$localPath'. A new configuration checkpoint will recheck provisioning; previous checkpoints and Azure resources are retained." -ForegroundColor Yellow
+    Write-Host "[Project recovery] Selected '$projectName' at '$localPath'. The current deployment checkpoint will recheck affected provisioning; other deployments and Azure resources are retained." -ForegroundColor Yellow
     return $true
 }
 
@@ -1368,8 +1462,16 @@ try
                 $resumeIdentity.KeyVaultNetworking = $keyVaultNetworking
             }
             $identityHash = Get-BootstrapIdentityHash -Identity $resumeIdentity
-            $checkpointDirectory = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'Microsoft365DscWorkshop\AzureLabBootstrap'
-            $script:BootstrapCheckpointPath = Join-Path -Path $checkpointDirectory -ChildPath "$identityHash.json"
+            $script:BootstrapIdentityNames = @{}
+            foreach ($environmentName in $script:EnvironmentNames)
+            {
+                $script:BootstrapIdentityNames[$environmentName] = @(
+                    $sourceDatum.Global.Azure.Environments[$environmentName].Identities |
+                        ForEach-Object { [string]$_.Name } | Sort-Object
+                )
+            }
+            $configurationHashes = Get-M365DscBootstrapConfigurationHashes -Identity $resumeIdentity -IdentityNames $script:BootstrapIdentityNames
+            $script:BootstrapCheckpointStoreDirectory = Join-Path $env:LOCALAPPDATA 'Microsoft365DscWorkshop\AzureLabBootstrap'
             $allowedStages = @(
                 'bootstrap-project-settings'
                 'import-repository'
@@ -1384,56 +1486,46 @@ try
                 'configure-agents'
             )
 
-            if (-not $Restart -and (Test-Path -LiteralPath $script:BootstrapCheckpointPath -PathType Leaf))
+            $plan = Get-M365DscBootstrapCheckpointPlan -Identity $resumeIdentity -LegacyFingerprint $identityHash `
+                -RepositoryRoot $repositoryRoot -CheckpointDirectory $script:BootstrapCheckpointStoreDirectory -Restart:$Restart
+            $script:BootstrapCheckpointLease = $plan.Lease
+            $script:BootstrapCheckpointPath = $plan.Path
+            $script:BootstrapCheckpoint = $plan.Checkpoint
+            $script:BootstrapLegacyCheckpointPath = $plan.LegacyPath
+            try
             {
-                try
+                $checkpointMigrated = Update-BootstrapCheckpointSchema -Checkpoint $script:BootstrapCheckpoint
+                $savedStages = @($script:BootstrapCheckpoint.CompletedStages)
+                if (@($savedStages | Where-Object { $_ -notin $allowedStages }).Count -gt 0 -or
+                    ($script:BootstrapCheckpoint.CurrentStage -and $script:BootstrapCheckpoint.CurrentStage -notin $allowedStages))
                 {
-                    $script:BootstrapCheckpoint = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw |
-                        ConvertFrom-Json -AsHashtable -ErrorAction Stop
-                        $checkpointMigrated = Update-BootstrapCheckpointSchema -Checkpoint $script:BootstrapCheckpoint
-                        $savedStages = @($script:BootstrapCheckpoint.CompletedStages)
-                        if ($script:BootstrapCheckpoint.Fingerprint -ne $identityHash -or
-                            @($savedStages | Where-Object { $_ -notin $allowedStages }).Count -gt 0 -or
-                            ($script:BootstrapCheckpoint.CurrentStage -and $script:BootstrapCheckpoint.CurrentStage -notin $allowedStages))
-                        {
-                            throw 'The checkpoint schema or contents are invalid.'
-                        }
-
-                        $script:BootstrapCheckpoint.CompletedStages = $savedStages
-                        if ($checkpointMigrated)
-                        {
-                            Save-BootstrapCheckpoint
-                            Write-Host 'Updated the saved checkpoint and will repeat machine preparation, which may have stopped early in a previous run.' -ForegroundColor Yellow
-                        }
-                        if ($script:BootstrapCheckpoint.CurrentStage)
-                        {
-                            Write-Host "Resuming by retrying the previously interrupted stage '$($script:BootstrapCheckpoint.CurrentStage)'." -ForegroundColor Yellow
-                        }
-                        else
-                        {
-                            Write-Host 'Resuming from the last successfully completed stage.' -ForegroundColor Yellow
-                        }
-                    }
-                    catch
-                    {
-                        throw "Could not load the Azure lab resume checkpoint '$script:BootstrapCheckpointPath'. Use -Restart to discard it and start over. $($_.Exception.Message)"
-                    }
+                    throw 'The checkpoint contains unknown stages.'
                 }
-                else
+                $script:BootstrapCheckpoint.CompletedStages = $savedStages
+                $invalidateUnknown = -not $script:BootstrapCheckpoint['ConfigurationHashes'] -and
+                    $script:BootstrapCheckpoint.Fingerprint -ne $identityHash
+                $invalidated = @(Update-M365DscBootstrapCheckpointConfiguration -Checkpoint $script:BootstrapCheckpoint `
+                    -ConfigurationHashes $configurationHashes -InvalidateUnknown:$invalidateUnknown)
+                $script:BootstrapCheckpoint.Fingerprint = $identityHash
+                Save-BootstrapCheckpoint
+                if ($checkpointMigrated)
                 {
-                    if ($Restart -and (Test-Path -LiteralPath $script:BootstrapCheckpointPath -PathType Leaf))
-                    {
-                        Write-Host 'Discarding the saved Azure lab checkpoint and starting over.' -ForegroundColor Yellow
-                    }
-
-                    $script:BootstrapCheckpoint = @{
-                        SchemaVersion   = 4
-                        Fingerprint     = $identityHash
-                        CompletedStages = @()
-                        CurrentStage    = $null
-                    }
+                    Write-Host 'Updated the saved checkpoint schema; imported-checkout setup will be rechecked.' -ForegroundColor Yellow
                 }
-
+                if ($invalidated.Count)
+                {
+                    Write-Host "Configuration changed. Rechecking: $($invalidated -join ', '). Other completed phases are retained." -ForegroundColor Yellow
+                }
+                Write-Host "Current deployment checkpoint: $script:BootstrapCheckpointPath" -ForegroundColor DarkGray
+                if ($script:BootstrapCheckpoint.CurrentStage)
+                {
+                    Write-Host "Resuming by retrying the previously interrupted stage '$($script:BootstrapCheckpoint.CurrentStage)'." -ForegroundColor Yellow
+                }
+            }
+            catch
+            {
+                throw "Could not initialize the current Azure lab checkpoint '$script:BootstrapCheckpointPath'. Use -Restart to archive it and start over. $($_.Exception.Message)"
+            }
                 $sourceDatum = $null
             } *>&1 | Write-M365DscBootstrapOutput -LogPath $script:BootstrapLogPath
     $sourceProjectSettings = $null
@@ -1449,6 +1541,7 @@ catch
         Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message 'Input cancelled by the operator.' -Level Phase
     }
     else { Write-M365DscBootstrapLog -LogPath $script:BootstrapLogPath -Message "$($_ | Out-String)`n$($_.Exception)`n$($_.ScriptStackTrace)" -Level Error }
+    if ($script:BootstrapCheckpointLease) { $script:BootstrapCheckpointLease.Dispose(); $script:BootstrapCheckpointLease = $null }
     if (Get-Command Close-M365DscSecretStore -ErrorAction SilentlyContinue) { Close-M365DscSecretStore }
     $env:M365DSC_SECRET_BACKEND = $previousSecretBackend
     $env:M365DSC_KEYVAULT_PUBLIC_ONLY = $previousPublicOnly
@@ -1514,7 +1607,7 @@ try
                         throw "Credential storage setup for the new project failed with exit code $LASTEXITCODE."
                     }
                 }
-                $script:BootstrapCheckpoint.CompletedStages = @('bootstrap-project-settings')
+                if ($projectChanged) { $script:BootstrapCheckpoint.CompletedStages = @('bootstrap-project-settings') }
                 Save-BootstrapCheckpoint
             }
         }
@@ -1771,6 +1864,7 @@ catch
 }
 finally
 {
+    if ($script:BootstrapCheckpointLease) { $script:BootstrapCheckpointLease.Dispose(); $script:BootstrapCheckpointLease = $null }
     Write-Host "Detailed bootstrap log: $script:BootstrapLogPath" -ForegroundColor DarkCyan
     Restore-GitAuthorizationHeader
     if (Get-Command Close-M365DscSecretStore -ErrorAction SilentlyContinue) { Close-M365DscSecretStore }

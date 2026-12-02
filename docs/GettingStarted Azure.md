@@ -24,7 +24,7 @@ Use an elevated PowerShell 7.6.10 or later terminal for **bootstrap** or **prep*
 
 ```powershell
 .\Start-Azure-Lab-Bootstrapper.ps1 -ListOperations |
-    Format-Table Id, Category, DependsOn, DependsOnAny, PrerequisiteNotes, Description -Wrap
+    Format-List Id, Category, Description, DependsOn, DependsOnAny, PrerequisiteNotes, FollowUp
 ```
 
 The menu includes the full bootstrap, standalone KDBX initialization, and every numbered operation in `lab/Azure`: machine preparation, project Key Vault credentials, repository import, application registration, connection tests, Azure DevOps configuration, YAML previews, VM creation, agent setup, pipeline execution/cancellation/requeue, drift exercises, and worker start/stop/removal. Helper libraries are intentionally not executable menu entries. The app-registration operation is `10 Setup App Registrations.ps1`. The adjacent credential-storage options are:
@@ -37,7 +37,9 @@ The KDBX initializer saves the database path but does not switch the selected se
 - Each operation line ends with the called script's filename in brackets. Select a displayed number or operation ID. `0`, `q`, `quit`, or `exit` leaves the menu. Invalid entries offer Retry/Cancel. Cancelling an operation's input returns to the menu.
 - The order follows the standalone workflow: preparation, backend credentials, repository/app setup and validation, worker creation/start/agent setup, pipeline execution and recovery, drift previews and exercises, then shutdown and removal. Full **bootstrap** remains the first shortcut for complete setup. Use operation IDs for stable selections; displayed numbers can change.
 - Every operation has a **Depends on** line listing direct prerequisites by operation ID; those operations' own prerequisites also apply. `+` means all listed prerequisites; `OR` means the credential initializer for the selected backend, not both. Notes identify conditional steps such as starting stopped workers, deploying the Test baseline before applying drift, and needing a canceled run before requeue. A completed bootstrap can satisfy setup prerequisites. These are guidance, not live readiness checks: selecting an operation does not automatically run its dependencies.
-- Color legend (also displayed in the menu): **Cyan** = setup/provisioning; **Green** = read-only validation/previews; **Magenta** = pipeline execution/tenant-changing exercises; **Yellow** = worker power changes/pipeline interruption; **Red** = destructive cleanup; **DarkGray** = dependency guidance. Colors identify operation type, never completion or readiness. Labels and notes remain readable without color; existing change confirmations still apply.
+- Every operation also has a yellow **Follow-up** line describing the remaining operations needed to finish setup, recover from changes, or return to service. The guidance is repeated after successful execution. `->` means then; `OR` means choose an alternative, not run both. Skip unchanged completed setup stages; initial setup is most safely handled by **bootstrap**. These plans do not inspect live readiness or automatically execute additional operations.
+- **Stable provisioning** here means working tenant application connections, delivered pipeline credentials, compiled pipeline YAML, and configured/running workers whose expected agents are Online with the correct environment capabilities. This does not require deploying DSC configuration or running every pipeline. Intentionally stopped/decommissioned workers are valid lifecycle end states, but are not pipeline-ready. Drift previews need no recovery; applied drift requires the same exercise's restore mode and rollback file, followed by verification.
+- Color legend (also displayed in the menu): **Cyan** = setup/provisioning; **Green** = read-only validation/previews; **Magenta** = pipeline execution/tenant-changing exercises; **Yellow** = follow-up guidance, worker power changes, and pipeline interruption; **Red** = destructive cleanup; **DarkGray** = dependency guidance. Colors identify operation type or guidance, never completion or readiness. Labels and notes remain readable without color; existing change confirmations still apply.
 - Operations run **one at a time**, in new profile-free PowerShell processes, with interactive secret-store and authentication prompts. No terminal restart is needed before or afterward. Parent-session modules, location, and variables remain unchanged; in-memory credentials are not transferred.
 - Execution uses only the explicit catalog of scripts in this development checkout, never arbitrary command text or scripts from the imported pipeline checkout. Child working directories and restored dependency search paths are set to this checkout.
 - Environment-aware operations accept comma-separated environment names. Enter selects all configured environments except for YAML previews, which require explicit environments and a pipeline branch. Pipeline operations accept selected pipeline names; their existing defaults and branch behavior remain unchanged.
@@ -46,6 +48,23 @@ The KDBX initializer saves the database path but does not switch the selected se
 - Preparation and full bootstrap can restore/install their own prerequisites. Other operations require restored dependencies and their normal prerequisite stages. The launcher does not automatically provision missing resources. Standalone operations use the saved secret backend. Advanced script-specific options (for example credential rotation, bootstrap `-Restart`, or pipeline timeouts) remain available by invoking the underlying scripts directly.
 
 The full bootstrap retains its existing private logs. The menu does not create transcripts or persist entered credentials.
+
+### Standalone KDBX credential follow-up
+
+The standalone **devops** operation configures pipelines but does not publish KDBX
+pipeline credentials. Before **yaml**, publish them with the operator-side script,
+using your configured environment names:
+
+```powershell
+& '.\lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1' -EnvironmentName Dev,Test
+```
+
+This is not a separate numbered menu operation. Full **bootstrap** includes this
+publication and YAML validation in its Azure DevOps stage. If credentials change
+after a completed bootstrap, explicitly republish and validate them: resuming
+completed checkpoints alone does not guarantee those stages run again.
+After **requeue**, monitor replacement runs in Azure DevOps; queuing a run is not
+confirmation that it completed successfully.
 
 ## Automated bootstrap
 

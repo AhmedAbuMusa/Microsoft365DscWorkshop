@@ -8,6 +8,7 @@ function Get-M365DscAzureLabOperation
     @(
         @{
             Id = 'bootstrap'; Category = 'Setup'; Script = 'lab\Start Azure Lab.ps1'
+            FollowUp = 'None after a successful full run; confirm expected agents are Online. Deploying tenant configuration is a separate workflow.'
             DependsOn = @(); DependsOnAny = @()
             PrerequisiteNotes = 'None; orchestrates setup through agents and retains completed checkpoints.'
             Description = 'Full resumable Azure lab bootstrap (recommended first run). Requires elevation.'
@@ -15,6 +16,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'prep'; Category = 'Setup'; Script = 'lab\Azure\00 Prep.ps1'
+            FollowUp = 'Initial setup: (credentials OR kdbx-credentials) -> import -> apps -> connections -> devops -> yaml -> create -> agents; or use bootstrap.'
             DependsOn = @(); DependsOnAny = @()
             PrerequisiteNotes = 'None; use elevation. Standalone steps also need restored workshop dependencies.'
             Description = 'Prepare the local machine and project settings. Requires elevation.'
@@ -22,6 +24,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'credentials'; Category = 'Setup'; Script = 'lab\Azure\04 Setup Project Settings Key Vault.ps1'
+            FollowUp = 'Initial setup: import -> apps -> connections -> devops -> yaml -> create -> agents. For an existing lab, revisit only consumers affected by credential changes.'
             DependsOn = @('prep'); DependsOnAny = @()
             PrerequisiteNotes = 'KeyVault backend only; alternative to kdbx-credentials.'
             Description = 'Configure project credential storage in Key Vault (KeyVault backend only).'
@@ -29,6 +32,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'kdbx-credentials'; Category = 'Setup'; Script = 'lab\Azure\04 Setup Project Settings KDBX.ps1'
+            FollowUp = 'Unlock only: none. Initial setup: import -> apps -> connections -> devops -> publish pipeline secrets (see guide) -> yaml -> create -> agents.'
             DependsOn = @('prep'); DependsOnAny = @()
             PrerequisiteNotes = 'Kdbx backend only; alternative to credentials. Select the backend through bootstrap.'
             Description = 'Initialize or unlock KDBX project credential storage (no Key Vault access).'
@@ -36,6 +40,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'import'; Category = 'Setup'; Script = 'lab\Azure\05 Import GitHub Repository.ps1'
+            FollowUp = 'Initial setup: apps -> connections -> devops -> yaml -> create -> agents. After a branch/content change: devops -> yaml; Kdbx secrets must be published before yaml.'
             DependsOn = @('prep'); DependsOnAny = @('credentials', 'kdbx-credentials')
             PrerequisiteNotes = 'Use the credential operation for the selected backend.'
             Description = 'Import or synchronize GitHub content into Azure DevOps and its local pipeline checkout.'
@@ -43,6 +48,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'apps'; Category = 'Setup'; Script = 'lab\Azure\10 Setup App Registrations.ps1'
+            FollowUp = 'connections -> devops -> yaml; then create -> agents if workers are missing, or agents if certificates changed. Kdbx: publish pipeline secrets before yaml.'
             DependsOn = @('prep'); DependsOnAny = @('credentials', 'kdbx-credentials')
             PrerequisiteNotes = 'Use the credential operation for the selected backend.'
             Description = 'Create or reuse tenant app registrations using the configured secret backend.'
@@ -50,6 +56,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'connections'; Category = 'Validation'; Script = 'lab\Azure\11 Test Connection.ps1'
+            FollowUp = 'If setup is incomplete: devops -> yaml -> create -> agents (skip unchanged completed stages). Otherwise none; this test does not create missing resources.'
             DependsOn = @('apps'); DependsOnAny = @()
             PrerequisiteNotes = ''
             Description = 'Test configured tenant application connections.'
@@ -57,6 +64,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'devops'; Category = 'Setup'; Script = 'lab\Azure\20 Configure AzDo Project.ps1'
+            FollowUp = 'Kdbx: publish pipeline secrets separately (see guide), then yaml. Next create -> agents if missing, or agents if registration/configuration changed.'
             DependsOn = @('import', 'apps'); DependsOnAny = @()
             PrerequisiteNotes = 'Run connections first to verify tenant authentication.'
             Description = 'Configure Azure DevOps environments, agents, pipelines, and pipeline credentials.'
@@ -64,6 +72,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'yaml'; Category = 'Validation'; Script = 'lab\Azure\21 Test Pipeline YAML.ps1'
+            FollowUp = 'If workers are missing: create -> agents; if only agent setup is missing: agents. Otherwise none; YAML compilation does not verify agent health.'
             DependsOn = @('devops'); DependsOnAny = @()
             PrerequisiteNotes = 'Needs the configured pipeline branch; does not need running workers.'
             Description = 'Compile pipeline YAML previews for a selected branch and environments; queues no runs.'
@@ -71,6 +80,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'create'; Category = 'Workers'; Script = 'lab\Azure\30 Create Agent VMs.ps1'
+            FollowUp = 'agents is required for new/recreated workers; run devops -> yaml first if not configured. VM creation alone does not make workers pipeline-ready.'
             DependsOn = @('apps'); DependsOnAny = @('credentials', 'kdbx-credentials')
             PrerequisiteNotes = 'Bicep must be installed; bootstrap installs it when needed.'
             Description = 'Create or reuse Azure worker VMs.'
@@ -78,6 +88,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'start'; Category = 'Workers'; Script = 'lab\Azure\88 Start Workers.ps1'
+            FollowUp = 'Confirm expected agents return Online; use agents only if registration/certificates need repair. Use requeue only for interrupted runs that should finish.'
             DependsOn = @('create'); DependsOnAny = @()
             PrerequisiteNotes = 'Only needed when existing workers are stopped; newly created VMs are already running.'
             Description = 'Start existing worker VMs.'
@@ -85,6 +96,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'agents'; Category = 'Workers'; Script = 'lab\Azure\31 Agent Setup.ps1'
+            FollowUp = 'Confirm expected agents are Online with the correct environment capabilities; run yaml if not yet validated. No tenant deployment is required to complete provisioning.'
             DependsOn = @('create', 'devops', 'apps'); DependsOnAny = @()
             PrerequisiteNotes = 'Workers must be running; use start if stopped.'
             Description = 'Install certificates and configure worker build agents.'
@@ -92,6 +104,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'sequential'; Category = 'Pipelines'; Script = 'lab\Azure\41 Run Pipelines Sequentially.ps1'
+            FollowUp = 'After success: none for provisioning. On failure, review partial changes, fix the cause, then rerun the selected pipeline; use requeue for canceled runs only.'
             DependsOn = @('devops', 'agents'); DependsOnAny = @()
             PrerequisiteNotes = 'Workers must be running (start if stopped); push the current development branch to Azure DevOps. Validate with yaml first.'
             Description = 'Queue selected pipelines sequentially and wait for completion.'
@@ -99,6 +112,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'parallel'; Category = 'Pipelines'; Script = 'lab\Azure\41 Run Pipelines In Parallel.ps1'
+            FollowUp = 'After success: none for provisioning. On failure, review partial changes, fix the cause, then rerun only affected pipelines; use requeue for canceled runs only.'
             DependsOn = @('devops', 'agents'); DependsOnAny = @()
             PrerequisiteNotes = 'Alternative to sequential, not a follow-up. Workers must be running (start if stopped); push the branch and validate with yaml first.'
             Description = 'Queue selected pipelines in parallel and wait for completion.'
@@ -106,6 +120,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'cancel'; Category = 'Pipelines'; Script = 'lab\Azure\42 Cancel Running Pipelines.ps1'
+            FollowUp = 'Review partially applied tenant changes. Use requeue only if canceled work should finish, then verify its result; cancellation does not roll back changes.'
             DependsOn = @('devops'); DependsOnAny = @()
             PrerequisiteNotes = 'Needs active runs, queued by sequential, parallel, or Azure DevOps directly.'
             Description = 'Cancel running instances of selected workshop pipelines.'
@@ -113,6 +128,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'requeue'; Category = 'Pipelines'; Script = 'lab\Azure\43 Requeue Canceled Pipelines.ps1'
+            FollowUp = 'Monitor replacement runs in Azure DevOps through successful completion; requeue only queues runs, it does not wait. Resolve failures before rerunning.'
             DependsOn = @('devops', 'agents'); DependsOnAny = @()
             PrerequisiteNotes = 'Needs canceled runs (cancel or Azure DevOps); workers must be running (start if stopped).'
             Description = 'Select and requeue canceled pipeline runs (default lookback: 30 days).'
@@ -120,6 +136,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'preview-drift'; Category = 'Validation'; Script = 'lab\Azure\46 Preview Delta Report Drift.ps1'
+            FollowUp = 'None: preview changes no tenant state. drift and drift-remaining are optional exercises, not requirements for stable provisioning.'
             DependsOn = @('apps'); DependsOnAny = @()
             PrerequisiteNotes = 'For meaningful results, first deploy the Test baseline using sequential or parallel with the push pipeline.'
             Description = 'Preview both drift exercises with WhatIf; no tenant changes.'
@@ -127,6 +144,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'drift'; Category = 'Exercises'; Script = 'lab\Azure\44 Introduce Delta Report Drift.ps1'
+            FollowUp = 'Preview: none. After apply: run drift in restore mode with its rollback file. After restore: verify the Test tenant, using the test pipeline via sequential OR parallel.'
             DependsOn = @('apps'); DependsOnAny = @()
             PrerequisiteNotes = 'Apply needs the Test baseline deployed via sequential or parallel (push); review preview-drift first. Restore needs this exercise''s rollback file.'
             Description = 'Preview, apply, or restore the first Test-tenant drift exercise.'
@@ -134,6 +152,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'drift-remaining'; Category = 'Exercises'; Script = 'lab\Azure\45 Introduce Remaining Delta Report Drift.ps1'
+            FollowUp = 'Preview: none. After apply: run drift-remaining in restore mode with its own rollback file. After restore: verify the Test tenant, using the test pipeline via sequential OR parallel.'
             DependsOn = @('apps'); DependsOnAny = @()
             PrerequisiteNotes = 'Same baseline as drift, but does not require running drift. Review preview-drift first; restore needs this exercise''s rollback file.'
             Description = 'Preview, apply, or restore the remaining Test-tenant drift exercise.'
@@ -141,6 +160,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'stop'; Category = 'Workers'; Script = 'lab\Azure\89 Stop Workers.ps1'
+            FollowUp = 'None if intentionally parked (not pipeline-ready). To resume: start -> confirm agents Online; use requeue only for interrupted runs that should finish.'
             DependsOn = @('create'); DependsOnAny = @()
             PrerequisiteNotes = 'Wait for pipeline runs to finish, or use cancel before stopping active workers.'
             Description = 'Stop and deallocate running worker VMs.'
@@ -148,6 +168,7 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'remove'; Category = 'Cleanup'; Script = 'lab\Azure\96 Remove Workers.ps1'
+            FollowUp = 'None if intentionally decommissioned (not pipeline-ready). To reprovision workers: create -> agents; run devops -> yaml first if that configuration also needs rebuilding.'
             DependsOn = @('create', 'devops', 'apps'); DependsOnAny = @()
             PrerequisiteNotes = 'Finish or cancel active runs first. stop is optional; removal is irreversible.'
             Description = 'Remove worker resources, worker identities, and agent registrations.'
@@ -274,6 +295,7 @@ function Invoke-M365DscAzureLabOperation
     $timer = [Diagnostics.Stopwatch]::StartNew()
     & "$PSScriptRoot\Invoke Isolated Script.ps1" @runnerArguments -ErrorAction Stop
     Write-Host "Operation '$Id' completed in $([math]::Round($timer.Elapsed.TotalSeconds, 1)) seconds." -ForegroundColor Green
+    Write-Host "Follow-up: $($operation.FollowUp)" -ForegroundColor Yellow
 }
 
 function Start-M365DscAzureLabMenu
@@ -288,7 +310,7 @@ function Start-M365DscAzureLabMenu
         Cyan = 'Setup and provisioning (changes resources/configuration)'
         Green = 'Read-only validation and previews'
         Magenta = 'Pipeline execution and tenant-changing exercises'
-        Yellow = 'Worker power changes and pipeline interruption'
+        Yellow = 'Follow-up actions, worker power changes, and pipeline interruption'
         Red = 'Destructive cleanup'
         DarkGray = 'Dependency guidance (not a live readiness check)'
     }
@@ -302,6 +324,8 @@ function Start-M365DscAzureLabMenu
             Write-Host ("  {0}: {1}" -f $color, $legend[$color]) -ForegroundColor $color
         }
         Write-Host 'Dependencies are direct prerequisites; their own prerequisites also apply. Bootstrap can satisfy setup prerequisites.'
+        Write-Host 'Provisioning target: tenant connections, pipeline credentials/YAML, and running workers with Online agents. Tenant deployment is separate.'
+        Write-Host 'Follow-up plans are conditional guidance, not live readiness checks or automatic execution. -> means then; OR means choose one.'
         for ($index = 0; $index -lt $operations.Count; $index++)
         {
             $operation = $operations[$index]
@@ -317,6 +341,7 @@ function Start-M365DscAzureLabMenu
             )
             $dependencyText = if ($dependencies.Count) { $dependencies -join ' + ' } else { 'none' }
             Write-Host ("     Depends on: {0}. {1}" -f $dependencyText, $operation.PrerequisiteNotes).TrimEnd() -ForegroundColor DarkGray
+            Write-Host "     Follow-up: $($operation.FollowUp)" -ForegroundColor Yellow
         }
         Write-Host '[ 0] Exit'
         try

@@ -116,7 +116,7 @@ Describe 'Azure lab menu and dispatch' {
         $answers.Count | Should -Be 0
     }
 
-    It 'Renders dependency guidance for each operation and explains every operation color' {
+    It 'Renders dependency and follow-up guidance for every operation and explains the colors' {
             $rendered = [Collections.Generic.List[object]]::new()
             Mock Write-Host -ModuleName AzureLabManagement {
                 $rendered.Add(@{ Text = [string]$Object; Color = [string]$ForegroundColor })
@@ -126,6 +126,7 @@ Describe 'Azure lab menu and dispatch' {
 
             $operations = @(Get-M365DscAzureLabOperation)
             @($rendered | Where-Object { $_.Text -like '     Depends on:*' }).Count | Should -Be $operations.Count
+            @($rendered | Where-Object { $_.Text -like '     Follow-up:*' }).Count | Should -Be $operations.Count
             foreach ($operation in $operations)
             {
                 $line = $rendered | Where-Object { $_.Text -like "*] $($operation.Id) - *" }
@@ -139,11 +140,34 @@ Describe 'Azure lab menu and dispatch' {
                 {
                     $guidance.Text | Should -Match "\b$([regex]::Escape($dependency))\b"
                 }
+                $operation.FollowUp | Should -Not -BeNullOrEmpty
+                $followUp = $rendered[$lineIndex + 2]
+                $followUp.Text | Should -Be "     Follow-up: $($operation.FollowUp)"
+                $followUp.Color | Should -Be Yellow
             }
             ($rendered | Where-Object { $_.Text -like '*] remove - *' }).Color | Should -Be Red
             ($rendered | Where-Object { $_.Text -like '*] preview-drift - *' }).Color | Should -Be Green
             ($rendered.Text -join "`n") | Should -Match 'OR kdbx-credentials; selected backend'
+            ($rendered.Text -join "`n") | Should -Match 'not live readiness checks or automatic execution'
+            ($rendered | Where-Object { $_.Text -like '  Yellow:*' }).Text | Should -Match 'Follow-up'
             Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
+    }
+
+    It 'Repeats the selected follow-up after successful execution without running trailing operations' {
+        $messages = [Collections.Generic.List[string]]::new()
+        Mock Write-Host -ModuleName AzureLabManagement { $messages.Add([string]$Object) }
+        foreach ($answer in '', 'RUN') { $answers.Enqueue($answer) }
+
+        Invoke-M365DscAzureLabOperation -Id create
+
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json
+        $invocation.ScriptPath | Should -Be (Join-Path $fixtureRoot 'lab\Azure\30 Create Agent VMs.ps1')
+        $messages[-2] | Should -Match "^Operation 'create' completed"
+        $messages[-1] | Should -Match '^Follow-up: agents is required for new/recreated workers'
+        Should -Invoke Write-Host -ModuleName AzureLabManagement -Times 1 -ParameterFilter {
+            $Object -like 'Follow-up:*' -and $ForegroundColor -eq 'Yellow'
+        }
+        $answers.Count | Should -Be 0
     }
 
     It 'Treats <Answer> as a clean menu exit without executing a script' -ForEach @(
@@ -158,6 +182,9 @@ Describe 'Azure lab menu and dispatch' {
         foreach ($answer in 'Test', '') { $answers.Enqueue($answer) }
         Invoke-M365DscAzureLabOperation -Id remove
         Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
+        Should -Invoke Write-Host -ModuleName AzureLabManagement -Times 0 -ParameterFilter {
+            $Object -like 'Follow-up:*'
+        }
     }
 
     It 'Dispatches KDBX initialization to its development-owned script with credentials collected only in the child' {

@@ -12,6 +12,41 @@ The VM agents run the workshop pipelines and apply the DSC configuration to thei
 - Permission to create a PAT for the Azure DevOps organization with the scopes needed to create projects and repositories, push code, and manage pipelines, environments, and agent pools. The bootstrap opens the PAT page for the configured organization and validates the token before saving it.
 - The Bicep CLI when creating new VMs. The automated bootstrapper checks PATH and common per-user install locations before using `winget`. If `winget` is unavailable, it downloads the official Windows release from `Azure/bicep` on GitHub, then verifies the CLI version.
 
+## Azure lab management menu
+
+From the development checkout, open the management menu:
+
+```powershell
+.\Start-Azure-Lab-Bootstrapper.ps1
+```
+
+Use an elevated PowerShell 7.6.10 or later terminal for **bootstrap** or **prep**; the launcher never elevates privileges automatically. The menu itself does not require restored workshop modules or Azure sign-in. Choose the full **bootstrap** for a first deployment or to resume its saved checkpoints. For an inventory without prompts or cloud access:
+
+```powershell
+.\Start-Azure-Lab-Bootstrapper.ps1 -ListOperations |
+    Format-Table Id, Category, DependsOn, DependsOnAny, PrerequisiteNotes, Description -Wrap
+```
+
+The menu includes the full bootstrap, standalone KDBX initialization, and every numbered operation in `lab/Azure`: machine preparation, project Key Vault credentials, repository import, application registration, connection tests, Azure DevOps configuration, YAML previews, VM creation, agent setup, pipeline execution/cancellation/requeue, drift exercises, and worker start/stop/removal. Helper libraries are intentionally not executable menu entries. The app-registration operation is `10 Setup App Registrations.ps1`. The adjacent credential-storage options are:
+
+- **credentials**: `04 Setup Project Settings Key Vault.ps1`, for the KeyVault backend only.
+- **kdbx-credentials**: `lab/Azure/04 Setup Project Settings KDBX.ps1`, to create or unlock the operator database and initialize project credentials without Key Vault access. It reuses the configured database path (or the initializer's default), with passphrase and credential prompts inside the isolated child.
+
+The KDBX initializer saves the database path but does not switch the selected secret backend. Use the full bootstrap to select and persist the backend used by subsequent operations. Unlocking the database in this operation does not leave it unlocked in later child processes.
+
+- Each operation line ends with the called script's filename in brackets. Select a displayed number or operation ID. `0`, `q`, `quit`, or `exit` leaves the menu. Invalid entries offer Retry/Cancel. Cancelling an operation's input returns to the menu.
+- The order follows the standalone workflow: preparation, backend credentials, repository/app setup and validation, worker creation/start/agent setup, pipeline execution and recovery, drift previews and exercises, then shutdown and removal. Full **bootstrap** remains the first shortcut for complete setup. Use operation IDs for stable selections; displayed numbers can change.
+- Every operation has a **Depends on** line listing direct prerequisites by operation ID; those operations' own prerequisites also apply. `+` means all listed prerequisites; `OR` means the credential initializer for the selected backend, not both. Notes identify conditional steps such as starting stopped workers, deploying the Test baseline before applying drift, and needing a canceled run before requeue. A completed bootstrap can satisfy setup prerequisites. These are guidance, not live readiness checks: selecting an operation does not automatically run its dependencies.
+- Color legend (also displayed in the menu): **Cyan** = setup/provisioning; **Green** = read-only validation/previews; **Magenta** = pipeline execution/tenant-changing exercises; **Yellow** = worker power changes/pipeline interruption; **Red** = destructive cleanup; **DarkGray** = dependency guidance. Colors identify operation type, never completion or readiness. Labels and notes remain readable without color; existing change confirmations still apply.
+- Operations run **one at a time**, in new profile-free PowerShell processes, with interactive secret-store and authentication prompts. No terminal restart is needed before or afterward. Parent-session modules, location, and variables remain unchanged; in-memory credentials are not transferred.
+- Execution uses only the explicit catalog of scripts in this development checkout, never arbitrary command text or scripts from the imported pipeline checkout. Child working directories and restored dependency search paths are set to this checkout.
+- Environment-aware operations accept comma-separated environment names. Enter selects all configured environments except for YAML previews, which require explicit environments and a pipeline branch. Pipeline operations accept selected pipeline names; their existing defaults and branch behavior remain unchanged.
+- Operations that change state display their impact and require `RUN`; worker removal requires `REMOVE WORKERS`. Enter defaults to cancellation. Existing script confirmations remain in place. Drift exercises default to `WhatIf` previews and also offer explicit apply/restore modes with rollback-file selection.
+- Errors are reported and return you to the menu without an automatic retry or rollback. Partial changes may remain. Select an operation again only after reviewing its error; the full bootstrap retains its existing checkpoint behavior. Ctrl+C interrupts execution; it does not undo changes.
+- Preparation and full bootstrap can restore/install their own prerequisites. Other operations require restored dependencies and their normal prerequisite stages. The launcher does not automatically provision missing resources. Standalone operations use the saved secret backend. Advanced script-specific options (for example credential rotation, bootstrap `-Restart`, or pipeline timeouts) remain available by invoking the underlying scripts directly.
+
+The full bootstrap retains its existing private logs. The menu does not create transcripts or persist entered credentials.
+
 ## Automated bootstrap
 
 `lab/Start Azure Lab.ps1` asks which secret backend to use on every run, including resumes. Press **Enter** for **Kdbx**, or select **KeyVault** when public endpoint access is permitted for every configured environment. The default is always KDBX, regardless of the previously saved choice. The legacy `-SecretBackend` argument is accepted for compatibility but does not bypass or answer the question. The non-secret selection is saved as `SecretStorage` in `source/Global/ProjectSettings.yml` for standalone scripts. One backend applies to the whole deployment; failures never silently switch backends.

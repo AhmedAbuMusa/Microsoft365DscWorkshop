@@ -1,13 +1,13 @@
 [CmdletBinding()]
 param(
     [string]$Path = $env:M365DSC_SECRET_STORE,
-    [string]$ProjectSettingsPath = "$PSScriptRoot\..\..\..\source\Global\ProjectSettings.yml",
-    [string]$AzureSettingsPath = "$PSScriptRoot\..\..\..\source\Global\Azure.yml"
+    [string]$ProjectSettingsPath = "$PSScriptRoot\..\..\source\Global\ProjectSettings.yml",
+    [string]$AzureSettingsPath = "$PSScriptRoot\..\..\source\Global\Azure.yml"
 )
 $ErrorActionPreference = 'Stop'
-. "$PSScriptRoot\..\..\InteractiveInput.ps1"
-& "$PSScriptRoot\Restore Dependencies.ps1"
-Import-Module $PSScriptRoot\Store.psm1 -Force -ErrorAction Stop
+. "$PSScriptRoot\..\InteractiveInput.ps1"
+& "$PSScriptRoot\..\Secrets\Kdbx\Restore Dependencies.ps1"
+Import-Module "$PSScriptRoot\..\Secrets\Kdbx\Store.psm1" -Force -ErrorAction Stop
 Import-Module powershell-yaml -ErrorAction Stop
 $configuredSettings = Get-Content -LiteralPath $ProjectSettingsPath -Raw -ErrorAction Stop |
     ConvertFrom-Yaml -ErrorAction Stop
@@ -42,7 +42,7 @@ if ([string]::IsNullOrWhiteSpace($Path)) { $Path = [string]$configuredSettings.S
 $Path = Resolve-M365DscKdbxPath -Path $Path
 Open-M365DscSecretStore -Path $Path -Create:(-not (Test-Path -LiteralPath $Path))
 $selectedPath = Resolve-M365DscKdbxPath
-$developmentRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
+$developmentRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $savedPath = if ($selectedPath.StartsWith($developmentRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))
 {
     [IO.Path]::GetRelativePath($developmentRoot, $selectedPath)

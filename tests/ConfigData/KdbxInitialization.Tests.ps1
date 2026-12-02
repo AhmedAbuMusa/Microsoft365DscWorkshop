@@ -2,7 +2,7 @@ BeforeAll {
     $env:PSModulePath += [IO.Path]::PathSeparator + (Join-Path $PSScriptRoot '..\..\output\RequiredModules')
     Import-Module powershell-yaml -ErrorAction Stop
     Import-Module $PSScriptRoot\..\..\lab\Secrets\Kdbx\Store.psm1 -Force
-    $initializer = "$PSScriptRoot\..\..\lab\Secrets\Kdbx\Initialize Operator.ps1"
+    $initializer = "$PSScriptRoot\..\..\lab\Azure\04 Setup Project Settings KDBX.ps1"
 }
 Describe 'KDBX initialization from available project YAML settings' {
     BeforeEach {
@@ -59,6 +59,9 @@ Describe 'KDBX initialization from available project YAML settings' {
         ($savedConfiguration | ConvertFrom-Yaml).SecretStorePath | Should -Be $databasePath
         Should -Invoke Set-M365DscSecretJson -Times 2 -Exactly
         Should -Invoke Open-M365DscSecretStore -Times 1 -Exactly -ParameterFilter { $Create -and -not $Password }
+        Should -Invoke Move-M365DscKdbxEnvironmentConfiguration -Times 1 -Exactly -ParameterFilter {
+            [IO.Path]::GetFullPath($Path) -eq [IO.Path]::GetFullPath("$PSScriptRoot\..\..\source\Global\Azure.yml")
+        }
     }
     It 'Rejects missing or placeholder non-secret settings without prompting for private replacements' {
         $config.ProjectName = '<ProjectName>'

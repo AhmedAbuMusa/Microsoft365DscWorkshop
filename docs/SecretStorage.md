@@ -37,6 +37,9 @@ applications are not migrated or removed by selecting KDBX.
 - `lab/Azure/AzHelpers.psm1`: existing Key Vault implementation and common Azure
   helpers; original Key Vault APIs remain available.
 - `lab/Secrets/KeyVault/PublicEndpoint.psm1`: public-only readiness guard.
+- `lab/Azure/04 Setup Project Settings KDBX.ps1` and
+  `lab/Azure/04 Setup Project Settings Key Vault.ps1`: parallel lab entry points for
+  initializing project credential storage with the selected backend.
 - `lab/Secrets/Kdbx/`: KDBX dependency restore, operator database, registration,
   protected worker certificate delivery, and native pipeline publishing.
 - `pipelines/`: one set of build/export/deployment workflows for both backends.
@@ -217,7 +220,7 @@ For manual operations, initialize/unlock the same database first:
 
 ```powershell
 $env:M365DSC_SECRET_BACKEND = 'Kdbx'
-& '.\lab\Secrets\Kdbx\Initialize Operator.ps1'
+& '.\lab\Azure\04 Setup Project Settings KDBX.ps1'
 & '.\lab\Azure\10 Setup App Registrations.ps1'
 # Continue the documented Azure scripts in this session.
 Close-M365DscSecretStore

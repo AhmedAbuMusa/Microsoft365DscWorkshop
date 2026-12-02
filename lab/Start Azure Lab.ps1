@@ -1265,7 +1265,7 @@ try
             if ($SecretBackend -eq 'Kdbx')
             {
                 if ($SecretStorePath) { $env:M365DSC_SECRET_STORE = $SecretStorePath }
-                Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Initialize Operator.ps1') -Arguments @{}
+                Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Azure\04 Setup Project Settings KDBX.ps1') -Arguments @{}
                 $sourceDatum = New-DatumStructure -DefinitionFile (Join-Path -Path $repositoryRoot -ChildPath 'source\Datum.yml')
                 $sourceDatum = Get-M365DscProjectConfiguration -Datum $sourceDatum
             }

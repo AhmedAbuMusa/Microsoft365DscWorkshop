@@ -1318,6 +1318,40 @@ param([string[]]$EnvironmentName, [string]$ResultPath, [switch]$InIsolatedProces
 
         { & $runner -ScriptPath $fixture } | Should -Throw '*failed with exit code 1*'
     }
+
+    It 'Propagates operator cancellation distinctly from an operation failure' {
+        $runner = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Invoke Isolated Script.ps1'
+        $fixture = Join-Path $TestDrive 'cancelled operation.ps1'
+        "throw [OperationCanceledException]::new('Input cancelled by the operator.')" |
+            Set-Content -LiteralPath $fixture
+        { & $runner -ScriptPath $fixture } | Should -Throw '*Input cancelled in the isolated process*'
+    }
+
+    It 'Supports ordinary scripts without an isolation switch and scopes module paths and working directory to the child' {
+        $runner = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Invoke Isolated Script.ps1'
+        $fixture = Join-Path $TestDrive 'ordinary operation.ps1'
+        $resultPath = Join-Path $TestDrive 'ordinary result.json'
+        $modulePath = Join-Path $TestDrive 'RequiredModules'
+        $null = New-Item -ItemType Directory -Path $modulePath -Force
+        @'
+param([string]$ResultPath, [switch]$Preview)
+@{
+    Preview = [bool]$Preview
+    ModulePath = ($env:PSModulePath -split [IO.Path]::PathSeparator)[0]
+    WorkingDirectory = (Get-Location).Path
+} | ConvertTo-Json | Set-Content -LiteralPath $ResultPath
+'@ | Set-Content -LiteralPath $fixture
+        $originalModulePath = $env:PSModulePath
+        $originalDirectory = (Get-Location).Path
+        & $runner -ScriptPath $fixture -Arguments @{ ResultPath = $resultPath; Preview = $true } `
+            -WorkingDirectory $TestDrive -RequiredModulesPath $modulePath
+        $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+        $result.Preview | Should -BeTrue
+        $result.ModulePath | Should -Be $modulePath
+        $result.WorkingDirectory | Should -Be $TestDrive
+        $env:PSModulePath | Should -Be $originalModulePath
+        (Get-Location).Path | Should -Be $originalDirectory
+    }
 }
 
 Describe 'Worker removal module loading' {
@@ -1769,7 +1803,7 @@ Describe 'Pipeline checkout mutation isolation' {
                 New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
                 Copy-Item -LiteralPath (Join-Path $actualSourceRoot $relativePath) -Destination $destination
             }
-            foreach ($relativePath in @('.local\Secrets\operator.kdbx','lab\Secrets\Kdbx\Store.psm1','lab\Secrets\Kdbx\Initialize Operator.ps1'))
+            foreach ($relativePath in @('.local\Secrets\operator.kdbx','lab\Secrets\Kdbx\Store.psm1','lab\Azure\04 Setup Project Settings KDBX.ps1'))
             {
                 $destination = Join-Path $sourceRoot $relativePath
                 New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
@@ -1967,7 +2001,7 @@ stages:
             (Get-FileHash -LiteralPath (Join-Path $pipelineRoot $relativePath)).Hash |
                 Should -Be (Get-FileHash -LiteralPath (Join-Path $sourceRoot $relativePath)).Hash
         }
-        foreach ($relativePath in @('.local\Secrets\operator.kdbx','lab\Secrets\Kdbx\Store.psm1','lab\Secrets\Kdbx\Initialize Operator.ps1'))
+        foreach ($relativePath in @('.local\Secrets\operator.kdbx','lab\Secrets\Kdbx\Store.psm1','lab\Azure\04 Setup Project Settings KDBX.ps1'))
         {
             Test-Path -LiteralPath (Join-Path $pipelineRoot $relativePath) | Should -BeFalse
         }

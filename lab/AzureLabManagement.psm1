@@ -1,0 +1,365 @@
+. "$PSScriptRoot\InteractiveInput.ps1"
+
+function Get-M365DscAzureLabOperation
+{
+    [CmdletBinding()]
+    param ()
+
+    @(
+        @{
+            Id = 'bootstrap'; Category = 'Setup'; Script = 'lab\Start Azure Lab.ps1'
+            DependsOn = @(); DependsOnAny = @()
+            PrerequisiteNotes = 'None; orchestrates setup through agents and retains completed checkpoints.'
+            Description = 'Full resumable Azure lab bootstrap (recommended first run). Requires elevation.'
+            Impact = 'Provisions cloud resources and configures the machine, tenants, and Azure DevOps. Azure charges apply.'
+        }
+        @{
+            Id = 'prep'; Category = 'Setup'; Script = 'lab\Azure\00 Prep.ps1'
+            DependsOn = @(); DependsOnAny = @()
+            PrerequisiteNotes = 'None; use elevation. Standalone steps also need restored workshop dependencies.'
+            Description = 'Prepare the local machine and project settings. Requires elevation.'
+            Impact = 'Installs modules for all users, configures remoting, Git, and Azure defaults.'
+        }
+        @{
+            Id = 'credentials'; Category = 'Setup'; Script = 'lab\Azure\04 Setup Project Settings Key Vault.ps1'
+            DependsOn = @('prep'); DependsOnAny = @()
+            PrerequisiteNotes = 'KeyVault backend only; alternative to kdbx-credentials.'
+            Description = 'Configure project credential storage in Key Vault (KeyVault backend only).'
+            Impact = 'Creates or reuses the project vault, assigns access, and stores securely entered credentials.'
+        }
+        @{
+            Id = 'kdbx-credentials'; Category = 'Setup'; Script = 'lab\Azure\04 Setup Project Settings KDBX.ps1'
+            DependsOn = @('prep'); DependsOnAny = @()
+            PrerequisiteNotes = 'Kdbx backend only; alternative to credentials. Select the backend through bootstrap.'
+            Description = 'Initialize or unlock KDBX project credential storage (no Key Vault access).'
+            Impact = 'Creates or unlocks the operator database, saves project credentials and its path, and migrates legacy tenant identifiers into encrypted storage. Does not switch the selected secret backend.'
+        }
+        @{
+            Id = 'import'; Category = 'Setup'; Script = 'lab\Azure\05 Import GitHub Repository.ps1'
+            DependsOn = @('prep'); DependsOnAny = @('credentials', 'kdbx-credentials')
+            PrerequisiteNotes = 'Use the credential operation for the selected backend.'
+            Description = 'Import or synchronize GitHub content into Azure DevOps and its local pipeline checkout.'
+            Impact = 'Creates or updates the Azure DevOps project, repository, branch, and pipeline checkout.'
+        }
+        @{
+            Id = 'apps'; Category = 'Setup'; Script = 'lab\Azure\10 Setup App Registrations.ps1'
+            DependsOn = @('prep'); DependsOnAny = @('credentials', 'kdbx-credentials')
+            PrerequisiteNotes = 'Use the credential operation for the selected backend.'
+            Description = 'Create or reuse tenant app registrations using the configured secret backend.'
+            Impact = 'Registers applications, grants permissions, and stores credentials. Does not request credential rotation.'
+        }
+        @{
+            Id = 'connections'; Category = 'Validation'; Script = 'lab\Azure\11 Test Connection.ps1'
+            DependsOn = @('apps'); DependsOnAny = @()
+            PrerequisiteNotes = ''
+            Description = 'Test configured tenant application connections.'
+            Impact = ''
+        }
+        @{
+            Id = 'devops'; Category = 'Setup'; Script = 'lab\Azure\20 Configure AzDo Project.ps1'
+            DependsOn = @('import', 'apps'); DependsOnAny = @()
+            PrerequisiteNotes = 'Run connections first to verify tenant authentication.'
+            Description = 'Configure Azure DevOps environments, agents, pipelines, and pipeline credentials.'
+            Impact = 'Updates Azure DevOps configuration and the configured pipeline repository.'
+        }
+        @{
+            Id = 'yaml'; Category = 'Validation'; Script = 'lab\Azure\21 Test Pipeline YAML.ps1'
+            DependsOn = @('devops'); DependsOnAny = @()
+            PrerequisiteNotes = 'Needs the configured pipeline branch; does not need running workers.'
+            Description = 'Compile pipeline YAML previews for a selected branch and environments; queues no runs.'
+            Impact = ''
+        }
+        @{
+            Id = 'create'; Category = 'Workers'; Script = 'lab\Azure\30 Create Agent VMs.ps1'
+            DependsOn = @('apps'); DependsOnAny = @('credentials', 'kdbx-credentials')
+            PrerequisiteNotes = 'Bicep must be installed; bootstrap installs it when needed.'
+            Description = 'Create or reuse Azure worker VMs.'
+            Impact = 'Creates Azure compute and networking resources. Azure charges apply.'
+        }
+        @{
+            Id = 'start'; Category = 'Workers'; Script = 'lab\Azure\88 Start Workers.ps1'
+            DependsOn = @('create'); DependsOnAny = @()
+            PrerequisiteNotes = 'Only needed when existing workers are stopped; newly created VMs are already running.'
+            Description = 'Start existing worker VMs.'
+            Impact = 'Starts Azure compute billing for stopped workers.'
+        }
+        @{
+            Id = 'agents'; Category = 'Workers'; Script = 'lab\Azure\31 Agent Setup.ps1'
+            DependsOn = @('create', 'devops', 'apps'); DependsOnAny = @()
+            PrerequisiteNotes = 'Workers must be running; use start if stopped.'
+            Description = 'Install certificates and configure worker build agents.'
+            Impact = 'Updates worker software, certificates, and Azure DevOps agent registration.'
+        }
+        @{
+            Id = 'sequential'; Category = 'Pipelines'; Script = 'lab\Azure\41 Run Pipelines Sequentially.ps1'
+            DependsOn = @('devops', 'agents'); DependsOnAny = @()
+            PrerequisiteNotes = 'Workers must be running (start if stopped); push the current development branch to Azure DevOps. Validate with yaml first.'
+            Description = 'Queue selected pipelines sequentially and wait for completion.'
+            Impact = 'Runs pushed pipeline content on the current development Git branch; push/reapply can change tenants.'
+        }
+        @{
+            Id = 'parallel'; Category = 'Pipelines'; Script = 'lab\Azure\41 Run Pipelines In Parallel.ps1'
+            DependsOn = @('devops', 'agents'); DependsOnAny = @()
+            PrerequisiteNotes = 'Alternative to sequential, not a follow-up. Workers must be running (start if stopped); push the branch and validate with yaml first.'
+            Description = 'Queue selected pipelines in parallel and wait for completion.'
+            Impact = 'Runs pushed pipeline content on the current development Git branch; push/reapply can change tenants.'
+        }
+        @{
+            Id = 'cancel'; Category = 'Pipelines'; Script = 'lab\Azure\42 Cancel Running Pipelines.ps1'
+            DependsOn = @('devops'); DependsOnAny = @()
+            PrerequisiteNotes = 'Needs active runs, queued by sequential, parallel, or Azure DevOps directly.'
+            Description = 'Cancel running instances of selected workshop pipelines.'
+            Impact = 'Interrupts active pipeline runs; work already applied is not rolled back.'
+        }
+        @{
+            Id = 'requeue'; Category = 'Pipelines'; Script = 'lab\Azure\43 Requeue Canceled Pipelines.ps1'
+            DependsOn = @('devops', 'agents'); DependsOnAny = @()
+            PrerequisiteNotes = 'Needs canceled runs (cancel or Azure DevOps); workers must be running (start if stopped).'
+            Description = 'Select and requeue canceled pipeline runs (default lookback: 30 days).'
+            Impact = 'Reexecutes selected canceled runs; deployments can change tenants.'
+        }
+        @{
+            Id = 'preview-drift'; Category = 'Validation'; Script = 'lab\Azure\46 Preview Delta Report Drift.ps1'
+            DependsOn = @('apps'); DependsOnAny = @()
+            PrerequisiteNotes = 'For meaningful results, first deploy the Test baseline using sequential or parallel with the push pipeline.'
+            Description = 'Preview both drift exercises with WhatIf; no tenant changes.'
+            Impact = ''
+        }
+        @{
+            Id = 'drift'; Category = 'Exercises'; Script = 'lab\Azure\44 Introduce Delta Report Drift.ps1'
+            DependsOn = @('apps'); DependsOnAny = @()
+            PrerequisiteNotes = 'Apply needs the Test baseline deployed via sequential or parallel (push); review preview-drift first. Restore needs this exercise''s rollback file.'
+            Description = 'Preview, apply, or restore the first Test-tenant drift exercise.'
+            Impact = 'Apply/restore changes Test-tenant app, group, and policy configuration.'
+        }
+        @{
+            Id = 'drift-remaining'; Category = 'Exercises'; Script = 'lab\Azure\45 Introduce Remaining Delta Report Drift.ps1'
+            DependsOn = @('apps'); DependsOnAny = @()
+            PrerequisiteNotes = 'Same baseline as drift, but does not require running drift. Review preview-drift first; restore needs this exercise''s rollback file.'
+            Description = 'Preview, apply, or restore the remaining Test-tenant drift exercise.'
+            Impact = 'Apply/restore changes Test-tenant configuration. Review the script and rollback instructions.'
+        }
+        @{
+            Id = 'stop'; Category = 'Workers'; Script = 'lab\Azure\89 Stop Workers.ps1'
+            DependsOn = @('create'); DependsOnAny = @()
+            PrerequisiteNotes = 'Wait for pipeline runs to finish, or use cancel before stopping active workers.'
+            Description = 'Stop and deallocate running worker VMs.'
+            Impact = 'Interrupts workers and any running agent jobs. Storage and networking charges can remain.'
+        }
+        @{
+            Id = 'remove'; Category = 'Cleanup'; Script = 'lab\Azure\96 Remove Workers.ps1'
+            DependsOn = @('create', 'devops', 'apps'); DependsOnAny = @()
+            PrerequisiteNotes = 'Finish or cancel active runs first. stop is optional; removal is irreversible.'
+            Description = 'Remove worker resources, worker identities, and agent registrations.'
+            Impact = 'Deletes worker identities, VMs, disks, snapshots, networking, and eligible managed resource groups. This cannot be undone. Review the target environments carefully.'
+        }
+    ) | ForEach-Object { [pscustomobject]$_ }
+}
+
+function Read-M365DscAzureLabArgument
+{
+    param ([Parameter(Mandatory)]$Operation)
+
+    $arguments = @{}
+    if ($Operation.Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove')
+    {
+        $required = $Operation.Id -eq 'yaml'
+        $rules = 'Enter configured environment names separated by commas (for example Test,Dev).'
+        if (-not $required) { $rules += ' Enter selects all configured environments.' }
+        $value = Read-M365DscValidatedInput -Prompt 'Environments' -Rules $rules -AllowEmpty:(-not $required) -Validate {
+            param($Value)
+            if ($Value -and $Value -notmatch '^[A-Za-z][A-Za-z0-9_]*(\s*,\s*[A-Za-z][A-Za-z0-9_]*)*$')
+            {
+                'Use comma-separated environment names starting with a letter, followed by letters, digits, or underscores.'
+            }
+        }
+        if ($value) { $arguments.EnvironmentName = @($value -split '\s*,\s*' | Select-Object -Unique) }
+    }
+    if ($Operation.Id -eq 'yaml')
+    {
+        $arguments.PipelineBranch = Read-M365DscValidatedInput -Prompt 'Pipeline branch' `
+            -Rules 'Enter the existing pipeline branch short name, for example main or feature/lab.'
+    }
+    if ($Operation.Id -in 'parallel', 'sequential', 'cancel')
+    {
+        $value = Read-M365DscValidatedInput -Prompt 'Pipeline names' `
+            -Rules 'Comma-separated build, export, deltaReport, push, reapply, test. Enter selects all six.' -AllowEmpty -Validate {
+                param($Value)
+                $names = @($Value -split '\s*,\s*')
+                if ($Value -and @($names | Where-Object { $_ -notin 'build', 'export', 'deltaReport', 'push', 'reapply', 'test' }).Count)
+                {
+                    'Choose only the listed pipeline names, separated by commas.'
+                }
+            }
+        if ($value) { $arguments.PipelineNames = @($value -split '\s*,\s*' | Select-Object -Unique) }
+    }
+    if ($Operation.Id -in 'drift', 'drift-remaining')
+    {
+        $mode = Read-M365DscValidatedInput -Prompt 'Exercise mode' `
+            -Rules 'Choose preview, apply, or restore. Enter defaults to preview.' -DefaultValue preview -Validate {
+                param($Value) if ($Value -notin 'preview', 'apply', 'restore') { 'Choose preview, apply, or restore.' }
+            }
+        if ($mode -eq 'preview') { $arguments.WhatIf = $true }
+        if ($mode -eq 'restore')
+        {
+            $arguments.RestoreFrom = Read-M365DscValidatedInput -Prompt 'Rollback file' `
+                -Rules 'Enter the full path of the existing rollback file created by this exercise.' -Validate {
+                    param($Value)
+                    if (-not [IO.Path]::IsPathFullyQualified($Value) -or -not (Test-Path -LiteralPath $Value -PathType Leaf))
+                    {
+                        'Provide the full path to an existing rollback file.'
+                    }
+                }
+        }
+    }
+    return $arguments
+}
+
+function Invoke-M365DscAzureLabOperation
+{
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'Interactive operation summary and completion status.')]
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Id
+    )
+
+    $operation = Get-M365DscAzureLabOperation | Where-Object Id -EQ $Id
+    if (-not $operation) { throw "Unknown Azure lab operation '$Id'." }
+    $repositoryRoot = (Resolve-Path -LiteralPath "$PSScriptRoot\..").Path
+    $scriptPath = Join-Path $repositoryRoot $operation.Script
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf))
+    {
+        throw "The selected operation script is missing: '$scriptPath'. Update this development checkout before retrying."
+    }
+    if (-not $PSCmdlet.ShouldProcess($scriptPath, "Run Azure lab operation '$Id'")) { return }
+    Write-Host "`n$($operation.Description)" -ForegroundColor Cyan
+    Write-Host "Development checkout: $repositoryRoot"
+    Write-Host "Script: $($operation.Script)"
+    $arguments = Read-M365DscAzureLabArgument -Operation $operation
+    if ($Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove')
+    {
+        $scope = if ($arguments.EnvironmentName) { $arguments.EnvironmentName -join ', ' } else { 'ALL configured environments' }
+        Write-Host "Environment scope: $scope" -ForegroundColor Yellow
+    }
+    $isPreview = $arguments.ContainsKey('WhatIf') -and $arguments.WhatIf
+    if ($operation.Impact -and -not $isPreview)
+    {
+        Write-Warning $operation.Impact
+        $phrase = if ($Id -eq 'remove') { 'REMOVE WORKERS' } else { 'RUN' }
+        $confirmation = Read-M365DscValidatedInput -Prompt 'Confirm operation' `
+            -Rules "Type $phrase to proceed; Enter or CANCEL returns to the menu." -DefaultValue CANCEL -Validate {
+                param($Value) if ($Value -cnotin $phrase, 'CANCEL') { "Type $phrase or CANCEL." }
+            }
+        if ($confirmation -cne $phrase)
+        {
+            Write-Host 'Operation not started.'
+            return
+        }
+    }
+    $runnerArguments = @{
+        ScriptPath = $scriptPath
+        Arguments = $arguments
+        WorkingDirectory = $repositoryRoot
+    }
+    if ($Id -notin 'bootstrap', 'prep')
+    {
+        $modulesPath = Join-Path $repositoryRoot 'output\RequiredModules'
+        if (-not (Test-Path -LiteralPath $modulesPath -PathType Container))
+        {
+            throw 'Restored dependencies are missing. Run the full bootstrap first, or follow the dependency restoration instructions in docs\GettingStarted Azure.md.'
+        }
+        $runnerArguments.RequiredModulesPath = $modulesPath
+    }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    & "$PSScriptRoot\Invoke Isolated Script.ps1" @runnerArguments -ErrorAction Stop
+    Write-Host "Operation '$Id' completed in $([math]::Round($timer.Elapsed.TotalSeconds, 1)) seconds." -ForegroundColor Green
+}
+
+function Start-M365DscAzureLabMenu
+{
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'Interactive menu rendering, not pipeline output.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Menu dispatches to Invoke-M365DscAzureLabOperation, which implements ShouldProcess and change confirmation.')]
+    [CmdletBinding()]
+    param ()
+
+    $operations = @(Get-M365DscAzureLabOperation)
+    $legend = [ordered]@{
+        Cyan = 'Setup and provisioning (changes resources/configuration)'
+        Green = 'Read-only validation and previews'
+        Magenta = 'Pipeline execution and tenant-changing exercises'
+        Yellow = 'Worker power changes and pipeline interruption'
+        Red = 'Destructive cleanup'
+        DarkGray = 'Dependency guidance (not a live readiness check)'
+    }
+    while ($true)
+    {
+        Write-Host "`nAzure lab management" -ForegroundColor Cyan
+        Write-Host 'Select one operation at a time. Full bootstrap resumes its saved checkpoints.'
+        Write-Host 'Legend (colors describe operation type, not completion status):'
+        foreach ($color in $legend.Keys)
+        {
+            Write-Host ("  {0}: {1}" -f $color, $legend[$color]) -ForegroundColor $color
+        }
+        Write-Host 'Dependencies are direct prerequisites; their own prerequisites also apply. Bootstrap can satisfy setup prerequisites.'
+        for ($index = 0; $index -lt $operations.Count; $index++)
+        {
+            $operation = $operations[$index]
+            $color = if ($operation.Id -eq 'remove') { 'Red' }
+                elseif ($operation.Id -in 'start', 'stop', 'cancel') { 'Yellow' }
+                elseif ($operation.Category -eq 'Validation') { 'Green' }
+                elseif ($operation.Category -in 'Pipelines', 'Exercises') { 'Magenta' }
+                else { 'Cyan' }
+            Write-Host ('[{0,2}] [{1}] {2} - {3} [{4}]' -f ($index + 1), $operation.Category, $operation.Id, $operation.Description, (Split-Path -Path $operation.Script -Leaf)) -ForegroundColor $color
+            $dependencies = @(
+                if ($operation.DependsOn.Count) { $operation.DependsOn -join ' + ' }
+                if ($operation.DependsOnAny.Count) { '(' + ($operation.DependsOnAny -join ' OR ') + '; selected backend)' }
+            )
+            $dependencyText = if ($dependencies.Count) { $dependencies -join ' + ' } else { 'none' }
+            Write-Host ("     Depends on: {0}. {1}" -f $dependencyText, $operation.PrerequisiteNotes).TrimEnd() -ForegroundColor DarkGray
+        }
+        Write-Host '[ 0] Exit'
+        try
+        {
+            $selection = Read-M365DscValidatedInput -Prompt 'Operation' `
+                -Rules "Choose 1-$($operations.Count), an operation ID, or 0 to exit." -Validate {
+                    param($Value)
+                    $number = 0
+                    if ($Value -notin $operations.Id -and
+                        (-not [int]::TryParse($Value, [ref]$number) -or $number -lt 0 -or $number -gt $operations.Count))
+                    {
+                        'Choose a displayed operation number or ID.'
+                    }
+                }
+        }
+        catch
+        {
+            if (Test-M365DscInputCancellation -ErrorRecord $_) { return }
+            throw
+        }
+        $number = 0
+        if ([int]::TryParse($selection, [ref]$number))
+        {
+            if ($number -eq 0) { return }
+            $selection = $operations[$number - 1].Id
+        }
+        try
+        {
+            Invoke-M365DscAzureLabOperation -Id $selection -ErrorAction Stop
+        }
+        catch
+        {
+            if (Test-M365DscInputCancellation -ErrorRecord $_)
+            {
+                Write-Host 'Operation cancelled; returning to the menu.'
+            }
+            else
+            {
+                Write-Error -ErrorRecord $_ -ErrorAction Continue
+                Write-Warning 'Operation failed. Partial changes may remain. Review the error before selecting it again; no automatic retry was performed.'
+            }
+        }
+    }
+}
+
+Export-ModuleMember -Function Get-M365DscAzureLabOperation, Invoke-M365DscAzureLabOperation, Start-M365DscAzureLabMenu

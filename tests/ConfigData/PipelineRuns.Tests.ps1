@@ -105,7 +105,7 @@ Describe '<Runner> pipeline branch selection' -ForEach @(
         Should -Invoke Invoke-VSTeamRequest -Times 0 -Exactly -ParameterFilter { $Method -eq 'Post' }
     }
 
-    It 'Rejects a missing configured repository rather than falling back to the development repository' {
+    It 'Rejects a missing configured repository rather than falling back to the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper) repository' {
         Mock Get-VSTeamGitRepository { @() }
 
         { & $scriptPath -PipelineNames export -PipelineBranch feature/workload -Confirm:$false } |

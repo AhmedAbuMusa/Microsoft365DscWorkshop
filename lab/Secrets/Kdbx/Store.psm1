@@ -1,5 +1,5 @@
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidGlobalVars', '',
-    Justification = 'Source and imported checkouts share one explicitly closed operator session.')]
+    Justification = 'Provisioning in the [Orchestrator/Bootstrapper](../../../docs/Glossary.md#orchestrator-bootstrapper) uses one explicitly closed operator session.')]
 param()
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\..\..\InteractiveInput.ps1"
@@ -144,7 +144,7 @@ function Open-M365DscSecretStore
     )
     $path = Assert-KdbxPath $Path
     $exists = Test-Path -LiteralPath $path
-    if ($Create -and $exists) { throw 'The operator database already exists; refusing to overwrite it.' }
+    if ($Create -and $exists) { throw 'The KDBX operator database already exists; refusing to overwrite it.' }
     if ($global:M365DscKdbxStore)
     {
         if ($global:M365DscKdbxStore.Path -ne $path) { throw 'Close the current database before selecting another.' }
@@ -174,7 +174,7 @@ function Open-M365DscSecretStore
             {
                 $defaultPath = ".local\Secrets-$([Guid]::NewGuid().ToString('N'))\operator.kdbx"
                 $newPath = Read-M365DscValidatedInput -Prompt "New KDBX database path (press Enter for '$defaultPath')" -DefaultValue $defaultPath `
-                    -Rules 'Use an unused file in a dedicated directory containing no unrelated files. Relative paths start at the development root. In-repo directories must be entirely Git-ignored and untracked; no symbolic links/junctions.' `
+                    -Rules 'Use an unused file in a dedicated directory containing no unrelated files. Relative paths start at the [Orchestrator/Bootstrapper](../../../docs/Glossary.md#orchestrator-bootstrapper). In-repo directories must be entirely Git-ignored and untracked; no symbolic links/junctions.' `
                     -Validate {
                         param($Value)
                         try
@@ -254,7 +254,7 @@ function Open-M365DscSecretStore
             $env:M365DSC_SECRET_STORE = $path
             if ($Create) { Set-M365DscSecretJson -Name '__manifest' -Value @{ SchemaVersion = 1; DeploymentId = [Guid]::NewGuid().ToString('N') } }
             $manifest = Get-KdbxJson '__manifest'
-            if ($manifest.SchemaVersion -ne 1 -or -not $manifest.DeploymentId) { throw 'Unsupported or incomplete operator database manifest.' }
+            if ($manifest.SchemaVersion -ne 1 -or -not $manifest.DeploymentId) { throw 'Unsupported or incomplete KDBX operator database manifest.' }
             if ($Create)
             {
                 Write-Host "Created KDBX database: $path"
@@ -299,7 +299,7 @@ function Get-KdbxEntry
     param([string]$Name)
     if (-not $global:M365DscKdbxStore) { Open-M365DscSecretStore }
     $entries = @($global:M365DscKdbxStore.Database.RootGroup.Entries | Where-Object { $_.Strings.ReadSafe('Title') -ceq $Name })
-    if ($entries.Count -gt 1) { throw "Duplicate operator database records named '$Name'; refusing to select one." }
+    if ($entries.Count -gt 1) { throw "Duplicate KDBX operator database records named '$Name'; refusing to select one." }
     return $entries | Select-Object -First 1
 }
 
@@ -342,7 +342,7 @@ function Get-M365DscSecret
 {
     param([Parameter(Mandatory)][string]$Name)
     $entry = Get-KdbxEntry $Name
-    if (-not $entry) { throw "The operator database is missing record '$Name'." }
+    if (-not $entry) { throw "The KDBX operator database is missing record '$Name'." }
     return ConvertTo-M365DscKdbxSecureString $entry.Strings.ReadSafe('Password')
 }
 
@@ -420,12 +420,12 @@ function Get-M365DscKdbxProjectSettings
     if ($target -isnot [Collections.IDictionary]) { throw 'Project settings must be a writable dictionary.' }
     if ('personal-access-token' -in $CredentialType)
     {
-        if ([string]::IsNullOrWhiteSpace($settings.PersonalAccessToken)) { throw 'The operator database is missing the bootstrap PAT.' }
+        if ([string]::IsNullOrWhiteSpace($settings.PersonalAccessToken)) { throw 'The KDBX operator database is missing the bootstrap PAT.' }
         $target.PersonalAccessToken = $settings.PersonalAccessToken
     }
     if ('build-agent-password' -in $CredentialType)
     {
-        if ([string]::IsNullOrWhiteSpace($settings.BuildAgents.Password)) { throw 'The operator database is missing the worker password.' }
+        if ([string]::IsNullOrWhiteSpace($settings.BuildAgents.Password)) { throw 'The KDBX operator database is missing the worker password.' }
         if ($target.BuildAgents -isnot [Collections.IDictionary]) { throw 'Configure the BuildAgents mapping in ProjectSettings.yml.' }
         $target.BuildAgents.Password = $settings.BuildAgents.Password
     }

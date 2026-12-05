@@ -56,7 +56,7 @@ foreach ($envKey in $datum.Global.Azure.Environments.Keys)
     $vm = Get-M365DscAgentVm -ProjectName $projectName -EnvironmentName $envKey -ErrorAction Stop
     if ($null -eq $vm)
     {
-        throw "Environment '$envKey': the agent VM must exist before certificate and agent setup."
+        throw "Environment '$envKey': the worker VM must exist before certificate and Azure DevOps agent setup."
     }
     foreach ($role in $certificatesToInstall)
     {

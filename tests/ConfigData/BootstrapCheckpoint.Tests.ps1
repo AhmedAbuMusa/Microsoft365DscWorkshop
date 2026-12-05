@@ -376,7 +376,7 @@ Describe 'Azure lab bootstrap checkpoint' {
         $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'configure-devops'
     }
 
-    It 'Migrates imported-checkout setup to development-owned provisioning without repeating tenant work' -ForEach @(
+    It 'Migrates workload checkout setup to provisioning in the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper) without repeating tenant work' -ForEach @(
         @{ Schema = 2 }
         @{ Schema = 3 }
     ) {

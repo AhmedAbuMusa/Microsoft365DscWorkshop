@@ -3,7 +3,7 @@ BeforeAll {
     $originalLocalAppData = $env:LOCALAPPDATA
     $env:LOCALAPPDATA = Join-Path $TestDrive 'local-app-data'
     $menuRowPattern = '^\s{2}\[\s*\d+\]\s+\S+\s+\['
-    $fixtureRoot = Join-Path $TestDrive "development checkout's menu"
+    $fixtureRoot = Join-Path $TestDrive "operator's menu"
     $fixtureLab = Join-Path $fixtureRoot 'lab'
     $null = New-Item -ItemType Directory -Path "$fixtureLab\Azure", "$fixtureRoot\output\RequiredModules" -Force
     Copy-Item "$repositoryRoot\lab\AzureLabManagement.psm1", "$repositoryRoot\lab\InteractiveInput.ps1", "$repositoryRoot\lab\AzureLabStatus.ps1", "$repositoryRoot\lab\BootstrapCheckpointStore.ps1" -Destination $fixtureLab
@@ -555,7 +555,7 @@ Describe 'Azure lab menu and dispatch' {
         }
     }
 
-    It 'Dispatches KDBX initialization to its development-owned script with credentials collected only in the child' {
+    It 'Dispatches KDBX initialization to its [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper)-owned script with credentials collected only in the child' {
         $answers.Enqueue('RUN')
         Invoke-M365DscAzureLabOperation -Id kdbx-credentials
         $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json -AsHashtable

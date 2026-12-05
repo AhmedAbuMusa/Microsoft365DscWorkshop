@@ -1,5 +1,8 @@
 # KDBX operator secret storage
 
+Use the [project glossary](Glossary.md) for checkout, component, and credential
+terms. The KDBX operator database belongs to provisioning, not the DSC workload.
+
 ## Automated setup
 
 Run the Azure bootstrap from a fresh elevated PowerShell 7.6.10+ session:
@@ -12,8 +15,8 @@ KDBX is the only automated operator secret store. Bootstrap does not ask for a
 backend; it initializes or unlocks the portable password-encrypted database and
 persists `SecretStorage: Kdbx` for standalone operations. Unsupported backend
 settings stop standalone scripts explicitly. Workers receive native Azure DevOps
-secret variables and Secure Files, never the operator database or its passphrase.
-All non-secret configuration belongs in YAML, not KDBX.
+secret variables and Secure Files, never the KDBX operator database or its passphrase.
+All public configuration belongs in YAML, not the KDBX operator database.
 
 Automated Key Vault creation, access, role assignment, and networking have been
 removed. Existing vaults and their contents are not accessed, migrated, or deleted.
@@ -26,12 +29,12 @@ A new KDBX deployment identity cannot inherit another database's completed work.
 - `lab/Secrets/SecretBackend.psm1`: shared KDBX credential and metadata entry points.
 - `lab/Azure/AzHelpers.psm1`: common Azure helpers, without Key Vault automation.
 - `lab/Azure/04 Setup Project Settings KDBX.ps1`: initialize project credentials.
-- `lab/Secrets/Kdbx/`: KDBX dependency restore, operator database, registration,
+- `lab/Secrets/Kdbx/`: KDBX dependency restore, KDBX operator database, registration,
   protected worker certificate delivery, and native pipeline publishing.
 - `pipelines/`: one set of build/export/deployment workflows using Azure DevOps delivery.
 - `pipelines/credentialInitTemplate.yml` and
   `pipelines/scripts/PipelineCredentials.psm1`: shared worker credential initialization;
-  these never open the operator database.
+  these never open the KDBX operator database.
 - `pipelines/scripts/DscRuntime.psm1`: workload-owned DSC runtime behavior.
   Workload tasks do not import lab
   provisioning helpers. See [component contracts and legacy compatibility](Architecture.md).
@@ -40,19 +43,20 @@ Shared VM, agent installation, repository import, and lifecycle scripts call
 the neutral router. They do not duplicate the storage implementations.
 AutomatedLab operations use the same KDBX operator storage.
 
-Bootstrap verifies imported PowerShell scripts separately from pipeline/build
+Bootstrap verifies provisioning scripts in the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper) separately from workload
 YAML compatibility checks. Compatibility failures report the missing requirement
 before offering a clone refresh; pipeline YAML is not parsed as PowerShell.
 
 ## KDBX mode
 
-KDBX is owned by the development checkout, not the GitHub pipeline source.
-The imported repository supplies the normal `pipelines/build.yml`, `export.yml`,
+The KDBX operator database belongs to provisioning in the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper),
+not [Microsoft365Dsc](Glossary.md#microsoft365dsc).
+The Azure DevOps workload repository supplies the normal `pipelines/build.yml`, `export.yml`,
 `push.yml`, `reapply.yml`, `test.yml`, and `deltaReport.yml` entry points, their
 templates, DSC content, build driver, and dependency manifest. There is no
 separate `pipelines/Kdbx` workflow family.
-If the imported branch lacks the normal `deltaReport.yml`, bootstrap publishes
-the development-owned default during setup. An existing tracked delta workflow
+If the workload branch lacks the normal `deltaReport.yml`, bootstrap publishes
+the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper)-owned default during setup. An existing tracked delta workflow
 is retained rather than replaced.
 
 During project setup, `lab/Azure/PipelineCredentials.ps1` wires a small allowlist
@@ -65,7 +69,7 @@ group; older per-environment stages keep their stage names and dependencies.
 Pre-existing local edits, untracked credential assets, or staged changes stop
 publication rather than being overwritten. The root build driver and dependency
 pins remain pipeline-owned. Pushes are never forced; GitHub is not changed.
-Development edits are made only in the development checkout. The imported
+Development edits are made only in the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper). The workload
 checkout is not manually prepared or committed during development; bootstrap
 performs the hosted-branch configuration when the operator runs it.
 
@@ -84,7 +88,7 @@ and agent work.
 
 ```powershell
 & '.\lab\Start Azure Lab.ps1'
-# Unlock the operator database when prompted.
+# Unlock the KDBX operator database when prompted.
 ```
 
 The default database path is:
@@ -93,7 +97,7 @@ The default database path is:
 .local\Secrets\operator.kdbx
 ```
 
-Relative paths resolve against the development checkout, not the current working
+Relative paths resolve against the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper), not the current working
 directory. The whole `.local` directory is ignored by Git, including databases,
 encrypted backups, lock files, and temporary save files. Inside any Git checkout,
 the store refuses directories that are not entirely ignored or contain tracked

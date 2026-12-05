@@ -1,5 +1,20 @@
 # 1. Putting Azure Tenants under Source Control
 
+## Terminology at a glance
+
+| Term | Meaning |
+| --- | --- |
+| **[Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper)** | The operator's local working copy used to run provisioning. |
+| **[Microsoft365Dsc](Glossary.md#microsoft365dsc)** | The GitHub repository selected by `GitHubRepositoryUrl`. |
+| **Azure DevOps workload repository** | The hosted repository that supplies pipeline revisions. |
+| **Workload checkout** | Its operator-side local working copy at `LocalPath`, used for synchronization and publication. |
+| **Pipeline workspace** | The agent-side job directory where workload scripts execute. |
+| **Provisioning / DSC workload** | Platform setup and management / desired tenant configuration operations. |
+| **Management launcher / bootstrap** | The management-menu entry point / the resumable full-provisioning workflow. |
+
+**The [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper) and workload checkout are different locations.**
+The [project glossary](Glossary.md) is the authoritative terminology reference.
+
 This project uses Infrastructure as Code (IaC) and DevOps concepts to put Azure Tenants under source control. The configuration of all Azure services is stored in Yaml files which are secured by a Git Repository.
 
 This concept allows multiple tenants to be set up identically or, if necessary, each tenant to be configured with controlled deviation.
@@ -42,5 +57,5 @@ To get started, you just need an Azure tenant and your personal computer. The st
 
 Choose the setup guide for your preferred lab-agent provisioning path:
 
-- [Azure-provisioned lab agents](GettingStarted%20Azure.md) uses Azure PowerShell and Bicep to create the agent VMs without AutomatedLab.
+- [Azure-provisioned lab agents](GettingStarted%20Azure.md) uses Azure PowerShell and Bicep to create worker VMs without AutomatedLab.
 - [The existing getting started guide](GettingStarted.md) covers the standard setup and its supported provisioning options.

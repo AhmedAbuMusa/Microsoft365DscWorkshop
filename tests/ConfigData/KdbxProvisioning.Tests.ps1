@@ -423,7 +423,7 @@ Describe 'Worker VM provisioning backend isolation' {
         $ast = Read-ProvisioningAst "$PSScriptRoot\..\..\lab\Azure\30 Create Agent VMs.ps1"
         $loop = $ast.EndBlock.Statements | Where-Object {
             $_ -is [Management.Automation.Language.ForEachStatementAst] -and
-            $_.Extent.Text -like '*Provisioning Azure agent VMs*'
+            $_.Extent.Text -like '*Provisioning worker VMs*'
         }
         $provision = [scriptblock]::Create($loop.Extent.Text)
         function Write-M365DscEnvironmentContext { param($EnvironmentName, $TenantName, $TenantId, $SubscriptionId, $Operation) }

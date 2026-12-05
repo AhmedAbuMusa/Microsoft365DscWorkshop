@@ -2,7 +2,7 @@
 .SYNOPSIS
     Opens the Azure lab management menu.
 .DESCRIPTION
-    Runs an explicitly selected operation from this development checkout in a clean,
+    Runs an explicitly selected operation from this [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper) in a clean,
     interactive PowerShell process. Changes require confirmation. Failed operations
     are reported without automatic retries; completed bootstrap checkpoints are retained.
 .PARAMETER ListOperations

@@ -1,5 +1,8 @@
 # The quick guide to the Microsoft365DscWorkshop
 
+Read the [project glossary](Glossary.md) first. Provisioning runs from the
+[Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper), not the operator-side workload checkout or pipeline workspace.
+
 - [The quick guide to the Microsoft365DscWorkshop](#the-quick-guide-to-the-microsoft365dscworkshop)
   - [1. Getting started](#1-getting-started)
     - [1.0.1. Prerequisite](#101-prerequisite)
@@ -29,39 +32,51 @@
 
 ## 1.1. Import the Project into Azure DevOps
 
-To use this project, you need to change some files, so first create a writable copy. Import this repository into a project hosted on Azure DevOps.
+Keep a [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper) for provisioning and a separate workload checkout for
+workload synchronization and publication. Import [Microsoft365Dsc](Glossary.md#microsoft365dsc)
+configured by `GitHubRepositoryUrl` into the Azure DevOps workload repository.
 
 1. Create a new project in your Azure DevOps organization.
 2. In the new project, open **Repos**.
 3. Select **Import** to add the repository.
-4. Enter `https://github.com/dsccommunity/Microsoft365DscWorkshop.git` as the clone URL and select **Import**. It may take a few seconds to copy the content.
+4. Enter the configured `GitHubRepositoryUrl` as the clone URL and select **Import**. It may take a few seconds to copy the content.
 
 ![alt text](image.png)
 
-This guide assumes that you have created an Azure DevOps project and imported this repository. Alternatively, you can fork it on GitHub, but some scripts will not work and you will need to perform the related tasks manually.
+This guide assumes that you have created the Azure DevOps workload repository.
+A GitHub fork can be [Microsoft365Dsc](Glossary.md#microsoft365dsc); it does not replace the
+Azure DevOps workload repository used by the automated provisioning workflow.
 
 > **Warning:** You can run the project on any code management / automation platform of your choice, but for the standard setup to work, it is expected
 > to host it on Azure DevOps.
 
 ## 1.2. Cloning the Project
 
-Clone the project using the Source Control view in Visual Studio Code or the `git` command. Replace the placeholders below with your Azure DevOps repository URL and the local path where you want to clone it.
+Keep your existing local project copy as the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper), or clone the
+[Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper) repository first. Clone the Azure DevOps workload repository to a
+different directory and configure that directory as `LocalPath` in the development
+checkout's [ProjectSettings.yml](../source/Global/ProjectSettings.yml).
 
 > :information_source: Select **Clone** in your Azure DevOps repository to get its HTTPS URL.
 
 ```powershell
-git clone "https://dev.azure.com/ORGANIZATION/PROJECT/_git/REPOSITORY" "C:\path\to\local\repository"
+git clone "https://dev.azure.com/ORGANIZATION/PROJECT/_git/REPOSITORY" "C:\path\to\workload\repository"
+Set-Location "C:\path\to\development\repository"
 ```
 
 ![alt text](image-1.png)
 
 ## 1.3. Run the Lab Setup Scripts
 
-After cloning the project to your development machine, open it in Visual Studio Code.
+Open the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper) in Visual Studio Code. Do not run provisioning
+scripts from the workload checkout.
 
 ### 1.3.1. `00 Prep.ps1`
 
-Run all commands in this guide from a PowerShell prompt opened at the repository root. The setup scripts are organized under [lab/AutomatedLab](../lab/AutomatedLab/) and [lab/Azure](../lab/Azure/).
+Run provisioning commands in this guide from the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper) root.
+The provisioning scripts are organized under [lab/AutomatedLab](../lab/AutomatedLab/)
+and [lab/Azure](../lab/Azure/). Pipeline jobs run workload scripts separately in
+their pipeline workspace.
 
 Run [00 Prep.ps1](../lab/AutomatedLab/00%20Prep.ps1):
 
@@ -114,7 +129,7 @@ After the build finishes, verify that it created artifacts, such as MOF files in
 
 This solution can configure multiple Azure tenants. The tracked [Azure.yml](../source/Global/Azure.yml) is a public-safe manifest: it contains tenant domains, environment names, service flags, and identity names only. Tenant IDs, subscription IDs, application IDs, secrets, and certificate material are stored in the operator KDBX database.
 
-One Azure DevOps project can be used for multiple tenants. For this setup, each tenant needs its own Azure subscription to host that tenant's agent VM; the VM must be created in a subscription associated with the tenant it will manage.
+One Azure DevOps project can be used for multiple tenants. For this setup, each tenant needs its own Azure subscription to host that tenant's worker VM; the worker VM must be created in a subscription associated with the tenant it will manage.
 
 - For each environment/tenant, set `AzTenantName` and the `HasExchangeOnline` / `HasSharePointOnline` flags. The setup flow discovers the tenant ID and prompts you to select an enabled subscription during interactive sign-in.
 
@@ -162,7 +177,7 @@ Initialize or unlock KDBX with [04 Setup Project Settings KDBX.ps1](../lab/Azure
 & '.\lab\AutomatedLab\10 Setup App Registrations.ps1'
 ```
 
-Existing credentials in KDBX are reused. Missing credentials are created and stored there; rerunning setup does not rotate them unless you explicitly pass `-RotateCredentials`. Worker credentials are delivered through protected VM parameters or authorized Azure DevOps secret variables and Secure Files, never the operator database.
+Existing credentials in KDBX are reused. Missing credentials are created and stored there; rerunning setup does not rotate them unless you explicitly pass `-RotateCredentials`. Worker credentials are delivered through protected VM parameters or authorized Azure DevOps secret variables and Secure Files, never the KDBX operator database.
 
 By default, the script reuses existing credentials and stores missing ones. Use `-RotateCredentials` only when you intend to add replacement credentials and update the KDBX values:
 
@@ -184,7 +199,7 @@ The operator KDBX database remains after worker cleanup.
 > & '.\lab\AutomatedLab\98 Cleanup App Registrations.ps1'
 > ```
 
-The cleanup script removes the app registrations but leaves the operator database and any separately administered vaults untouched.
+The cleanup script removes the app registrations but leaves the KDBX operator database and any separately administered vaults untouched.
 
 Before doing any Exchange Online prep work, the script reads the `HasExchangeOnline` setting of the environment from the [Azure.yml](../source/Global/Azure.yml) file. Set it to `false` for a tenant without an Exchange Online license: such a tenant cannot create the Exchange service principals and cannot be added to the Exchange role groups, so these steps are skipped. The same setting removes the Exchange layers from the Datum hierarchy, so no `cEXO*` configuration is compiled and no Exchange component is exported for that tenant. If the setting claims Exchange Online but the tenant is not licensed for it, the script stops with an explicit error.
 
@@ -269,7 +284,7 @@ Run [30 Create Agent VMs.ps1](../lab/Azure/30%20Create%20Agent%20VMs.ps1):
 & '.\lab\Azure\30 Create Agent VMs.ps1'
 ```
 
-You will be prompted to choose a password for the build-agent VMs. You can use the default password shown in the prompt or enter a different one.
+You will be prompted to choose a password for the worker VMs. You can use the default password shown in the prompt or enter a different one.
 
 > **Warning:** Please make sure the password meets the Windows standard complexity.
 
@@ -357,7 +372,7 @@ remains unchanged, and the resulting HTML report should show this intentional
 configuration difference. The pipeline fails with a clear error if it cannot
 find a suitable string property to change.
 
-This option does not create a real tenant, Azure subscription, or VM agent, and
+This option does not create a real tenant, Azure subscription, or worker VM, and
 the synthetic configuration is for report testing only; do not use it to apply
 configuration to a tenant. Leave the option disabled for normal runs.
 

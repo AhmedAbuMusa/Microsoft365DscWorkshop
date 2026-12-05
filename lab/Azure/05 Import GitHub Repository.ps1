@@ -185,7 +185,7 @@ function Set-AzureDevOpsRecoveryConfiguration
     $defaultPath = "$script:ResolvedLocalPath-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
     $newPath = Read-M365DscValidatedInput -Prompt "New local checkout directory (Enter: '$defaultPath')" `
         -DefaultValue $defaultPath `
-        -Rules 'Use an unused directory outside the development checkout. Relative paths start at the development root. The old checkout is kept unchanged.' `
+        -Rules 'Use an unused directory outside the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper). Relative paths start at the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper) root. The old workload checkout is kept unchanged.' `
         -Validate {
             param($Value)
             try { $candidate = [IO.Path]::GetFullPath($Value, $repositoryRoot) }
@@ -193,7 +193,7 @@ function Set-AzureDevOpsRecoveryConfiguration
             if ($candidate.Equals($repositoryRoot, [StringComparison]::OrdinalIgnoreCase) -or
                 $candidate.StartsWith($repositoryRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))
             {
-                return 'Choose a directory outside the development checkout.'
+                return 'Choose a directory outside the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper).'
             }
             if (Test-Path -LiteralPath $candidate) { return 'That path already exists. Choose an unused directory; existing files will not be overwritten.' }
         }
@@ -772,7 +772,7 @@ $repositoryPrefix = $repositoryRoot.TrimEnd('\') + '\'
 if ($resolvedLocalPath.Equals($repositoryRoot, [StringComparison]::OrdinalIgnoreCase) -or
     $resolvedLocalPath.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase))
 {
-    throw 'LocalPath must be outside the source checkout.'
+    throw 'LocalPath must place the workload checkout outside the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper).'
 }
 
 $encodedProjectName = [Uri]::EscapeDataString($script:ProjectName)

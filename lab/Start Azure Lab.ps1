@@ -13,7 +13,7 @@
     resume from the failed stage; use -Restart to discard its saved progress and start over.
     Use -ForceDependencyRestore only when dependency packages must also be refreshed.
     Provisioning scripts, configuration, helpers, templates, and dependencies always
-    come from this development checkout. The imported checkout supplies pipeline content
+    come from this [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper). The workload checkout supplies pipeline content
     only; its build and provisioning scripts are never executed by this bootstrap.
     Every start lists GitHub branches and synchronizes the runner's selected pipeline
     branch into Azure DevOps and its local checkout. A changed development revision repeats local preparation and build setup,
@@ -61,14 +61,14 @@ function Get-BootstrapPhaseNarrative
     param([int]$Index)
     switch ($Index)
     {
-        1 { @{ Intent = 'Ensure the source checkout has all required dependency versions.'; Success = 'Source dependencies are ready.' } }
+        1 { @{ Intent = 'Ensure the [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) has all required dependency versions.'; Success = '[Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) dependencies are ready.' } }
         2 { @{ Intent = 'Read project settings, unlock the selected secret backend, and validate tenant configuration.'; Success = 'Project settings and tenant configuration are validated.' } }
-        3 { @{ Intent = 'Reuse the unlocked encrypted operator store.'; Success = 'KDBX credentials are ready.' } }
+        3 { @{ Intent = 'Reuse the unlocked KDBX operator database.'; Success = 'KDBX credentials are ready.' } }
         4 { @{ Intent = 'Select a GitHub pipeline branch and synchronize it into Azure DevOps and the local clone while preserving local configuration.'; Success = 'The selected GitHub branch is integrated; Azure DevOps and the local clone are synchronized.' } }
-        5 { @{ Intent = 'Verify pipeline inputs and development-owned backend worker artifacts.'; Success = 'Pipeline inputs and backend worker artifacts are available.' } }
+        5 { @{ Intent = 'Verify pipeline inputs and [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper)-owned backend worker artifacts.'; Success = 'Pipeline inputs and backend worker artifacts are available.' } }
         6 { @{ Intent = 'Prepare machine-wide tooling and Git settings required by the Azure lab.'; Success = 'Machine preparation completed.' } }
-        7 { @{ Intent = 'Copy development-owned non-secret configuration into the pipeline checkout.'; Success = 'Pipeline checkout configuration is synchronized.' } }
-        8 { @{ Intent = 'Run development-owned Azure build initialization to prepare provisioning configuration data.'; Success = 'Development Azure build initialization completed.' } }
+        7 { @{ Intent = 'Copy public configuration from the [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) into the workload checkout.'; Success = 'Workload checkout configuration is synchronized.' } }
+        8 { @{ Intent = 'Run [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper)-owned Azure build initialization to prepare provisioning configuration data.'; Success = '[Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) Azure build initialization completed.' } }
         9 { @{ Intent = 'Register tenant applications, grant required permissions, and persist their credentials.'; Success = 'Application registration and credential storage completed for the selected tenants.' } }
         10 { @{ Intent = 'Test tenant application authentication and confirm tenant/subscription context matches.'; Success = 'All selected tenant application connection tests passed.' } }
         11 { @{ Intent = 'Configure Azure DevOps environments, agent pool, pipelines, and selected-backend secret delivery.'; Success = 'Azure DevOps configuration and required pipeline secret delivery completed.' } }
@@ -757,7 +757,7 @@ function Get-ImportedAzureScriptIssues
             $parseDetails = ($parseErrors | ForEach-Object {
                     "line $($_.Extent.StartLineNumber): $($_.Message)"
                 }) -join '; '
-            $issues.Add("Imported script '$($scriptAndParameter.Path)' has PowerShell parse errors: $parseDetails")
+            $issues.Add("Provisioning script '$($scriptAndParameter.Path)' has PowerShell parse errors: $parseDetails")
             continue
         }
 
@@ -766,12 +766,12 @@ function Get-ImportedAzureScriptIssues
             $parameterNames = @($scriptAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
             if ($scriptAndParameter.Parameter -notin $parameterNames)
             {
-                $issues.Add("Imported script '$($scriptAndParameter.Path)' is outdated and does not declare parameter '$($scriptAndParameter.Parameter)'.")
+                $issues.Add("Provisioning script '$($scriptAndParameter.Path)' is outdated and does not declare parameter '$($scriptAndParameter.Parameter)'.")
             }
         }
         if ($scriptAndParameter.RequiredPattern -and $scriptContent -notmatch $scriptAndParameter.RequiredPattern)
         {
-            $issues.Add("Imported script '$($scriptAndParameter.Path)' is outdated and does not implement the required secret-backend support.")
+            $issues.Add("Provisioning script '$($scriptAndParameter.Path)' is outdated and does not implement the required secret-backend support.")
         }
     }
 
@@ -1206,14 +1206,14 @@ if ($PSVersionTable.PSVersion -lt [version]'7.6.10')
 }
 if (-not $IsWindows)
 {
-    throw 'The Azure lab bootstrapper supports Windows only.'
+    throw 'The Azure lab bootstrap supports Windows only.'
 }
 
 $windowsIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $windowsPrincipal = [Security.Principal.WindowsPrincipal]::new($windowsIdentity)
 if (-not $windowsPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
 {
-    throw 'Run this bootstrapper from an elevated PowerShell 7 session; the Azure preparation script installs machine-wide modules.'
+    throw 'Run bootstrap from an elevated PowerShell 7 session; the Azure preparation script installs machine-wide modules.'
 }
 
 Assert-FreshAzureSession
@@ -1253,7 +1253,7 @@ if ($env:PSModulePath -notlike "*$sourceRequiredModules*")
     $env:PSModulePath = "$sourceRequiredModules;$env:PSModulePath"
 }
 
-Write-BootstrapPhase -Index 1 -Description 'Restore dependencies for the source checkout'
+Write-BootstrapPhase -Index 1 -Description 'Restore dependencies for the [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper)'
 $script:phaseStatus = 'Failed'
 try
 {
@@ -1294,7 +1294,7 @@ try
                 {
                     throw "Source dependency restore failed with exit code $LASTEXITCODE."
                 }
-                Write-Host 'Completed source checkout dependency restore.' -ForegroundColor Green
+                Write-Host 'Completed [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) dependency restore.' -ForegroundColor Green
                 $script:phaseStatus = 'Completed'
             }
         } *>&1 | Write-M365DscBootstrapOutput -LogPath $script:BootstrapLogPath
@@ -1361,7 +1361,7 @@ try
             if ($resolvedLocalPath.Equals($repositoryRoot, [StringComparison]::OrdinalIgnoreCase) -or
                 $resolvedLocalPath.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase))
             {
-                throw 'LocalPath must be outside the source checkout.'
+                throw 'LocalPath must place the workload checkout outside the [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper).'
             }
 
             $script:EnvironmentNames = @(Get-EnvironmentNames -Datum $sourceDatum)
@@ -1444,7 +1444,7 @@ try
                 Save-BootstrapCheckpoint
                 if ($checkpointMigrated)
                 {
-                    Write-Host 'Updated the saved checkpoint schema; imported-checkout setup will be rechecked.' -ForegroundColor Yellow
+                    Write-Host 'Updated the saved checkpoint schema; workload checkout setup will be rechecked.' -ForegroundColor Yellow
                 }
                 if ($invalidated.Count)
                 {
@@ -1516,14 +1516,14 @@ try
     $selectedPipelineBranch = & $script:GitCommand.Source -C $resolvedLocalPath symbolic-ref --short HEAD
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace([string]$selectedPipelineBranch))
     {
-        throw 'Could not read the selected pipeline checkout branch.'
+        throw 'Could not read the selected workload checkout branch.'
     }
     Update-BootstrapPipelineBranchCheckpoint -Branch $selectedPipelineBranch
 
     $developmentCommit = & $script:GitCommand.Source -C $repositoryRoot rev-parse HEAD
     if ($LASTEXITCODE -ne 0)
     {
-        throw 'Could not read the development repository commit.'
+        throw 'Could not read the [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) repository commit.'
     }
     $developmentDiff = & $script:GitCommand.Source -C $repositoryRoot diff --no-ext-diff HEAD -- lab build.ps1 build.yaml RequiredModules.psd1 Resolve-Dependency.ps1 Resolve-Dependency.psd1
     if ($LASTEXITCODE -ne 0)
@@ -1584,13 +1584,13 @@ try
             }
 
         Invoke-BootstrapStage -Index 7 -Name 'restore-target-dependencies' `
-            -Description 'Synchronize development configuration into the pipeline checkout' `
+            -Description 'Synchronize public configuration from the [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) into the workload checkout' `
             -Action {
                 Sync-PipelineRepositoryConfiguration -SourceRoot $repositoryRoot -TargetRoot $resolvedLocalPath
             }
 
         Invoke-BootstrapStage -Index 8 -Name 'initialize-target-build' `
-            -Description 'Initialize the development Azure build' `
+            -Description 'Initialize the [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) Azure build' `
             -Action {
                 if (-not (Get-M365DscWorkloadContract -RepositoryRoot $resolvedLocalPath).IsLegacy)
                 {
@@ -1602,10 +1602,10 @@ try
                 Invoke-BootstrapChildScript -Path $sourceBuildScript -Arguments @{ Tasks = 'azureinit' }
                 if ($LASTEXITCODE -ne 0)
                 {
-                    throw "The development Azure build initialization task failed with exit code $LASTEXITCODE."
+                    throw "The [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) Azure build initialization task failed with exit code $LASTEXITCODE."
                 }
 
-                Write-Host 'Completed development Azure build initialization.' -ForegroundColor Green
+                Write-Host 'Completed [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) Azure build initialization.' -ForegroundColor Green
             }
 
                 . {
@@ -1620,7 +1620,7 @@ try
                     }
                     if ([string]::IsNullOrWhiteSpace($azComputeVersion))
                     {
-                        throw "The development repository does not pin an Az.Compute version in '$sourceRequiredModulesFile'."
+                        throw "The [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) repository does not pin an Az.Compute version in '$sourceRequiredModulesFile'."
                     }
                     Import-Module -Name Az.Compute -RequiredVersion $azComputeVersion -ErrorAction Stop
                     $provisioningDatum = New-DatumStructure -DefinitionFile (Join-Path -Path $repositoryRoot -ChildPath 'source\Datum.yml')
@@ -1676,7 +1676,7 @@ try
             }
 
         Invoke-BootstrapStage -Index 12 -Name 'create-vms' `
-            -Description 'Install Bicep if needed and create Azure agent VMs' `
+            -Description 'Install Bicep if needed and create worker VMs' `
             -Action {
                 Add-BicepInstallDirectoriesToPath
                 $bicepCommand = Get-Command -Name bicep -ErrorAction SilentlyContinue

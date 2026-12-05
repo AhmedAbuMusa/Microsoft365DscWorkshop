@@ -152,14 +152,14 @@ function Sync-M365DscPipelineCredentialAssets
     if ($target.Equals($source, [StringComparison]::OrdinalIgnoreCase) -or
         $target.StartsWith("$source\", [StringComparison]::OrdinalIgnoreCase))
     {
-        throw 'KDBX worker artifacts must be published outside the development checkout.'
+        throw 'KDBX worker artifacts must be published outside the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper).'
     }
     $contract = Get-M365DscWorkloadContract -RepositoryRoot $target
     if (-not $contract.IsLegacy)
     {
         $issues = @(Get-M365DscPipelineCredentialAssetIssues -SourceRoot $target)
         if ($issues.Count) { throw ($issues -join ' ') }
-        Write-Host "[Workload contract v1] Runtime assets belong to the workload repository; no development-owned runtime files were copied."
+        Write-Host "[Workload contract v1] Runtime assets belong to the workload repository; no [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper)-owned runtime files were copied."
         return
     }
     $source = (Get-M365DscWorkloadContract -RepositoryRoot $source).Root
@@ -188,7 +188,7 @@ function Sync-M365DscPipelineCredentialAssets
     $currentBranch = git -C $target symbolic-ref --short HEAD
     if ($LASTEXITCODE -ne 0 -or $currentBranch -cne $Branch)
     {
-        throw "The pipeline checkout must be on selected branch '$Branch' before publishing KDBX worker artifacts."
+        throw "The workload checkout must be on selected branch '$Branch' before publishing KDBX worker artifacts."
     }
     $existingDeltaReport = @(git -C $target ls-files -- 'pipelines/deltaReport.yml')
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the imported delta report workflow.' }
@@ -224,11 +224,11 @@ function Sync-M365DscPipelineCredentialAssets
     $gitPaths = @($paths | ForEach-Object { $_.Replace('\', '/') })
     $staged = @(git -C $target diff --cached --name-only)
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged pipeline changes.' }
-    if ($staged.Count) { throw 'Commit or unstage existing pipeline checkout changes before publishing KDBX worker artifacts.' }
+    if ($staged.Count) { throw 'Commit or unstage existing workload checkout changes before publishing KDBX worker artifacts.' }
     $retiredGitPaths = @($retiredPaths | ForEach-Object { $_.Replace('\', '/') })
     $changes = @(git -C $target status --porcelain --untracked-files=all -- $gitPaths $retiredGitPaths)
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect local KDBX worker artifact changes.' }
-    if ($changes.Count) { throw 'Commit or stash existing KDBX worker artifact edits before publishing development-owned copies.' }
+    if ($changes.Count) { throw 'Commit or stash existing KDBX worker artifact edits before publishing [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper)-owned copies.' }
     $tracked = @(git -C $target ls-files -- $gitPaths)
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect tracked KDBX worker artifacts.' }
     foreach ($relativePath in $paths)
@@ -279,7 +279,7 @@ function Sync-M365DscPipelineCredentialAssets
         Copy-Item -LiteralPath (Join-Path $source $sourcePath) -Destination $destination -Force -ErrorAction Stop
     }
     git -C $target add -- $gitPaths
-    if ($LASTEXITCODE -ne 0) { throw 'Could not stage the development-owned KDBX worker artifacts.' }
+    if ($LASTEXITCODE -ne 0) { throw 'Could not stage the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper)-owned KDBX worker artifacts.' }
     $commitPaths = @($gitPaths) + @($retiredTracked)
     $staged = @(git -C $target diff --cached --name-only -- $commitPaths)
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged KDBX worker artifacts.' }
@@ -287,7 +287,7 @@ function Sync-M365DscPipelineCredentialAssets
     {
         git -C $target commit --only -m 'Initialize shared pipeline credential delivery and retire the KDBX workflow fork' `
             -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>' -- $commitPaths | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Could not commit the KDBX worker artifacts; inspect the pipeline checkout before retrying.' }
+        if ($LASTEXITCODE -ne 0) { throw 'Could not commit the KDBX worker artifacts; inspect the workload checkout before retrying.' }
     }
     git -C $target push --no-force origin "HEAD:refs/heads/$Branch"
     if ($LASTEXITCODE -ne 0) { throw 'Could not push KDBX worker artifacts. The commit remains local; synchronize the selected branch and retry.' }

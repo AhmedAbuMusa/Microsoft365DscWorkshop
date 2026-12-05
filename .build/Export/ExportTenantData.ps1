@@ -37,7 +37,7 @@ task ExportTenantData {
     }
     else
     {
-        throw 'Kdbx export requires AzureDevOps credential delivery or M365DSC_METADATA_PATH; workers cannot access the operator database.'
+        throw 'Kdbx export requires AzureDevOps credential delivery or M365DSC_METADATA_PATH; workers cannot access the KDBX operator database.'
     }
 
     try

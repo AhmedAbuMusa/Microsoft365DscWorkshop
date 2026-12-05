@@ -1,5 +1,8 @@
 # 1. Exporting the tenant data in a Azure DevOps pipeline
 
+Use the [project glossary](../docs/Glossary.md) for the distinction between a
+worker VM, its Azure DevOps agent, and the pipeline workspace.
+
 - [1. Exporting the tenant data in a Azure DevOps pipeline](#1-exporting-the-tenant-data-in-a-azure-devops-pipeline)
   - [1.1. Overview](#11-overview)
   - [1.2. The Theory: Why Use Azure DevOps Pipelines for Tenant Export?](#12-the-theory-why-use-azure-devops-pipelines-for-tenant-export)
@@ -24,7 +27,7 @@
     - [Required Software](#required-software)
     - [The Azure Authentication Certificate](#the-azure-authentication-certificate)
       - [Export](#export)
-      - [Import on the Agent VM](#import-on-the-agent-vm)
+      - [Import on the worker VM](#import-on-the-worker-vm)
   - [1.9. Connecting the worker with Azure DevOps](#19-connecting-the-worker-with-azure-devops)
   - [Creating the Pipeline in Azure DevOps](#creating-the-pipeline-in-azure-devops)
   - [Examine the created Artifacts](#examine-the-created-artifacts)
@@ -182,12 +185,12 @@ choco install git.install -y
 
 ### The Azure Authentication Certificate
 
-When setting up the project you created a self-signed certificate and uploaded the public key to the Azure App Registration. The certificate including the private key must be installed on the Azure DevOps Agent VM.
+When setting up the project you created a self-signed certificate and uploaded the public key to the Azure App Registration. The certificate including the private key must be installed on the worker VM.
 
 - Please export the certificate including the private key.
 - Install the exported certificate (*.pfx) on the VM in the machine for the local computer and not just the user.
 
-You can verify if the certificate exist on the agent VM by running this command:
+You can verify if the certificate exist on the worker VM by running this command:
 
 ```powershell
 dir Cert:\LocalMachine\My\ | Where-Object Subject -eq 'CN=M365DSC Export'
@@ -211,9 +214,9 @@ You can do the export via the console `certlm.msc` or with PowerShell:
 dir Cert:\LocalMachine\My\ | Where-Object Subject -eq 'CN=M365DSC Export' | Export-PfxCertificate -Password ('Somepass1' | ConvertTo-SecureString -AsPlainText -Force) -FilePath .\ExportCert.pfx
 ```
 
-#### Import on the Agent VM
+#### Import on the worker VM
 
-The import can be done using `certlm.msc` on the agent VM or with PowerShell. First you need to copy the PFX file to the agent VM.
+The import can be done using `certlm.msc` on the worker VM or with PowerShell. First you need to copy the PFX file to the worker VM.
 
 ```powershell
 Import-PfxCertificate -FilePath C:\ExportCert.pfx -Password ('Somepass1' | ConvertTo-SecureString -AsPlainText -Force) -CertStoreLocation Cert:\LocalMachine\My\
@@ -221,7 +224,7 @@ Import-PfxCertificate -FilePath C:\ExportCert.pfx -Password ('Somepass1' | Conve
 
 ## 1.9. Connecting the worker with Azure DevOps
 
-Connecting the Azure Build Agent requires only one line. Please replace the `url` parameter with the Azure DevOps organization like and the parameter `token` with the personal access token, that you have previously created.
+Connecting the Azure DevOps agent requires only one line. Please replace the `url` parameter with the Azure DevOps organization like and the parameter `token` with the personal access token, that you have previously created.
 
 ```powershell
 .\config.cmd --unattended --url https://dev.azure.com/randre/ --auth pat --token <Your PAT> --pool DSC --agent Worker1 --runasservice --windowsLogonAccount 'NT AUTHORITY\SYSTEM'

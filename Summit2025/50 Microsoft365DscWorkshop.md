@@ -15,12 +15,12 @@
 
 ## 1. That is the Microsoft365DscWorkshop Blueprint?
 
-**Microsoft365DscWorkshop** is a **blueprint** for implementing and managing Microsoft 365 configurations using the **Microsoft365Dsc** PowerShell module. It provides a structured framework, best practices, and reusable examples for automating Microsoft 365 services (e.g., Teams, Exchange Online, SharePoint, Azure AD) through **Desired State Configuration (DSC)**. Similarly, the **DscWorkshop** serves as a foundational blueprint for on-premises DSC projects, guiding infrastructure-as-code (IaC) practices for traditional systems like Windows Server, Hyper-V, and file services.
+**Microsoft365DscWorkshop** is a **blueprint** for implementing and managing Microsoft 365 configurations using the **Microsoft365DSC** PowerShell module. It provides a structured framework, best practices, and reusable examples for automating Microsoft 365 services (e.g., Teams, Exchange Online, SharePoint, Azure AD) through **Desired State Configuration (DSC)**. Similarly, the **DscWorkshop** serves as a foundational blueprint for on-premises DSC projects, guiding infrastructure-as-code (IaC) practices for traditional systems like Windows Server, Hyper-V, and file services.
 
 ### 1.1. Relationship to DscWorkshop
 
 - **Specialized Extension**: Microsoft365DscWorkshop adapts the core principles of the DscWorkshop (declarative configuration, idempotency, drift remediation) to Microsoft 365 cloud services.
-- **Shared Philosophy**: Both emphasize modularity, repeatability, and compliance, but **Microsoft365DscWorkshop** focuses on cloud-native management using the Microsoft365Dsc module, while **DscWorkshop** targets on-premises infrastructure with native DSC resources.
+- **Shared Philosophy**: Both emphasize modularity, repeatability, and compliance, but **Microsoft365DscWorkshop** focuses on cloud-native management using the Microsoft365DSC module, while **DscWorkshop** targets on-premises infrastructure with native DSC resources.
 
 ### 1.2. Key Benefits
 
@@ -29,7 +29,7 @@
 3. **Best Practices**: Integrates lessons learned from real-world deployments, such as credential management, error handling, and incremental configuration rollouts.  
 4. **Scalability**: Demonstrates patterns for managing large-scale Microsoft 365 ecosystems, including multi-tenant and hybrid scenarios.  
 5. **DevOps Integration**: Guides automation pipelines (CI/CD) for testing, validating, and deploying configurations alongside tools like Azure DevOps or GitHub Actions.  
-6. **Community-Driven**: Builds on the open-source Microsoft365Dsc module, offering extensibility and collaboration opportunities.  
+6. **Community-Driven**: Builds on the open-source Microsoft365DSC module, offering extensibility and collaboration opportunities.
 7. **Cross-Service Coordination**: Unifies management of disparate Microsoft 365 workloads (e.g., Intune, Purview, Power Platform) under a single DSC framework.  
 
 ---

@@ -19,7 +19,7 @@ function Resolve-AzureDevOpsPipelineRepository
     if ($resolvedPath.Equals($sourcePath, [StringComparison]::OrdinalIgnoreCase) -or
         $resolvedPath.StartsWith("$sourcePath\", [StringComparison]::OrdinalIgnoreCase))
     {
-        throw 'The pipeline checkout must be outside the development checkout. No development files will be committed or pushed.'
+        throw 'The workload checkout must be outside the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper). No [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper) files will be committed or pushed.'
     }
     $gitRoot = git -C $resolvedPath rev-parse --show-toplevel
     if ($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath([string]$gitRoot).TrimEnd('\') -ne $resolvedPath)
@@ -35,16 +35,16 @@ function Resolve-AzureDevOpsPipelineRepository
         [Uri]::UnescapeDataString($remoteUri.AbsolutePath).TrimEnd('/') -ne
         [Uri]::UnescapeDataString($ExpectedRemote.AbsolutePath).TrimEnd('/'))
     {
-        throw "Pipeline checkout '$resolvedPath' is not a clone of the configured Azure DevOps repository."
+        throw "Workload checkout '$resolvedPath' is not a clone of the configured Azure DevOps workload repository."
     }
     $stagedPaths = @(git -C $resolvedPath diff --cached --name-only)
-    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged pipeline checkout changes.' }
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged workload checkout changes.' }
     $changedPaths = @(git -C $resolvedPath diff --name-only HEAD)
-    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect pipeline checkout changes.' }
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect workload checkout changes.' }
     $configurationPaths = @(Get-M365DscWorkloadConfigurationPaths -Contract (Get-M365DscWorkloadContract -RepositoryRoot $resolvedPath))
     if ($stagedPaths.Count -gt 0 -or @($changedPaths | Where-Object { $_ -notin $configurationPaths }).Count -gt 0)
     {
-        throw 'The pipeline checkout has staged changes or edits outside local configuration. Commit or stash them before configuring pipelines.'
+        throw 'The workload checkout has staged changes or edits outside local configuration. Commit or stash them before configuring pipelines.'
     }
     return $resolvedPath
 }
@@ -164,10 +164,10 @@ if ($delivery -notin $workloadContract.CredentialDelivery)
     throw "Workload contract does not support credential delivery '$delivery'."
 }
 $checkoutBranch = git -C $PipelineRepositoryPath symbolic-ref --short HEAD
-if ($LASTEXITCODE -ne 0) { throw 'The pipeline checkout must be on a named branch.' }
+if ($LASTEXITCODE -ne 0) { throw 'The workload checkout must be on a named branch.' }
 if ($PipelineBranch -and $checkoutBranch -cne $PipelineBranch)
 {
-    throw "The pipeline checkout is on '$checkoutBranch', not selected branch '$PipelineBranch'."
+    throw "The workload checkout is on '$checkoutBranch', not selected branch '$PipelineBranch'."
 }
 $PipelineBranch = [string]$checkoutBranch
 if ($workloadContract.IsLegacy)

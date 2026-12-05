@@ -1,11 +1,14 @@
 # Provisioning and workload boundaries
 
+Use the canonical names in the [project glossary](Glossary.md). In particular,
+the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper), workload checkout, and pipeline workspace are distinct.
+
 The repository has two logical components, connected by a versioned configuration
 contract rather than a shared implementation folder:
 
 | Component | Owned content | Responsibility |
 | --- | --- | --- |
-| Provisioning and management | `lab/`, the root management launcher, operator project/environment settings | Prepare machines, credentials, tenant applications, Azure DevOps resources, and workers; manage their lifecycle. |
+| Provisioning | `lab/`, the management launcher, operator project/environment settings | Prepare machines, credentials, tenant applications, Azure DevOps resources, and worker VMs; manage their lifecycle. |
 | DSC workloads | `pipelines/`, `.build/`, `source/` DSC configuration, `export/`, workload build and dependency manifests | Build, export, compare, test, and apply desired tenant configuration. |
 
 Existing file locations and entry points are retained. The architecture boundary
@@ -17,9 +20,9 @@ Workload tasks consume workload-owned runtime modules under `pipelines/scripts/`
 `PipelineCredentials.psm1` consumes native Azure DevOps credentials and legacy
 metadata; `DscRuntime.psm1` owns DSC status and LCM runtime operations.
 They do not load operator provisioning helpers. Provisioning does not execute
-scripts from the imported workload checkout. Each workload restores the versions
+provisioning scripts from the workload checkout. Each DSC workload restores the versions
 in its own `RequiredModules.psd1`; dependency versions are not compared to those
-used by the provisioning checkout.
+used by the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper).
 
 The operator-side `lab/Secrets/Kdbx/PipelinePublisher.psm1` publishes authorized
 credentials without importing a workload module or consuming worker credential
@@ -72,10 +75,10 @@ Public configuration transferred into the workload is:
 | `source/Global/ProjectSettings.yml` | `ProjectName` only. |
 | `source/Global/Azure.yml` | Environment aliases with `AzTenantName`, Boolean workload flags, and identity names only. |
 
-The contract does not transfer PATs, worker passwords, operator database paths,
+The contract does not transfer PATs, worker passwords, KDBX operator database paths,
 local checkout paths, Git identity, or infrastructure settings. Pipeline credentials
 and discovered identifiers use authorized Secure Files/variable-group channels.
-No operator database is published, and no automated runtime accesses a vault.
+The KDBX operator database is never published, and no automated runtime accesses a vault.
 Missing worker credentials fail closed. Local template-only builds can use
 synthetic identifiers before tenant applications exist.
 
@@ -83,8 +86,8 @@ Configured entry points receive `M365DSC_WORKLOAD_CONTRACT_VERSION: '1'`.
 An absent version remains compatible with existing pipelines; an unsupported
 version is rejected by the workload runtime checks.
 Full bootstrap retains the historical stage/checkpoint names, but contract-aware
-workloads perform their build initialization in their own pipelines, not in the
-development provisioning process.
+workloads perform their build initialization in their pipeline workspace, not
+during bootstrap in the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper).
 
 ## Legacy repositories remain supported
 
@@ -92,7 +95,7 @@ When `M365Dsc.Workload.json` is absent, provisioning uses the existing flat layo
 and compatibility adapter. No manifest or folder restructuring is required in
 repositories such as
 [AhmedMahmoudMS/Microsoft365DscWorkshop](https://github.com/AhmedMahmoudMS/Microsoft365DscWorkshop).
-The configured upstream repository URL is not changed.
+[Microsoft365Dsc](Glossary.md#microsoft365dsc) URL is not changed.
 
 The legacy adapter preserves the existing public settings copy, pipeline YAML
 adaptation, credential-runtime asset publication, and normal pipeline paths.
@@ -130,7 +133,7 @@ The legacy runtime publisher removes tracked `WorkloadKeyVault.psm1` consumers
 when publishing the shared Azure DevOps runtime; local edits are rejected before
 retirement. Template delivery defaults and allowed values are AzureDevOps-only.
 For recognized legacy `StartDscConfiguration` tasks, the publisher narrowly
-adapts the initial and retry push calls to a development-owned
+adapts the initial and retry push calls to a [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper)-owned
 `pipelines\scripts\Start-LocalDscConfiguration.ps1` helper. It requires exactly
 one configuration MOF whose filename matches the current machine or `localhost`.
 It also accepts a narrow legacy alias: the same `Lcm` project stem (letters and
@@ -147,7 +150,7 @@ requires owner-managed authentication.
 Custom deployment call shapes are rejected before publication. Owner imports,
 retry timing, reapply and validation tasks remain unchanged. Contract-aware
 workloads own their transport and do not receive this adaptation.
-It does not copy an operator database, provision from the imported checkout,
+It does not copy the KDBX operator database, provision from the workload checkout,
 or require matching provisioning/workload dependency manifests.
 This compatibility path is intentionally distinct from the contract-aware path:
 the latter never repairs a missing runtime asset by copying provisioning-owned code.
@@ -171,7 +174,7 @@ does not authorize redirecting unrelated pipelines.
 - Test workload-only checkouts without `lab/`, as well as legacy flat and nested
   layouts. Service YAML previews remain the authoritative compilation check.
 - Upgrade runtime dependencies in the workload, not by automatically taking helper
-  changes from a provisioning checkout.
+  changes from the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper).
 - Introduce a version-pinned package only if both components demonstrably need a
   small stable executable API. There is no shared-helper package or package feed
   prerequisite today.

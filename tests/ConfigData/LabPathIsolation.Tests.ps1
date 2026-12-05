@@ -1126,7 +1126,7 @@ Describe 'Azure bootstrap dependency restore' {
     }
 }
 
-Describe 'Development-owned Azure provisioning' {
+Describe '[Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper)-owned Azure provisioning' {
     BeforeAll {
         $stageActions = @{}
         foreach ($command in $bootstrapAst.FindAll({
@@ -1284,7 +1284,7 @@ param($ProjectName, $Tasks, $EnvironmentName, $BuildAgentPassword, $PipelineRepo
     }
 }
 
-Describe 'Pipeline checkout mutation isolation' {
+Describe 'Workload checkout mutation isolation' {
     BeforeAll {
         function Initialize-TestKdbxArtifactRepositories {
             $actualSourceRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -1362,12 +1362,12 @@ Describe 'Pipeline checkout mutation isolation' {
         $expectedRemote = 'https://dev.azure.com/test/Test/_git/Pipelines'
     }
 
-    It 'Rejects using the development checkout or a GitHub checkout for pipeline commits' {
+    It 'Rejects using the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper) or a GitHub checkout for pipeline commits' {
         { Resolve-AzureDevOpsPipelineRepository -Path $sourceRoot -SourceRoot $sourceRoot -ExpectedRemote $expectedRemote } |
-            Should -Throw '*outside the development checkout*'
+            Should -Throw ('*outside the ' + [WildcardPattern]::Escape('[Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper)') + '*')
         Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'remote', 'set-url', 'origin', 'https://github.com/test/pipelines.git') | Out-Null
         { Resolve-AzureDevOpsPipelineRepository -Path $pipelineRoot -SourceRoot $sourceRoot -ExpectedRemote $expectedRemote } |
-            Should -Throw '*not a clone of the configured Azure DevOps repository*'
+            Should -Throw '*not a clone of the configured Azure DevOps workload repository*'
     }
 
     It 'Accepts only the configured Azure DevOps checkout and refuses pre-existing edits' {
@@ -1383,7 +1383,7 @@ Describe 'Pipeline checkout mutation isolation' {
             Should -Throw '*edits outside local configuration*'
     }
 
-    It 'Adapts and pushes imported pipelines using development configuration without changing development files' {
+    It 'Adapts and pushes imported pipelines using [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper) configuration without changing [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper) files' {
         $developmentAzurePath = Join-Path $sourceRoot 'lab\Azure'
         $configurationPath = Join-Path $sourceRoot 'source\Global'
         New-Item -ItemType Directory -Path $developmentAzurePath, $configurationPath -Force | Out-Null
@@ -1554,11 +1554,11 @@ stages:
         Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'rev-parse', 'HEAD') | Should -Be $before
         Test-Path (Join-Path $pipelineRoot 'lab\Secrets\Kdbx\PipelineSecrets.psm1') | Should -BeFalse
     }
-    It 'Rejects development checkout targets and a branch other than the selected branch before copying worker files' {
+    It 'Rejects [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper) targets and a branch other than the selected branch before copying worker files' {
         Initialize-TestKdbxArtifactRepositories
 
         { Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRoot -TargetRoot $sourceRoot -Branch main } |
-            Should -Throw '*outside the development checkout*'
+            Should -Throw ('*outside the ' + [WildcardPattern]::Escape('[Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper)') + '*')
         { Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRoot -TargetRoot $pipelineRoot -Branch 'feature/other' } |
             Should -Throw '*selected branch*'
 
@@ -1726,7 +1726,7 @@ Describe 'Azure DevOps clone refresh approval' {
         $issues[0] | Should -Match 'Shared pipeline parameters'
         $issues[0] | Should -Not -Match 'PowerShell parse errors'
     }
-    It 'Detects when the imported checkout is missing the current Azure scripts' {
+    It 'Detects when a checkout is missing the current provisioning scripts' {
         $issues = @(Get-ImportedAzureScriptIssues -RepositoryPath $TestDrive)
 
         $issues.Count | Should -Be 9

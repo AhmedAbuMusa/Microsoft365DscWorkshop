@@ -152,7 +152,7 @@ Describe 'Workload integration contract and legacy layout' {
             Should -Match 'PipelineCredentials.psm1'
     }
 
-    It 'Never publishes development-owned runtime assets into a contract-aware workload' {
+    It 'Never publishes [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper)-owned runtime assets into a contract-aware workload' {
         Set-TestWorkloadContract -Root $root -WorkloadRoot workloads
         $contract = Get-M365DscWorkloadContract -RepositoryRoot $root
         Initialize-TestWorkload -Root $contract.Root

@@ -6,7 +6,7 @@
         This is the first script to run when following the guide in 'docs/GettingStarted Azure.md'.
         It performs these steps:
 
-        - Verifies that the session is elevated and that the development checkout is a
+        - Verifies that the session is elevated and that the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper) is a
           Git repository.
         - Restores the default module paths, see 'Restore-DefaultModulePath'.
         - Writes the project name into 'source/Global/ProjectSettings.yml'.

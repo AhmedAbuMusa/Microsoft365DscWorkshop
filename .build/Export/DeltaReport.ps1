@@ -167,7 +167,7 @@ task NewM365DscDeltaReport {
         }
         else
         {
-            throw 'Kdbx delta anonymization requires AzureDevOps credential delivery, M365DSC_METADATA_PATHS or M365DSC_METADATA_PATH; workers cannot access the operator database.'
+            throw 'Kdbx delta anonymization requires AzureDevOps credential delivery, M365DSC_METADATA_PATHS or M365DSC_METADATA_PATH; workers cannot access the KDBX operator database.'
         }
     }
 

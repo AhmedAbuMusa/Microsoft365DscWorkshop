@@ -1,7 +1,8 @@
 # Tests for Control Repo
 
-The control repo is where the Config Data, DSC Configurations and Resources 
-are finally composed into an end to end system configuration.
+The DSC workload composes configuration data, DSC configurations, and resources
+into an end-to-end system configuration. See the
+[project glossary](../docs/Glossary.md) for repository and checkout definitions.
 
 As the Config Data is the key source of Information, changes to the definitions should provide fast feedback.
 

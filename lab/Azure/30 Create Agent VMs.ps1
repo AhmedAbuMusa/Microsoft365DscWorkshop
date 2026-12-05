@@ -75,7 +75,7 @@ foreach ($envName in $environments)
     $environment = $datum.Global.Azure.Environments.$envName
     Write-M365DscEnvironmentContext -EnvironmentName $envName -TenantName $environment.AzTenantName `
         -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId `
-        -Operation 'Provisioning Azure agent VMs'
+        -Operation 'Provisioning worker VMs'
 
     Write-Host "Connecting to environment '$envName'" -ForegroundColor Magenta
 

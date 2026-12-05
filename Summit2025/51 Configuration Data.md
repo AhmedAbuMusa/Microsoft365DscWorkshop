@@ -62,7 +62,7 @@ The **DscWorkshop** and **Microsoft365DscWorkshop** use Datum to:
 
 ### 3.1. Manage Complex Configurations
 
-Microsoft365Dsc (for configuring Microsoft 365 tenants) involves hundreds of settings (e.g., Teams policies, SharePoint sites). Datum organizes these into logical layers (e.g., `tenant-global.yaml`, `department-overrides.yaml`).
+Microsoft365DSC (for configuring Microsoft 365 tenants) involves hundreds of settings (e.g., Teams policies, SharePoint sites). Datum organizes these into logical layers (e.g., `tenant-global.yaml`, `department-overrides.yaml`).
 
 ### 3.2. Enable Collaborative Workflows
 

@@ -1,5 +1,21 @@
 # M365DscWorkshop - Controlling your Entra ID and Microsoft 365 with DSC
 
+## Terminology at a glance
+
+| Term | Meaning |
+| --- | --- |
+| **[Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper)** | The operator's local working copy used to run provisioning. |
+| **[Microsoft365Dsc](docs/Glossary.md#microsoft365dsc)** | The GitHub repository selected by `GitHubRepositoryUrl`. |
+| **Azure DevOps workload repository** | The hosted repository that supplies pipeline revisions. |
+| **Workload checkout** | Its operator-side local working copy at `LocalPath`, used for synchronization and publication. |
+| **Pipeline workspace** | The agent-side job directory where workload scripts execute. |
+| **Provisioning / DSC workload** | Platform setup and management / desired tenant configuration operations. |
+| **Management launcher / bootstrap** | The management-menu entry point / the resumable full-provisioning workflow. |
+
+**The [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper) and workload checkout are different locations.**
+Use the [project glossary](docs/Glossary.md) for the canonical names, definitions,
+and distinctions used throughout this repository and its documentation.
+
 ## Where do we come from?
 
 ### The [DscWorkshop](https://github.com/dsccommunity/DscWorkshop)
@@ -26,7 +42,7 @@ Most automation systems are supported. Azure DevOps is preferred for easy integr
 
 To get started, please refer to the [technical guide](./docs/readme.md).
 
-For Azure lab management, run `.\Start-Azure-Lab-Bootstrapper.ps1` from this checkout.
+For Azure lab management, run `.\Start-Azure-Lab-Bootstrapper.ps1` from the [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper).
 The [Azure management menu guide](./docs/GettingStarted%20Azure.md#azure-lab-management-menu)
 covers setup, validation, pipelines, worker lifecycle, and cleanup operations.
 

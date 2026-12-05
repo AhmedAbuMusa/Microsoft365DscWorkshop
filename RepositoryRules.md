@@ -1,8 +1,12 @@
 # Repository Operating Rules
 
+The [project glossary](docs/Glossary.md) defines the canonical names used in these
+rules, documentation, script help, comments, and user-facing messages. Use those
+names consistently; do not treat distinct repositories or checkouts as synonyms.
+
 This document consolidates the project's ownership decisions and documented
 operating conventions for contributors working with this repository. It covers
-the orchestrator/bootstrapper and the separately configured DSC workload.
+provisioning and the separately configured DSC workload.
 It does not introduce a new deployment mechanism or change existing behavior.
 
 The rules below use the same bullet-based format throughout. Detailed implementation
@@ -10,26 +14,26 @@ and recovery procedures remain in the linked documentation. If implementation an
 documentation disagree, investigate and reconcile the discrepancy rather than
 silently changing the intended boundary.
 
-## 1. Two separate streams
+## 1. Two separate components
 
-- We should have **two separate streams**:
-  1. **The orchestrator/bootstrapper stream**: prepares and manages the platform.
-  2. **The pipeline/DevOps workload stream**: builds and executes the tenant workload.
-- The orchestrator/bootstrapper owns machine preparation, project configuration,
+- Keep **two separate components**:
+  1. **Provisioning**: prepares and manages the platform.
+  2. **DSC workload**: builds and executes desired tenant configuration operations.
+- Provisioning owns machine preparation, project configuration,
   secret-store initialization, repository import, tenant applications and consent,
   Azure resources, worker VMs, agent installation, and lifecycle management.
-- The pipeline/DevOps workload owns its binaries and runtime dependencies, DevOps
+- The DSC workload owns its binaries and runtime dependencies, Azure DevOps
   pipelines, workflows, templates, workload scripts, DSC configuration, build,
   export, comparison, testing, deployment, and reapply behavior.
-- The workload repository is provided in
+- [Microsoft365Dsc](docs/Glossary.md#microsoft365dsc) is configured in
   [source/Global/ProjectSettings.yml](source/Global/ProjectSettings.yml).
-  `GitHubRepositoryUrl` identifies the upstream import source; do not assume that
-  the currently open development repository is the configured workload source.
+  `GitHubRepositoryUrl` identifies [Microsoft365Dsc](docs/Glossary.md#microsoft365dsc); do not assume
+  that it is the repository behind the [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper).
 - `OrganizationName`, `ProjectName`, and `RepositoryName` identify the hosted Azure
-  DevOps workload repository. `LocalPath` identifies its local imported checkout.
+  DevOps workload repository. `LocalPath` identifies the workload checkout.
   These settings have different purposes and must not be substituted for one another.
-- Keep platform lifecycle state and bootstrap checkpoints in the orchestrator;
-  keep desired Microsoft 365 tenant state in the workload.
+- Keep platform lifecycle state and bootstrap checkpoints in provisioning;
+  keep desired Microsoft 365 tenant state in the DSC workload.
 - Separate ownership does not require immediately moving existing files into new
   folders. This repository can contain both components without merging their
   execution contexts or dependency ownership.
@@ -39,38 +43,39 @@ silently changing the intended boundary.
 
 ## 2. Checkout and execution ownership
 
-- Run provisioning from the **development checkout**, including its local script
-  edits. Provisioning changes do not first need publishing to the workload source.
-- Use the **imported Azure DevOps checkout** for pipeline content and its
+- Run provisioning from the **[Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper)**, including its local script
+  edits. Provisioning changes do not first need publishing to [Microsoft365Dsc](docs/Glossary.md#microsoft365dsc).
+- Use the **workload checkout** for pipeline content and its
   dependencies, not as an alternative provisioning implementation.
-- Never run imported `lab` scripts or imported provisioning/build scripts as part
-  of bootstrap merely because they are present in the workload checkout.
+- Never run provisioning scripts from the workload checkout as part of bootstrap.
+  Workload scripts execute in the pipeline workspace, not in bootstrap.
 - Resolve provisioning helpers, templates, working directories, and dependency
-  search paths from the development checkout.
+  search paths from the [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper).
 - Workload pipeline tasks execute the selected hosted workload revision and restore
   the workload's own dependencies on their agents.
 - Do not copy development-restored binaries or dependency folders into the workload
   as a shortcut for dependency restoration.
 - Do not require provisioning and workload dependency manifests to match.
-  Each stream owns the versions declared in its own
+  Each component owns the versions declared in its own
   [RequiredModules.psd1](RequiredModules.psd1).
-- Make development changes in the development checkout. Do not manually prepare,
-  edit, or commit the imported checkout as a substitute for the supported setup
+- Make development changes in the [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper). Do not manually prepare,
+  edit, or commit the workload checkout as a substitute for the supported setup
   and publication flow.
-- Setup-generated configuration commits and pushes belong to the Azure DevOps
-  workload clone. They do not authorize changing the upstream GitHub repository.
+- Setup-generated configuration commits and pushes use the workload checkout
+  and target the Azure DevOps workload repository. They do not authorize changing
+  [Microsoft365Dsc](docs/Glossary.md#microsoft365dsc).
 
 ## 3. Configuration sources of truth
 
-- Keep non-secret operator project settings in development
+- Keep non-secret operator project settings in the [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper)'s
   [source/Global/ProjectSettings.yml](source/Global/ProjectSettings.yml), including
   repository selection, clone path, Git settings, pool, worker count, and VM settings.
 - Read configured values rather than hardcoding the current project's URLs,
   organization, paths, environments, tenant names, or branch.
-- Do not treat a KDBX record as a second configuration source. YAML remains
+- Do not treat a KDBX operator database record as a second configuration source. YAML remains
   authoritative for non-secret configuration, even when a legacy database contains
   an older snapshot.
-- Edit operator settings in development, not in the synchronized workload copies.
+- Edit operator settings in the [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper), not in the workload checkout.
 - Omit credential fields from public YAML and collect them securely.
   Compatibility acceptance of an existing VM password is not a recommendation
   to store new passwords in YAML.
@@ -79,7 +84,7 @@ silently changing the intended boundary.
 - For contract v1, workload
   [source/Global/ProjectSettings.yml](source/Global/ProjectSettings.yml) receives
   **`ProjectName` only**. Do not transfer the complete operator settings file.
-- Do not publish PATs, worker passwords, operator database paths, local checkout
+- Do not publish PATs, worker passwords, KDBX operator database paths, local checkout
   paths, Git identity, or operator infrastructure settings through the v1 projection.
 - Reject plaintext credential fields before public configuration publication.
 
@@ -136,7 +141,7 @@ silently changing the intended boundary.
   backend settings rather than silently choosing another implementation.
 - Use **one normal pipeline family**, not a separate KDBX workflow
   implementation.
-- KDBX is an **operator/recovery database only**. Workers never open it, receive its
+- The KDBX operator database is **operator/recovery-only**. Workers never open it, receive its
   passphrase, or need a runtime database bundle.
 - Deliver worker credentials through native Azure DevOps secret variable groups
   and approved Secure Files.
@@ -156,7 +161,7 @@ silently changing the intended boundary.
 ## 7. KDBX storage, validation, and recovery
 
 - Default KDBX storage is `.local\Secrets\operator.kdbx`, resolved relative to the
-  development root, not the caller's current working directory.
+  [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper), not the caller's current working directory.
 - Respect an explicitly configured `SecretStorePath` and documented overrides.
   A customized path does not change the default-path rule.
 - In-repository storage must use an entirely Git-ignored directory with no tracked
@@ -205,7 +210,7 @@ silently changing the intended boundary.
   artifact operations, build driver, and dependency pins during supported setup.
 - Discover bootstrap import branches from `GitHubRepositoryUrl`; discover standalone
   queue branches from the configured live Azure DevOps repository.
-- Never infer a queued workload branch from the development checkout or silently
+- Never infer a queued workload branch from the [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper) or silently
   substitute `main`.
 - Respect the documented bootstrap Enter behavior: reuse a still-advertised current
   workload branch, otherwise use the upstream default. Standalone run selection
@@ -274,11 +279,12 @@ silently changing the intended boundary.
 ## 12. Interactive operations and cancellation
 
 - Use [Start-Azure-Lab-Bootstrapper.ps1](Start-Azure-Lab-Bootstrapper.ps1) as the root
-  management entry point, with underlying operations owned by the development checkout.
+  management entry point, with underlying operations owned by the [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper).
 - Keep menu operations in logical dependency order and display direct prerequisites,
   conditional requirements, and remaining follow-up steps.
 - Run only catalogued operations, one at a time, in isolated profile-free PowerShell
-  child processes. Do not accept arbitrary command text or execute imported scripts.
+  child processes. Do not accept arbitrary command text or execute provisioning
+  scripts from the workload checkout.
 - Use a fresh elevated supported PowerShell session for bootstrap/preparation.
   The launcher must not elevate privileges automatically.
 - Use [lab/InteractiveInput.ps1](lab/InteractiveInput.ps1) to show input rules,
@@ -299,9 +305,9 @@ silently changing the intended boundary.
 ## 13. Temporary adapters and external workload defects
 
 - When the configured workload cannot yet be changed by its owner, implement an
-  approved temporary mitigation in the development-owned **legacy adapter** and
+  approved temporary mitigation in the [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper)-owned **legacy adapter** and
   publish it through the existing configuration flow.
-- Do not manually patch the imported checkout or present an adapter as a permanent
+- Do not manually patch the workload checkout or present a legacy adapter as a permanent
   workload fix. Contract-aware workloads remain responsible for their own fixes.
 - Keep adapters narrow, recognizable, and idempotent. Reject unsupported custom
   call shapes before publication rather than replacing entire owner scripts.

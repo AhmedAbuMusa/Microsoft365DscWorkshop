@@ -1,13 +1,11 @@
-. "$PSScriptRoot\..\InteractiveInput.ps1"
-
 function Get-M365DscSecretBackend
 {
     param([object]$Datum)
     $backend = if ($env:M365DSC_SECRET_BACKEND) { $env:M365DSC_SECRET_BACKEND }
         elseif ($Datum -and $Datum.Global.ProjectSettings.SecretStorage) { $Datum.Global.ProjectSettings.SecretStorage }
-        else { 'KeyVault' }
-    if ($backend -notin 'KeyVault','Kdbx') { throw "Unknown secret backend '$backend'. Choose KeyVault or Kdbx." }
-    return $backend
+        else { 'Kdbx' }
+    if ($backend -ne 'Kdbx') { throw "Unsupported secret backend '$backend'. Only Kdbx is supported." }
+    return 'Kdbx'
 }
 
 function Import-KdbxBackend
@@ -29,12 +27,9 @@ function Get-M365DscProjectSecrets
         [ValidateSet('personal-access-token','build-agent-password')]
         [string[]]$CredentialType = @('personal-access-token','build-agent-password')
     )
-    if ((Get-M365DscSecretBackend $Datum) -eq 'Kdbx')
-    {
-        Import-KdbxBackend
-        return Get-M365DscKdbxProjectSettings -Datum $Datum -CredentialType $CredentialType
-    }
-    return Get-M365DscProjectSettingsFromKeyVault -Datum $Datum -CredentialType $CredentialType
+    $null = Get-M365DscSecretBackend $Datum
+    Import-KdbxBackend
+    return Get-M365DscKdbxProjectSettings -Datum $Datum -CredentialType $CredentialType
 }
 
 function Update-M365DscEnvironmentMetadata
@@ -48,46 +43,22 @@ function Update-M365DscEnvironmentMetadata
         [switch]$IncludeCredentials,
         [string[]]$CredentialIdentityName
     )
-    if ((Get-M365DscSecretBackend $Datum) -eq 'Kdbx')
-    {
-        if ($ManagedIdentity) { throw 'KDBX operator storage cannot be unlocked using a managed identity. Use native pipeline metadata on workers.' }
-        Import-KdbxBackend
-        return Update-M365DscDatumFromKdbx -Datum $Datum -EnvironmentName $EnvironmentName `
-            -IncludeCredentials:$IncludeCredentials -CredentialIdentityName $CredentialIdentityName
-    }
-    return Update-M365DscDatumFromKeyVault @PSBoundParameters
+    $null = Get-M365DscSecretBackend $Datum
+    if ($ManagedIdentity) { throw 'KDBX operator storage cannot be unlocked using a managed identity. Use native pipeline metadata on workers.' }
+    Import-KdbxBackend
+    return Update-M365DscDatumFromKdbx -Datum $Datum -EnvironmentName $EnvironmentName `
+        -IncludeCredentials:$IncludeCredentials -CredentialIdentityName $CredentialIdentityName
 }
 
 function Select-M365DscSecretBackend
 {
-    param([ValidateSet('KeyVault','Kdbx')][string]$Backend, [object]$Datum)
-    if ($Backend) { return $Backend }
-    $default = 'Kdbx'
-    $prompt = @(
-        'Secret storage:'
-        '  [1] Azure Key Vault (public endpoint permitted)'
-        '  [2] KDBX (portable, no vault)'
-        ''
-        "  Default: $default (press Enter)"
-        ''
-        'Select an option'
-    ) -join [Environment]::NewLine
-    $answer = Read-M365DscValidatedInput -Prompt $prompt -DefaultValue $default `
-        -Rules 'Choose 1/KeyVault or 2/Kdbx; Enter selects Kdbx.' `
-        -Validate { param($Value) if ($Value -notin '1','2','KeyVault','Kdbx') { 'Choose 1/KeyVault or 2/Kdbx. No backend was selected.' } }
-    switch ($answer.Trim())
-    {
-        '' { return $default }
-        '1' { return 'KeyVault' }
-        '2' { return 'Kdbx' }
-        'KeyVault' { return 'KeyVault' }
-        'Kdbx' { return 'Kdbx' }
-    }
+    param([ValidateSet('Kdbx')][string]$Backend, [object]$Datum)
+    return Get-M365DscSecretBackend -Datum $Datum
 }
 
 function Set-M365DscSecretBackendSetting
 {
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][ValidateSet('KeyVault','Kdbx')][string]$Backend)
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][ValidateSet('Kdbx')][string]$Backend)
     $content = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
     $pattern = '(?m)^SecretStorage:[^\r\n]*'
     if ([regex]::Matches($content, $pattern).Count -gt 1) { throw 'ProjectSettings.yml contains duplicate SecretStorage settings.' }

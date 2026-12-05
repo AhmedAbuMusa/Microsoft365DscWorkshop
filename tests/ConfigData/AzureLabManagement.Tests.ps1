@@ -112,9 +112,10 @@ Describe 'Azure lab operation catalog' {
         }
     }
 
-    It 'Keeps backend choices alternative and places previews before changes and shutdown last' {
+    It 'Requires KDBX credentials and places previews before changes and shutdown last' {
         $operations = @(Get-M365DscAzureLabOperation)
-        ($operations | Where-Object Id -EQ import).DependsOnAny | Should -Be @('credentials', 'kdbx-credentials')
+        ($operations | Where-Object Id -EQ import).DependsOnAny | Should -BeNullOrEmpty
+        ($operations | Where-Object Id -EQ import).DependsOn | Should -Contain 'kdbx-credentials'
         ($operations | Where-Object Id -EQ import).DependsOn | Should -Not -Contain credentials
         [array]::IndexOf($operations.Id, 'preview-drift') | Should -BeLessThan ([array]::IndexOf($operations.Id, 'drift'))
         [array]::IndexOf($operations.Id, 'preview-drift') | Should -BeLessThan ([array]::IndexOf($operations.Id, 'drift-remaining'))
@@ -186,9 +187,9 @@ Describe 'Azure lab menu and dispatch' {
                 $statuses = @(Get-M365DscAzureLabStatus)
                 ($statuses | Where-Object Id -EQ bootstrap).Status | Should -Be Ready
                 ($statuses | Where-Object Id -EQ prep).Status | Should -Be Ready
-                ($statuses | Where-Object Id -EQ credentials).Status | Should -Be Blocked
+                ($statuses | Where-Object Id -EQ kdbx-credentials).Status | Should -Be Blocked
                 ($statuses | Where-Object Id -EQ apps).MissingDependencies | Should -Contain prep
-                ($statuses | Where-Object Id -EQ apps).MissingDependencies | Should -Contain '(credentials OR kdbx-credentials)'
+                ($statuses | Where-Object Id -EQ apps).MissingDependencies | Should -Contain 'kdbx-credentials'
                 ($statuses | Where-Object Id -EQ status).Status | Should -Be Ready
                 @($statuses | Where-Object Status -EQ Complete).Count | Should -Be 0
                 Should -Invoke Read-Host -ModuleName AzureLabManagement -Times 0
@@ -198,7 +199,7 @@ Describe 'Azure lab menu and dispatch' {
                 $path = New-StatusCheckpoint -CompletedStages $bootstrapStages[0..5]
                 $statuses = @(Get-M365DscAzureLabStatus)
                 ($statuses | Where-Object Id -EQ prep).Status | Should -Be Complete -Because $statuses[0].Reason
-                ($statuses | Where-Object Id -EQ credentials).Status | Should -Be 'Not applicable'
+                $statuses.Id | Should -Not -Contain 'credentials'
                 ($statuses | Where-Object Id -EQ kdbx-credentials).Status | Should -Be Complete
                 ($statuses | Where-Object Id -EQ apps).Status | Should -Be Ready
                 ($statuses | Where-Object Id -EQ connections).Status | Should -Be Blocked
@@ -207,11 +208,11 @@ Describe 'Azure lab menu and dispatch' {
                 $statuses[0].CheckpointPath | Should -Be $path
             }
 
-            It 'Recognizes KeyVault completion without marking both credential alternatives complete' {
-                $null = New-StatusCheckpoint -CompletedStages $bootstrapStages -Backend KeyVault
+            It 'Recognizes KDBX completion without offering a vault credential operation' {
+                $null = New-StatusCheckpoint -CompletedStages $bootstrapStages
                 $statuses = @(Get-M365DscAzureLabStatus)
-                ($statuses | Where-Object Id -EQ credentials).Status | Should -Be Complete
-                ($statuses | Where-Object Id -EQ kdbx-credentials).Status | Should -Be 'Not applicable'
+                $statuses.Id | Should -Not -Contain 'credentials'
+                ($statuses | Where-Object Id -EQ kdbx-credentials).Status | Should -Be Complete
                 ($statuses | Where-Object Id -EQ bootstrap).Status | Should -Be Complete
                 ($statuses | Where-Object Id -EQ parallel).Status | Should -Be Ready
                 ($statuses | Where-Object Id -EQ stop).Status | Should -Be Ready
@@ -290,8 +291,8 @@ Describe 'Azure lab menu and dispatch' {
                 $answers.Enqueue('1')
                 $selected = @(Get-M365DscAzureLabStatus -SelectCheckpoint)
                 ($selected | Where-Object Id -EQ prep).Status | Should -Be Complete
-                ($selected | Where-Object Id -EQ apps).Status | Should -Be Ready
-                ($selected | Where-Object Id -EQ credentials).Status | Should -Be Unknown
+                ($selected | Where-Object Id -EQ apps).Status | Should -Be Blocked
+                ($selected | Where-Object Id -EQ kdbx-credentials).Status | Should -Be Unknown
                 $selected[0].Evidence | Should -Match 'deployment/backend identity cannot be verified'
                 $modulePath = "$fixtureLab\AzureLabManagement.psm1".Replace("'", "''")
                 $command = "Import-Module '$modulePath'; (Get-M365DscAzureLabStatus | Where-Object Id -EQ prep).Status"
@@ -471,7 +472,7 @@ Describe 'Azure lab menu and dispatch' {
             }
         }
         @($rendered | Where-Object { $_.Text -match '^\s+Follow-up\s*:' -and $_.Color -ne 'Yellow' }).Count | Should -Be 0
-        $text | Should -Match 'OR kdbx-credentials; selected backend'
+        $text | Should -Match 'prep \+ kdbx-credentials'
         $text | Should -Match 'Deletes worker identities'
         $answers.Count | Should -Be 0
         Test-Path "$fixtureLab\invocation.json" | Should -BeFalse

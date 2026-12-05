@@ -33,8 +33,8 @@ param
     [Parameter()]
     [switch]$ForceDependencyRestore,
 
-    [ValidateSet('KeyVault', 'Kdbx')]
-    [string]$SecretBackend,
+    [ValidateSet('Kdbx')]
+    [string]$SecretBackend = 'Kdbx',
 
     [string]$SecretStorePath
 )
@@ -51,7 +51,6 @@ $script:BootstrapCheckpointStoreDirectory = $null
 $script:BootstrapLegacyCheckpointPath = $null
 $script:BootstrapIdentityNames = @{}
 $previousSecretBackend = $env:M365DSC_SECRET_BACKEND
-$previousPublicOnly = $env:M365DSC_KEYVAULT_PUBLIC_ONLY
 
 Import-Module "$PSScriptRoot\BootstrapLogging.psm1" -ErrorAction Stop
 $script:BootstrapLogPath = Initialize-M365DscBootstrapLog
@@ -64,16 +63,7 @@ function Get-BootstrapPhaseNarrative
     {
         1 { @{ Intent = 'Ensure the source checkout has all required dependency versions.'; Success = 'Source dependencies are ready.' } }
         2 { @{ Intent = 'Read project settings, unlock the selected secret backend, and validate tenant configuration.'; Success = 'Project settings and tenant configuration are validated.' } }
-        3 {
-            if ($SecretBackend -eq 'Kdbx')
-            {
-                @{ Intent = 'Reuse the unlocked encrypted operator store without accessing Key Vault.'; Success = 'KDBX credentials are ready; Key Vault was not provisioned.' }
-            }
-            else
-            {
-                @{ Intent = 'Create or reuse a public-access Key Vault and securely collect project credentials.'; Success = 'Project credentials are available in Key Vault.' }
-            }
-        }
+        3 { @{ Intent = 'Reuse the unlocked encrypted operator store.'; Success = 'KDBX credentials are ready.' } }
         4 { @{ Intent = 'Select a GitHub pipeline branch and synchronize it into Azure DevOps and the local clone while preserving local configuration.'; Success = 'The selected GitHub branch is integrated; Azure DevOps and the local clone are synchronized.' } }
         5 { @{ Intent = 'Verify pipeline inputs and development-owned backend worker artifacts.'; Success = 'Pipeline inputs and backend worker artifacts are available.' } }
         6 { @{ Intent = 'Prepare machine-wide tooling and Git settings required by the Azure lab.'; Success = 'Machine preparation completed.' } }
@@ -516,12 +506,12 @@ function Update-BootstrapProjectRecoveryCheckpoint
     return $true
 }
 
-function ConvertTo-SecureStringFromKeyVault
+function ConvertTo-SecureStringFromOperatorStore
 {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
         'PSAvoidUsingConvertToSecureStringWithPlainText',
         '',
-        Justification = 'The build-agent password is retrieved from Key Vault and passed as a SecureString to the VM script.'
+        Justification = 'The build-agent password is retrieved from KDBX and passed as a SecureString to the VM script.'
     )]
     param
     (
@@ -725,19 +715,10 @@ function Get-ImportedAzureScriptIssues
         @{ Path = 'lab\Azure\00 Prep.ps1'; Parameter = 'ProjectName' }
         @{ Path = 'lab\Azure\30 Create Agent VMs.ps1'; Parameter = 'BuildAgentPassword' }
         @{ Path = 'lab\Azure\31 Agent Setup.ps1'; Parameter = 'EnvironmentName' }
-        @{
-            Path           = 'lab\Azure\AzHelpers.psm1'
-            RequiredPattern = '(?m)^\s*function\s+Get-M365DscProjectSettingsFromKeyVault\b'
-        }
+        @{ Path = 'lab\Secrets\SecretBackend.psm1'; RequiredPattern = 'function Get-M365DscProjectSecrets' }
+        @{ Path = 'lab\Secrets\Kdbx\Store.psm1'; RequiredPattern = 'function Open-M365DscSecretStore' }
+        @{ Path = 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1'; Parameter = 'EnvironmentName' }
     )
-    if ($env:M365DSC_SECRET_BACKEND -eq 'Kdbx')
-    {
-        $requiredScripts += @(
-            @{ Path = 'lab\Secrets\SecretBackend.psm1'; RequiredPattern = 'function Get-M365DscProjectSecrets' }
-            @{ Path = 'lab\Secrets\Kdbx\Store.psm1'; RequiredPattern = 'function Open-M365DscSecretStore' }
-            @{ Path = 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1'; Parameter = 'EnvironmentName' }
-        )
-    }
     $issues = [System.Collections.Generic.List[string]]::new()
 
     foreach ($scriptAndParameter in $requiredScripts)
@@ -806,13 +787,10 @@ function Get-ImportedAzureScriptIssues
             Description = 'Invoke-Build failure propagation'
         }
     )
-    if ($env:M365DSC_SECRET_BACKEND -eq 'Kdbx')
-    {
-        $requiredBuildFiles += @{
-            Path        = 'pipelines\build.yml'
-            Pattern     = '(?m)^parameters:'
-            Description = 'Shared pipeline parameters'
-        }
+    $requiredBuildFiles += @{
+        Path        = 'pipelines\build.yml'
+        Pattern     = '(?m)^parameters:'
+        Description = 'Shared pipeline parameters'
     }
     foreach ($buildFile in $requiredBuildFiles)
     {
@@ -1093,7 +1071,7 @@ function Get-EnvironmentNames
         {
             if ([string]::IsNullOrWhiteSpace([string]$environment.$field) -or [string]$environment.$field -match '^<.+>$')
             {
-                throw "Set 'Environments.$environmentName.$field' in 'source/Global/Azure.yml'; tenant and subscription IDs are discovered at sign-in and stored in Key Vault."
+                throw "Set 'Environments.$environmentName.$field' in 'source/Global/Azure.yml'; tenant and subscription IDs are discovered at sign-in and stored in KDBX."
             }
         }
 
@@ -1174,11 +1152,11 @@ function Get-PipelineRepositoryIssues
 {
     param(
         [Parameter(Mandatory)][string]$RepositoryPath,
-        [Parameter(Mandatory)][ValidateSet('KeyVault', 'Kdbx')][string]$Backend,
+        [Parameter(Mandatory)][ValidateSet('Kdbx')][string]$Backend,
         [string]$SourceRoot = $repositoryRoot
     )
     $contract = Get-M365DscWorkloadContract -RepositoryRoot $RepositoryPath
-    $delivery = if ($Backend -eq 'Kdbx') { 'AzureDevOps' } else { 'KeyVault' }
+    $delivery = 'AzureDevOps'
     if ($delivery -notin $contract.CredentialDelivery)
     {
         "Workload contract does not support credential delivery '$delivery'."
@@ -1188,7 +1166,6 @@ function Get-PipelineRepositoryIssues
     $paths = @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') |
         ForEach-Object { "pipelines\$_.yml" }
     $paths += 'build.ps1', 'build.yaml', 'RequiredModules.psd1', 'source\Datum.yml'
-    if ($Backend -eq 'KeyVault') { $paths += 'pipelines\Troubleshooting\winrmDiagnostics.yml' }
     foreach ($relativePath in $paths)
     {
         if ($contract.IsLegacy -and $relativePath -eq 'pipelines\deltaReport.yml' -and
@@ -1262,23 +1239,6 @@ if (-not (Test-Path -LiteralPath $sourceSettingsPath -PathType Leaf) -or
 }
 
 Import-Module (Join-Path $repositoryRoot 'lab\Secrets\SecretBackend.psm1') -ErrorAction Stop
-if ($PSBoundParameters.ContainsKey('SecretBackend'))
-{
-    Write-Warning '-SecretBackend no longer bypasses the startup question. Choose the backend at the prompt; Enter selects KDBX.'
-}
-try
-{
-    $SecretBackend = Select-M365DscSecretBackend
-}
-catch
-{
-    if (Test-M365DscInputCancellation -ErrorRecord $_)
-    {
-        Write-BootstrapStatus -Message 'Input cancelled: bootstrap was not started.' -Color Yellow
-        return
-    }
-    throw
-}
 
 $script:pwshCommand = Get-Command -Name pwsh -ErrorAction SilentlyContinue
 if (-not $pwshCommand)
@@ -1368,15 +1328,11 @@ try
             $sourceDatum = New-DatumStructure -DefinitionFile (Join-Path -Path $repositoryRoot -ChildPath 'source\Datum.yml')
             Import-Module (Join-Path $repositoryRoot 'lab\Secrets\SecretBackend.psm1') -ErrorAction Stop
             $env:M365DSC_SECRET_BACKEND = $SecretBackend
-            $env:M365DSC_KEYVAULT_PUBLIC_ONLY = if ($SecretBackend -eq 'KeyVault') { '1' } else { $null }
             Set-M365DscSecretBackendSetting -Path $sourceSettingsPath -Backend $SecretBackend
-            if ($SecretBackend -eq 'Kdbx')
-            {
-                if ($SecretStorePath) { $env:M365DSC_SECRET_STORE = $SecretStorePath }
-                Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Azure\04 Setup Project Settings KDBX.ps1') -Arguments @{}
-                $sourceDatum = New-DatumStructure -DefinitionFile (Join-Path -Path $repositoryRoot -ChildPath 'source\Datum.yml')
-                $sourceDatum = Get-M365DscProjectConfiguration -Datum $sourceDatum
-            }
+            if ($SecretStorePath) { $env:M365DSC_SECRET_STORE = $SecretStorePath }
+            Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Azure\04 Setup Project Settings KDBX.ps1') -Arguments @{}
+            $sourceDatum = New-DatumStructure -DefinitionFile (Join-Path -Path $repositoryRoot -ChildPath 'source\Datum.yml')
+            $sourceDatum = Get-M365DscProjectConfiguration -Datum $sourceDatum
             $sourceProjectSettings = $sourceDatum.Global.ProjectSettings
             $script:OrganizationName = [string](Get-RequiredConfigurationValue -Configuration $sourceProjectSettings -Name 'OrganizationName' -Path 'source/Global/ProjectSettings.yml: OrganizationName')
             $script:ProjectName = [string](Get-RequiredConfigurationValue -Configuration $sourceProjectSettings -Name 'ProjectName' -Path 'source/Global/ProjectSettings.yml: ProjectName')
@@ -1409,32 +1365,14 @@ try
             }
 
             $script:EnvironmentNames = @(Get-EnvironmentNames -Datum $sourceDatum)
-            $credentialVaultEnvironment = [string]$sourceProjectSettings.CredentialVaultEnvironment
-            if ($SecretBackend -eq 'KeyVault' -and ([string]::IsNullOrWhiteSpace($credentialVaultEnvironment) -or
-                    $credentialVaultEnvironment -notin $script:EnvironmentNames))
-            {
-                throw "Set 'CredentialVaultEnvironment' in 'source/Global/ProjectSettings.yml' to an environment defined in 'source/Global/Azure.yml'."
-            }
-
-            $keyVaultNetworking = if ($sourceProjectSettings -is [System.Collections.IDictionary])
-            {
-                $sourceProjectSettings['KeyVaultNetworking']
-            }
-            elseif ($sourceProjectSettings.PSObject.Properties['KeyVaultNetworking'])
-            {
-                $sourceProjectSettings.KeyVaultNetworking
-            }
+            Import-Module (Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Store.psm1') -ErrorAction Stop
             $resumeIdentity = [ordered]@{
                 SecretBackend        = $SecretBackend
-                SecretStoreIdentity  = $(if ($SecretBackend -eq 'Kdbx') {
-                        Import-Module (Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Store.psm1') -ErrorAction Stop
-                        Get-M365DscDeploymentId
-                    })
+                SecretStoreIdentity  = Get-M365DscDeploymentId
                 RepositoryRoot       = $repositoryRoot
                 OrganizationName     = $script:OrganizationName
                 ProjectName          = $script:ProjectName
                 RepositoryName       = $script:RepositoryName
-                CredentialVaultEnvironment = $credentialVaultEnvironment
                 GitHubRepositoryUrl  = [string]$sourceProjectSettings.GitHubRepositoryUrl
                 LocalPath            = $resolvedLocalPath
                 AgentPoolName        = [string]$sourceProjectSettings.AgentPoolName
@@ -1456,10 +1394,6 @@ try
                         }
                     }
                 )
-            }
-            if ($null -ne $keyVaultNetworking)
-            {
-                $resumeIdentity.KeyVaultNetworking = $keyVaultNetworking
             }
             $identityHash = Get-BootstrapIdentityHash -Identity $resumeIdentity
             $script:BootstrapIdentityNames = @{}
@@ -1544,7 +1478,6 @@ catch
     if ($script:BootstrapCheckpointLease) { $script:BootstrapCheckpointLease.Dispose(); $script:BootstrapCheckpointLease = $null }
     if (Get-Command Close-M365DscSecretStore -ErrorAction SilentlyContinue) { Close-M365DscSecretStore }
     $env:M365DSC_SECRET_BACKEND = $previousSecretBackend
-    $env:M365DSC_KEYVAULT_PUBLIC_ONLY = $previousPublicOnly
     if ($cancelled) { return }
     throw
 }
@@ -1558,18 +1491,7 @@ try
     Invoke-BootstrapStage -Index 3 -Name 'bootstrap-project-settings' `
         -Description 'Prepare project credential storage' `
         -Action {
-            if ($SecretBackend -eq 'Kdbx')
-            {
-                Write-Host 'Using the unlocked KDBX operator database; Key Vault setup is skipped.'
-                return
-            }
-            $projectSettingsKeyVaultScript = Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\04 Setup Project Settings Key Vault.ps1'
-            Write-Host "Running file in a clean PowerShell process: '$projectSettingsKeyVaultScript'." -ForegroundColor Yellow
-            Invoke-BootstrapChildScript -Path $projectSettingsKeyVaultScript
-            if ($LASTEXITCODE -ne 0)
-            {
-                throw "Project-settings Key Vault setup failed with exit code $LASTEXITCODE."
-            }
+            Write-Host 'Using the unlocked KDBX operator database.'
         }
 
     $script:BootstrapCheckpoint.CompletedStages = @($script:BootstrapCheckpoint.CompletedStages | Where-Object {
@@ -1580,33 +1502,12 @@ try
         -Description 'Select and synchronize the GitHub pipeline branch' `
         -Action {
             $repositoryImportScript = Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\05 Import GitHub Repository.ps1'
-            if ($SecretBackend -eq 'Kdbx')
-            {
-                Invoke-LabScript -Path $repositoryImportScript -Arguments @{}
-            }
-            else
-            {
-                Write-Host "Running file in a clean PowerShell process: '$repositoryImportScript'." -ForegroundColor Yellow
-                Invoke-BootstrapChildScript -Path $repositoryImportScript
-                if ($LASTEXITCODE -ne 0)
-                {
-                    throw "Azure DevOps repository import failed with exit code $LASTEXITCODE."
-                }
-            }
+            Invoke-LabScript -Path $repositoryImportScript -Arguments @{}
             Import-Module PowerShell-Yaml -ErrorAction Stop
             $recoverySettings = Get-Content -LiteralPath $sourceSettingsPath -Raw -ErrorAction Stop | ConvertFrom-Yaml
             $projectChanged = [string]$recoverySettings.ProjectName -ne $script:ProjectName
             if (Update-BootstrapProjectRecoveryCheckpoint -Settings $recoverySettings -Identity $resumeIdentity)
             {
-                if ($SecretBackend -eq 'KeyVault' -and $projectChanged)
-                {
-                    Write-Host '[Project recovery] Preparing credential storage for the newly selected project.' -ForegroundColor Yellow
-                    Invoke-BootstrapChildScript -Path (Join-Path $repositoryRoot 'lab\Azure\04 Setup Project Settings Key Vault.ps1')
-                    if ($LASTEXITCODE -ne 0)
-                    {
-                        throw "Credential storage setup for the new project failed with exit code $LASTEXITCODE."
-                    }
-                }
                 if ($projectChanged) { $script:BootstrapCheckpoint.CompletedStages = @('bootstrap-project-settings') }
                 Save-BootstrapCheckpoint
             }
@@ -1735,7 +1636,7 @@ try
                     $script:targetEnvironmentNames = @(Get-EnvironmentNames -Datum $provisioningDatum)
                     $provisioningPat = [string]$provisioningSettings.PersonalAccessToken
                     $provisioningBuildPassword = [string]$provisioningSettings.BuildAgents.Password
-                    $script:secureBuildAgentPassword = ConvertTo-SecureStringFromKeyVault -Value $provisioningBuildPassword
+                    $script:secureBuildAgentPassword = ConvertTo-SecureStringFromOperatorStore -Value $provisioningBuildPassword
                     Assert-BuildAgentPassword -Password $script:secureBuildAgentPassword
                     $script:GitAuthorizationHeader = "AUTHORIZATION: Basic $([Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(":$provisioningPat")))"
                     $provisioningSettings.PersonalAccessToken = $null
@@ -1768,11 +1669,8 @@ try
                     PipelineRepositoryPath = $resolvedLocalPath
                     PipelineBranch = $selectedPipelineBranch
                 }
-                if ($SecretBackend -eq 'Kdbx')
-                {
-                    Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1') `
-                        -Arguments @{ EnvironmentName = $script:targetEnvironmentNames }
-                }
+                Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1') `
+                    -Arguments @{ EnvironmentName = $script:targetEnvironmentNames }
                 Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Azure\21 Test Pipeline YAML.ps1') `
                     -Arguments @{ PipelineBranch = $selectedPipelineBranch; EnvironmentName = $script:targetEnvironmentNames }
             }
@@ -1869,7 +1767,6 @@ finally
     Restore-GitAuthorizationHeader
     if (Get-Command Close-M365DscSecretStore -ErrorAction SilentlyContinue) { Close-M365DscSecretStore }
     $env:M365DSC_SECRET_BACKEND = $previousSecretBackend
-    $env:M365DSC_KEYVAULT_PUBLIC_ONLY = $previousPublicOnly
     if ($script:secureBuildAgentPassword)
     {
         $script:secureBuildAgentPassword.Dispose()

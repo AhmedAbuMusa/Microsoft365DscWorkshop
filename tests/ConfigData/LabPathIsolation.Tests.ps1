@@ -70,7 +70,7 @@ BeforeAll {
     . ([scriptblock]::Create($contextFunction.Extent.Text))
     foreach ($functionAst in $helperAst.EndBlock.Statements | Where-Object {
             $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-            $_.Name -in @('Get-M365DscKeyVaultNetworkParameters', 'Get-M365DscKeyVaultPrivateEndpoints', 'Initialize-M365DscResourceProvider', 'Initialize-M365DscNetworkProvider', 'Initialize-M365DscKeyVaultSubnet', 'Resolve-M365DscKeyVaultNetworkParameters', 'Initialize-M365DscKeyVaultPrivateEndpoint', 'Initialize-M365DscAgentKeyVaultPrivateEndpoint')
+            $_.Name -eq 'Initialize-M365DscResourceProvider'
         })
     {
         . ([scriptblock]::Create($functionAst.Extent.Text))
@@ -256,511 +256,6 @@ Describe 'Azure DevOps import conflict recovery' {
     }
 }
 
-Describe 'Key Vault private endpoint deployment' {
-    BeforeAll {
-        $requiredModulesPath = (Resolve-Path $PSScriptRoot\..\..\output\RequiredModules).Path
-        $env:PSModulePath += [IO.Path]::PathSeparator + $requiredModulesPath
-        Import-Module Az.Resources -RequiredVersion 9.0.1 -ErrorAction Stop
-        Import-Module Az.KeyVault -RequiredVersion 6.4.2 -ErrorAction Stop
-    }
-
-    BeforeEach {
-        $vnetId = '/subscriptions/sub-one/resourceGroups/network-rg/providers/Microsoft.Network/virtualNetworks/provisioning'
-        $subnetId = "$vnetId/subnets/endpoints"
-        $vault = [pscustomobject]@{
-            VaultName = 'kv-stage'
-            Location = 'westus2'
-            ResourceGroupName = 'credential-rg'
-            ResourceId = '/subscriptions/sub-one/resourceGroups/credential-rg/providers/Microsoft.KeyVault/vaults/kv-stage'
-        }
-        $endpointId = '/subscriptions/sub-one/resourceGroups/credential-rg/providers/Microsoft.Network/privateEndpoints/endpoint'
-        $nicId = '/subscriptions/sub-one/resourceGroups/credential-rg/providers/Microsoft.Network/networkInterfaces/endpoint-nic'
-        $existingEndpoint = [pscustomobject]@{
-            ResourceId = $endpointId
-            Properties = @{
-                subnet = @{ id = $subnetId }
-                privateLinkServiceConnections = @(@{ properties = @{
-                    privateLinkServiceId = $vault.ResourceId
-                    privateLinkServiceConnectionState = @{ status = 'Approved' }
-                } })
-                networkInterfaces = @(@{ id = $nicId })
-            }
-        }
-        $zoneId = '/subscriptions/sub-one/resourceGroups/dns-rg/providers/Microsoft.Network/privateDnsZones/privatelink.vaultcore.azure.net'
-        Mock Write-Host {}
-        Mock Import-Module {}
-        Mock Import-PowerShellDataFile { @{ 'Az.Resources' = '9.0.1' } }
-        Mock Get-AzContext {
-            [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 'sub-one' }; Tenant = [pscustomobject]@{ Id = 'tenant-stage' } }
-        }
-        Mock Get-AzResourceProvider { [pscustomobject]@{ RegistrationState = 'Registered' } }
-        Mock Register-AzResourceProvider {}
-        Mock Update-AzTag {}
-        Mock Invoke-AzRestMethod {
-            param($Path)
-            $value = @(if ($Path -like '*privateDnsZoneGroups?*')
-            {
-                @(@{ properties = @{ privateDnsZoneConfigs = @(@{ properties = @{ privateDnsZoneId = $zoneId } }) } })
-            }
-            else
-            {
-                @(@{ properties = @{ virtualNetwork = @{ id = $vnetId } } })
-            }
-            )
-            [pscustomobject]@{ StatusCode = 200; Content = (@{ value = $value } | ConvertTo-Json -Depth 10) }
-        }
-        Mock New-AzResource { [pscustomobject]@{ Properties = @{ provisioningState = 'Succeeded' } } }
-        Mock New-AzResourceGroupDeployment {
-            param($TemplateFile)
-            if ($TemplateFile -like '*keyVaultNetwork.json')
-            {
-                return [pscustomobject]@{
-                    ProvisioningState = 'Succeeded'
-                    Outputs = @{ subnetResourceId = @{ Value = '/subscriptions/sub-one/resourceGroups/credential-rg/providers/Microsoft.Network/virtualNetworks/kv-stage-vnet/subnets/private-endpoints' } }
-                }
-            }
-            [pscustomobject]@{
-                ProvisioningState = 'Succeeded'
-                Outputs = @{ endpointResourceId = @{ Value = $endpointId } }
-            }
-        }
-        Mock Get-AzResource {
-            param($ResourceId)
-            if ($ResourceId -eq $endpointId)
-            {
-                return [pscustomobject]@{
-                    Properties = @{
-                        privateLinkServiceConnections = @(
-                            @{ properties = @{
-                                privateLinkServiceId = $vault.ResourceId
-                                privateLinkServiceConnectionState = @{ status = 'Approved' }
-                            } }
-                        )
-                        networkInterfaces = @(@{ id = $nicId })
-                    }
-                }
-            }
-            if ($ResourceId -eq $nicId)
-            {
-                return [pscustomobject]@{
-                    Properties = @{ ipConfigurations = @(@{ properties = @{ privateIPAddress = '10.20.0.4' } }) }
-                }
-            }
-            [pscustomobject]@{ Location = 'westus2'; Properties = @{} }
-        }
-        Mock Resolve-DnsName { [pscustomobject]@{ Type = 'A'; IPAddress = '10.20.0.4' } }
-        Mock Test-NetConnection { $true }
-        Mock Start-Sleep {}
-    }
-
-    It 'Deploys repeatable private endpoint and DNS resources and validates the actual vault hostname' {
-        Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName 'Stage' `
-            -PrivateEndpointSubnetId $subnetId -ValidateLocalConnectivity
-        Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName 'Stage' `
-            -PrivateEndpointSubnetId $subnetId -ValidateLocalConnectivity
-
-        Should -Invoke New-AzResourceGroupDeployment -Times 2 -Exactly -ParameterFilter {
-            $Mode -eq 'Incremental' -and $Force -and
-            $ResourceGroupName -eq 'credential-rg' -and
-            $TemplateParameterObject.vaultResourceId -eq $vault.ResourceId -and
-            $TemplateParameterObject.subnetResourceId -eq $subnetId -and
-            $TemplateParameterObject.virtualNetworkIds.Count -eq 1 -and
-            $TemplateParameterObject.virtualNetworkIds[0] -eq $vnetId.ToLowerInvariant() -and
-            $Name -eq $TemplateParameterObject.endpointName
-        }
-        Should -Invoke Resolve-DnsName -Times 2 -Exactly -ParameterFilter { $Name -eq 'kv-stage.vault.azure.net' }
-        Should -Invoke Test-NetConnection -Times 2 -Exactly -ParameterFilter {
-            $ComputerName -eq 'kv-stage.vault.azure.net' -and $Port -eq 443
-        }
-        Should -Invoke Update-AzTag -Times 2 -Exactly -ParameterFilter {
-            $ResourceId -eq $vault.ResourceId -and $Tag.M365DscPrivateEndpointSubnetId -eq $subnetId -and
-            $Operation -eq 'Merge' -and $Confirm -eq $false
-        }
-    }
-
-    It 'Rejects missing and cross-subscription subnet topology before deployment' {
-        { Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName 'Stage' -PrivateEndpointSubnetId 'unknown' } |
-            Should -Throw '*full existing Azure subnet resource ID*'
-        { Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName 'Stage' `
-            -PrivateEndpointSubnetId ($subnetId -replace 'sub-one', 'sub-other') } |
-            Should -Throw '*active subscription*'
-
-        Should -Invoke New-AzResourceGroupDeployment -Times 0 -Exactly
-    }
-
-    It 'Stops when endpoint approval is pending rather than reporting usable connectivity' {
-        Mock Get-AzResource {
-            [pscustomobject]@{
-                Location = 'westus2'
-                Properties = @{ privateLinkServiceConnections = @(
-                    @{ properties = @{
-                        privateLinkServiceId = $vault.ResourceId
-                        privateLinkServiceConnectionState = @{ status = 'Pending' }
-                    } }
-                ) }
-            }
-        }
-
-        { Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName 'Stage' -PrivateEndpointSubnetId $subnetId } |
-            Should -Throw '*not Approved*'
-
-        Should -Invoke Test-NetConnection -Times 0 -Exactly
-        Should -Invoke Update-AzTag -Times 0 -Exactly
-    }
-
-    It 'Fails when private DNS resolves a public IP instead of the allocated endpoint IP' {
-        Mock Resolve-DnsName { [pscustomobject]@{ Type = 'A'; IPAddress = '20.1.2.3' } }
-
-        { Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName 'Stage' `
-            -PrivateEndpointSubnetId $subnetId -ValidateLocalConnectivity } |
-            Should -Throw '*does not resolve to this endpoint*'
-
-        Should -Invoke Start-Sleep -Times 11 -Exactly
-        Should -Invoke Test-NetConnection -Times 0 -Exactly
-    }
-
-    It 'Fails when the provisioning machine has private DNS but no network route' {
-        Mock Test-NetConnection { $false }
-
-        { Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName 'Stage' `
-            -PrivateEndpointSubnetId $subnetId -ValidateLocalConnectivity } |
-            Should -Throw '*cannot reach*TCP 443*'
-    }
-
-    It 'Stops before connectivity checks when ARM reports a failed private endpoint deployment' {
-        Mock New-AzResourceGroupDeployment {
-            [pscustomobject]@{ ProvisioningState = 'Failed' }
-        }
-
-        { Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName 'Stage' `
-            -PrivateEndpointSubnetId $subnetId -ValidateLocalConnectivity } |
-            Should -Throw '*private endpoint deployment failed*'
-
-        Should -Invoke Test-NetConnection -Times 0 -Exactly
-        Should -Invoke Resolve-DnsName -Times 0 -Exactly
-    }
-
-    It 'Keeps public-only configuration unchanged and reads private topology from local project settings' {
-        $datum = [pscustomobject]@{ Global = [pscustomobject]@{ ProjectSettings = [ordered]@{} } }
-        (Get-M365DscKeyVaultNetworkParameters -Datum $datum -EnvironmentName 'Dev').Count | Should -Be 0
-        $datum.Global.ProjectSettings.KeyVaultNetworking = [ordered]@{
-            Stage = [ordered]@{ PrivateEndpointSubnetId = $subnetId }
-        }
-
-        $parameters = Get-M365DscKeyVaultNetworkParameters -Datum $datum -EnvironmentName 'Stage'
-
-        $parameters.PrivateEndpointSubnetId | Should -Be $subnetId
-        $parameters.DnsVirtualNetworkId.Count | Should -Be 0
-        (Get-M365DscKeyVaultNetworkParameters -Datum $datum -EnvironmentName 'Dev').Count | Should -Be 0
-    }
-
-    It 'Gives explicit settings precedence over remembered topology and preserves public-only behavior' {
-        $vault | Add-Member Tags @{ M365DscPrivateEndpointSubnetId = 'old-subnet' }
-        (Resolve-M365DscKeyVaultNetworkParameters -Vault $vault -EnvironmentName Stage -PrivateEndpointSubnetId $subnetId).
-            PrivateEndpointSubnetId | Should -Be $subnetId
-        $vault.Tags.Clear()
-        (Resolve-M365DscKeyVaultNetworkParameters -Vault $vault -EnvironmentName Stage).Count | Should -Be 0
-
-        Should -Invoke Get-AzResource -Times 0 -Exactly
-    }
-
-    It 'Reads the previously verified subnet from the vault tag without enumerating networks' {
-        $vault | Add-Member Tags @{ M365DscPrivateEndpointSubnetId = $subnetId }
-
-        (Resolve-M365DscKeyVaultNetworkParameters -Vault $vault -EnvironmentName Stage).
-            PrivateEndpointSubnetId | Should -Be $subnetId
-
-        Should -Invoke Get-AzResource -Times 0 -Exactly
-    }
-
-    It 'Discovers the subnet by querying the existing vault private endpoint' {
-        $vault | Add-Member PublicNetworkAccess Disabled
-        Mock Get-AzResource {
-            [pscustomobject]@{ Properties = @{ privateEndpointConnections = @(
-                @{ properties = @{ privateEndpoint = @{ id = $endpointId } } }
-            ) } }
-        } -ParameterFilter { $ResourceId -eq $vault.ResourceId }
-        Mock Get-AzResource { $existingEndpoint } -ParameterFilter { $ResourceId -eq $endpointId }
-
-        (Resolve-M365DscKeyVaultNetworkParameters -Vault $vault -EnvironmentName Stage).
-            PrivateEndpointSubnetId | Should -Be $subnetId
-
-        Should -Invoke Get-AzResource -Times 0 -Exactly -ParameterFilter { $ResourceType -eq 'Microsoft.Network/virtualNetworks' }
-    }
-
-    It 'Discovers a unique existing subnet while excluding delegated and reserved subnets' {
-        $vault | Add-Member PublicNetworkAccess Disabled
-        Mock Get-AzResource { [pscustomobject]@{ ResourceId = $vnetId } } `
-            -ParameterFilter { $ResourceType -eq 'Microsoft.Network/virtualNetworks' }
-        Mock Get-AzResource {
-            [pscustomobject]@{ Properties = @{ subnets = @(
-                @{ name = 'endpoints'; id = $subnetId; properties = @{} }
-                @{ name = 'GatewaySubnet'; id = "$vnetId/subnets/GatewaySubnet"; properties = @{} }
-                @{ name = 'app'; id = "$vnetId/subnets/app"; properties = @{ delegations = @(@{ name = 'app' }) } }
-            ) } }
-        } -ParameterFilter { $ResourceId -eq $vnetId }
-
-        (Resolve-M365DscKeyVaultNetworkParameters -Vault $vault -EnvironmentName Stage).
-            PrivateEndpointSubnetId | Should -Be $subnetId
-    }
-
-    It 'Lists ambiguous candidates instead of choosing an arbitrary subnet' {
-        $vault | Add-Member PublicNetworkAccess Disabled
-        Mock Get-AzResource { [pscustomobject]@{ ResourceId = $vnetId } } `
-            -ParameterFilter { $ResourceType -eq 'Microsoft.Network/virtualNetworks' }
-        Mock Get-AzResource {
-            [pscustomobject]@{ Properties = @{ subnets = @(
-                @{ name = 'endpoints'; id = $subnetId; properties = @{} }
-                @{ name = 'other'; id = "$vnetId/subnets/other"; properties = @{} }
-            ) } }
-        } -ParameterFilter { $ResourceId -eq $vnetId }
-
-        { Resolve-M365DscKeyVaultNetworkParameters -Vault $vault -EnvironmentName Stage } |
-            Should -Throw '*Candidates: */subnets/endpoints, */subnets/other*'
-
-        Should -Invoke New-AzResourceGroupDeployment -Times 0 -Exactly
-        Should -Invoke Update-AzTag -Times 0 -Exactly
-    }
-
-    It 'Uses separate API versions for generic resource inventory and network detail queries' {
-        $vault | Add-Member PublicNetworkAccess Disabled
-        Mock Get-AzResource {
-            param($ApiVersion)
-            if ($ApiVersion -eq '2023-09-01')
-            {
-                throw "InvalidApiVersionParameter: Microsoft.Resources does not support the network API version."
-            }
-            [pscustomobject]@{ ResourceId = $vnetId }
-        } -ParameterFilter { $ResourceType -eq 'Microsoft.Network/virtualNetworks' }
-        Mock Get-AzResource {
-            [pscustomobject]@{ Properties = @{ subnets = @(
-                @{ name = 'endpoints'; id = $subnetId; properties = @{} }
-            ) } }
-        } -ParameterFilter { $ResourceId -eq $vnetId }
-
-        (Resolve-M365DscKeyVaultNetworkParameters -Vault $vault -EnvironmentName Stage).
-            PrivateEndpointSubnetId | Should -Be $subnetId
-
-        Should -Invoke Get-AzResource -Times 1 -Exactly -ParameterFilter {
-            $ResourceType -eq 'Microsoft.Network/virtualNetworks' -and -not $ApiVersion -and -not $ExpandProperties
-        }
-        Should -Invoke Get-AzResource -Times 1 -Exactly -ParameterFilter {
-            $ResourceId -eq $vnetId -and $ApiVersion -eq '2023-09-01' -and $ExpandProperties
-        }
-    }
-
-    It 'Creates a dedicated endpoint network when there are no subnet candidates and reuses it on retry' {
-        $vault | Add-Member PublicNetworkAccess Disabled
-        Mock Get-AzResource {} -ParameterFilter { $ResourceType -eq 'Microsoft.Network/virtualNetworks' }
-        $expectedSubnetId = '/subscriptions/sub-one/resourceGroups/credential-rg/providers/Microsoft.Network/virtualNetworks/kv-stage-vnet/subnets/private-endpoints'
-
-        (Resolve-M365DscKeyVaultNetworkParameters -Vault $vault -EnvironmentName Stage).
-            PrivateEndpointSubnetId | Should -Be $expectedSubnetId
-
-        Mock Get-AzResource { [pscustomobject]@{ ResourceId = $expectedSubnetId -replace '/subnets/[^/]+$', '' } } `
-            -ParameterFilter { $ResourceType -eq 'Microsoft.Network/virtualNetworks' }
-        Mock Get-AzResource {
-            [pscustomobject]@{ Properties = @{ subnets = @(
-                @{ name = 'private-endpoints'; id = $expectedSubnetId; properties = @{} }
-            ) } }
-        } -ParameterFilter { $ResourceId -eq ($expectedSubnetId -replace '/subnets/[^/]+$', '') }
-        (Resolve-M365DscKeyVaultNetworkParameters -Vault $vault -EnvironmentName Stage).
-            PrivateEndpointSubnetId | Should -Be $expectedSubnetId
-
-        Should -Invoke New-AzResourceGroupDeployment -Times 1 -Exactly -ParameterFilter {
-            $TemplateFile -like '*keyVaultNetwork.json' -and $ResourceGroupName -eq 'credential-rg' -and
-            $TemplateParameterObject.vnetName -eq 'kv-stage-vnet' -and
-            $TemplateParameterObject.vnetAddressPrefix -eq '10.41.0.0/24' -and
-            $TemplateParameterObject.subnetAddressPrefix -eq '10.41.0.0/27' -and $Mode -eq 'Incremental'
-        }
-    }
-
-    It 'Avoids overlapping existing VNet address ranges when allocating a dedicated network' {
-        $networks = @(
-            [pscustomobject]@{ ResourceId = 'existing-vnet'; Properties = @{ addressSpace = @{
-                addressPrefixes = @('10.41.0.0/16', '10.42.0.0/24', 'fd00::/64')
-            } } }
-        )
-
-        Initialize-M365DscKeyVaultSubnet -Vault $vault -EnvironmentName Stage -ExistingVirtualNetworks $networks
-
-        Should -Invoke New-AzResourceGroupDeployment -Times 1 -Exactly -ParameterFilter {
-            $TemplateParameterObject.vnetAddressPrefix -eq '10.42.1.0/24' -and
-            $TemplateParameterObject.subnetAddressPrefix -eq '10.42.1.0/27'
-        }
-    }
-
-    It 'Stops before endpoint creation when the dedicated network deployment fails' {
-        $vault | Add-Member PublicNetworkAccess Disabled
-        Mock Get-AzResource {} -ParameterFilter { $ResourceType -eq 'Microsoft.Network/virtualNetworks' }
-        Mock New-AzResourceGroupDeployment { [pscustomobject]@{ ProvisioningState = 'Failed' } }
-
-        { Resolve-M365DscKeyVaultNetworkParameters -Vault $vault -EnvironmentName Stage } |
-            Should -Throw '*network deployment failed*'
-
-        Should -Invoke New-AzResourceGroupDeployment -Times 0 -Exactly -ParameterFilter { $TemplateFile -like '*keyVaultPrivateEndpoint.json' }
-        Should -Invoke Update-AzTag -Times 0 -Exactly
-    }
-
-    It 'Does not replace an existing managed VNet or allocate an overlapping address space when the pool is exhausted' {
-        $networks = @(
-            [pscustomobject]@{ ResourceId = '/subscriptions/sub-one/resourceGroups/credential-rg/providers/Microsoft.Network/virtualNetworks/kv-stage-vnet' }
-        )
-        { Initialize-M365DscKeyVaultSubnet -Vault $vault -EnvironmentName Stage -ExistingVirtualNetworks $networks } |
-            Should -Throw '*address space will not be replaced*'
-        $networks = @(
-            [pscustomobject]@{ ResourceId = 'occupied-vnet'; Properties = @{ addressSpace = @{ addressPrefixes = @('10.0.0.0/8') } } }
-        )
-        { Initialize-M365DscKeyVaultSubnet -Vault $vault -EnvironmentName Stage -ExistingVirtualNetworks $networks } |
-            Should -Throw '*no unused /24 remains*'
-
-        Should -Invoke New-AzResourceGroupDeployment -Times 0 -Exactly
-    }
-
-    It 'Stops on Azure discovery errors instead of treating denied inventory as a missing network' {
-        $vault | Add-Member PublicNetworkAccess Disabled
-        Mock Get-AzResource { throw 'Azure network inventory denied' } -ParameterFilter { $ResourceType -eq 'Microsoft.Network/virtualNetworks' }
-        { Resolve-M365DscKeyVaultNetworkParameters -Vault $vault -EnvironmentName Stage } |
-            Should -Throw '*Azure network inventory denied*'
-
-        Should -Invoke New-AzResourceGroupDeployment -Times 0 -Exactly
-    }
-
-    It 'Reuses an existing endpoint and its external DNS zone without redeploying either' {
-        Mock Get-M365DscKeyVaultPrivateEndpoints { $existingEndpoint }
-
-        Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName Stage `
-            -PrivateEndpointSubnetId $subnetId -ValidateLocalConnectivity
-
-        Should -Invoke New-AzResourceGroupDeployment -Times 0 -Exactly
-        Should -Invoke New-AzResource -Times 0 -Exactly
-        Should -Invoke Test-NetConnection -Times 1 -Exactly
-        Should -Invoke Update-AzTag -Times 1 -Exactly
-    }
-
-    It 'Adds requested missing DNS links to the existing zone rather than creating a conflicting zone' {
-        Mock Get-M365DscKeyVaultPrivateEndpoints { $existingEndpoint }
-        $additionalVnetId = '/subscriptions/sub-one/resourceGroups/network-rg/providers/Microsoft.Network/virtualNetworks/connected'
-
-        Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName Stage `
-            -PrivateEndpointSubnetId $subnetId -DnsVirtualNetworkId $additionalVnetId
-
-        Should -Invoke New-AzResourceGroupDeployment -Times 0 -Exactly
-        Should -Invoke New-AzResource -Times 1 -Exactly -ParameterFilter {
-            $ResourceId -like "$zoneId/virtualNetworkLinks/*" -and
-            $PropertyObject.virtualNetwork.id -eq $additionalVnetId -and
-            $PropertyObject.registrationEnabled -eq $false
-        }
-        Should -Invoke Update-AzTag -Times 0 -Exactly
-    }
-
-    It 'Provisions missing DNS infrastructure without replacing an existing private link connection' {
-        Mock Get-M365DscKeyVaultPrivateEndpoints { $existingEndpoint }
-        Mock Invoke-AzRestMethod { [pscustomobject]@{ StatusCode = 200; Content = '{"value":[]}' } }
-
-        Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName Stage -PrivateEndpointSubnetId $subnetId
-
-        Should -Invoke New-AzResourceGroupDeployment -Times 1 -Exactly -ParameterFilter {
-            $TemplateParameterObject.deployEndpoint -eq $false -and
-            $TemplateParameterObject.endpointName -eq 'endpoint'
-        }
-    }
-
-    It 'Reads subsequent DNS-link pages before deciding a VNet link is missing' {
-        Mock Get-M365DscKeyVaultPrivateEndpoints { $existingEndpoint }
-        Mock Invoke-AzRestMethod {
-            param($Path)
-            $body = if ($Path -like '*page=2*')
-            {
-                @{ value = @(@{ properties = @{ virtualNetwork = @{ id = $vnetId } } }) }
-            }
-            else
-            {
-                @{ value = @(); nextLink = "https://management.azure.com$zoneId/virtualNetworkLinks?api-version=2020-06-01&page=2" }
-            }
-            [pscustomobject]@{ StatusCode = 200; Content = ($body | ConvertTo-Json -Depth 10) }
-        } -ParameterFilter { $Path -like '*virtualNetworkLinks?*' }
-
-        Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName Stage -PrivateEndpointSubnetId $subnetId
-
-        Should -Invoke New-AzResource -Times 0 -Exactly
-        Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly -ParameterFilter { $Path -like '*page=2*' }
-    }
-
-    It 'Does not modify DNS resources for an existing unapproved connection' {
-        $existingEndpoint.Properties.privateLinkServiceConnections[0].properties.privateLinkServiceConnectionState.status = 'Pending'
-        Mock Get-M365DscKeyVaultPrivateEndpoints { $existingEndpoint }
-
-        { Initialize-M365DscKeyVaultPrivateEndpoint -Vault $vault -EnvironmentName Stage -PrivateEndpointSubnetId $subnetId } |
-            Should -Throw '*not Approved*'
-
-        Should -Invoke Invoke-AzRestMethod -Times 0 -Exactly
-        Should -Invoke New-AzResourceGroupDeployment -Times 0 -Exactly
-    }
-
-    It 'Deploys a separate endpoint for an isolated agent using remembered topology <UseRememberedSubnet>' -ForEach @(
-        @{ UseRememberedSubnet = $false }
-        @{ UseRememberedSubnet = $true }
-    ) {
-        $datum = [pscustomobject]@{
-            Global = [pscustomobject]@{
-                ProjectSettings = @{ KeyVaultNetworking = @{ Stage = @{ PrivateEndpointSubnetId = $subnetId } } }
-                Azure = @{ Environments = @{ Stage = @{ KeyVaultName = 'kv-stage' } } }
-            }
-        }
-        $vm = [pscustomobject]@{
-            ResourceGroupName = 'agent-rg'
-            NetworkProfile = @{ NetworkInterfaces = @(@{ Id = 'agent-nic' }) }
-        }
-        if ($UseRememberedSubnet)
-        {
-            $datum.Global.ProjectSettings.Clear()
-            $vault | Add-Member Tags @{ M365DscPrivateEndpointSubnetId = $subnetId }
-        }
-        Mock Get-AzKeyVault { $vault }
-        Mock Get-AzResource {
-            [pscustomobject]@{
-                Properties = @{ ipConfigurations = @(
-                    @{ properties = @{ subnet = @{ id = '/subscriptions/sub-one/resourceGroups/agent-rg/providers/Microsoft.Network/virtualNetworks/agent/subnets/default' } } }
-                ) }
-            }
-        }
-        Mock Initialize-M365DscKeyVaultPrivateEndpoint {}
-
-        Initialize-M365DscAgentKeyVaultPrivateEndpoint -Datum $datum -EnvironmentName 'Stage' -VM $vm
-
-        Should -Invoke Initialize-M365DscKeyVaultPrivateEndpoint -Times 1 -Exactly -ParameterFilter {
-            $EndpointResourceGroupName -eq 'agent-rg' -and $PrivateEndpointSubnetId -like '*/agent/subnets/default' -and
-            -not $ValidateLocalConnectivity
-        }
-    }
-
-    It 'Reuses private connectivity when the worker is in the configured endpoint VNet' {
-        $datum = [pscustomobject]@{
-            Global = [pscustomobject]@{
-                ProjectSettings = @{ KeyVaultNetworking = @{ Stage = @{ PrivateEndpointSubnetId = $subnetId } } }
-                Azure = @{ Environments = @{ Stage = @{ KeyVaultName = 'kv-stage' } } }
-            }
-        }
-        $vm = [pscustomobject]@{
-            ResourceGroupName = 'agent-rg'
-            NetworkProfile = @{ NetworkInterfaces = @(@{ Id = 'agent-nic' }) }
-        }
-        Mock Get-AzKeyVault { $vault }
-        Mock Get-AzResource {
-            [pscustomobject]@{
-                Properties = @{ ipConfigurations = @(
-                    @{ properties = @{ subnet = @{ id = "$vnetId/subnets/workers" } } }
-                ) }
-            }
-        }
-        Mock Initialize-M365DscKeyVaultPrivateEndpoint {}
-
-        Initialize-M365DscAgentKeyVaultPrivateEndpoint -Datum $datum -EnvironmentName 'Stage' -VM $vm
-
-        Should -Invoke Initialize-M365DscKeyVaultPrivateEndpoint -Times 0 -Exactly
-    }
-}
 
 Describe 'Azure environment context output' {
     BeforeEach {
@@ -776,13 +271,13 @@ Describe 'Azure environment context output' {
         $output | Should -BeNullOrEmpty
     }
 
-    It 'Includes discovered tenant, subscription, and vault details in terminal output' {
+    It 'Includes discovered tenant and subscription details in terminal output' {
         Write-M365DscEnvironmentContext -EnvironmentName 'Test' -TenantName 'test.example' `
-            -TenantId 'tenant-test' -SubscriptionId 'subscription-test' -KeyVaultName 'kv-test' `
+            -TenantId 'tenant-test' -SubscriptionId 'subscription-test' `
             -Operation 'Configuring applications'
 
         Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
-            $Object -eq '[Environment: Test] Configuring applications | Tenant: test.example | Tenant ID: tenant-test | Subscription ID: subscription-test | Key Vault: kv-test'
+            $Object -eq '[Environment: Test] Configuring applications | Tenant: test.example | Tenant ID: tenant-test | Subscription ID: subscription-test'
         }
     }
 
@@ -806,14 +301,14 @@ Describe 'Azure app registration environment selection' {
         $tokens = $null
         $parseErrors = $null
         $registrationAst = [System.Management.Automation.Language.Parser]::ParseFile(
-            (Join-Path $PSScriptRoot '..\..\lab\Azure\10 Setup App Registrations.ps1'),
+            (Join-Path $PSScriptRoot '..\..\lab\Secrets\Kdbx\Register Applications.ps1'),
             [ref]$tokens,
             [ref]$parseErrors
         )
         $parseErrors | Should -BeNullOrEmpty
         $filterStatement = $registrationAst.EndBlock.Statements | Where-Object {
             $_ -is [System.Management.Automation.Language.IfStatementAst] -and
-            $_.Extent.Text -match '\$unknownEnvironments'
+            $_.Extent.Text -match 'An unknown environment was requested'
         }
         $registrationLoop = $registrationAst.EndBlock.Statements | Where-Object {
             $_ -is [System.Management.Automation.Language.ForEachStatementAst]
@@ -845,7 +340,7 @@ Describe 'Azure app registration environment selection' {
                 }
             }
         }
-        $environments = @($datum.Global.Azure.Environments.Keys)
+        $names = @($datum.Global.Azure.Environments.Keys)
         Mock Write-Host {}
         $arguments = @{}
         if ($Filter)
@@ -857,10 +352,10 @@ Describe 'Azure app registration environment selection' {
 
         Should -Invoke Write-Host -Times $ExpectedCount -Exactly
         Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
-            $Object -eq '[Environment: Dev] Signing in to register tenant applications | Tenant: dev.example'
+            $Object -eq "Registering isolated KDBX deployment applications for 'Dev'."
         }
         Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
-            $Object -eq '[Environment: Test] Signing in to register tenant applications | Tenant: test.example'
+            $Object -eq "Registering isolated KDBX deployment applications for 'Test'."
         }
     }
 }
@@ -1145,16 +640,12 @@ Describe 'GitHub to Azure DevOps synchronization' {
 }
 
 Describe 'Lab script path isolation' {
-    It 'Should not reference scripts in the sibling lab path' {
+    It 'Keeps Azure provisioning independent of AutomatedLab scripts' {
         $labRoot = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab'
         $crossPathReferences = @(
             @{
                 Path    = Join-Path -Path $labRoot -ChildPath 'Azure'
                 Sibling = 'AutomatedLab'
-            }
-            @{
-                Path    = Join-Path -Path $labRoot -ChildPath 'AutomatedLab'
-                Sibling = 'Azure'
             }
         ) | ForEach-Object {
             $pattern = "(?i)\.\.[\\/]" + [regex]::Escape($_.Sibling) + "[\\/]"
@@ -1190,7 +681,7 @@ Describe 'Azure repository import step' {
 }
 
 Describe 'Project settings credential bootstrap' {
-    It 'Prepares the Key Vault before importing the Azure DevOps repository' {
+    It 'Prepares KDBX credentials before importing the Azure DevOps repository' {
         $bootstrapPath = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Start Azure Lab.ps1'
         $bootstrapContent = Get-Content -LiteralPath $bootstrapPath -Raw
         $credentialStage = $bootstrapContent.IndexOf("Name 'bootstrap-project-settings'", [StringComparison]::Ordinal)
@@ -1201,7 +692,7 @@ Describe 'Project settings credential bootstrap' {
     }
 
     It 'Opens the configured organization and stores validated credentials without writing them to YAML' {
-        $scriptPath = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Azure\04 Setup Project Settings Key Vault.ps1'
+        $scriptPath = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Azure\04 Setup Project Settings KDBX.ps1'
         $content = Get-Content -LiteralPath $scriptPath -Raw
         $tokens = $null
         $parseErrors = $null
@@ -1212,10 +703,9 @@ Describe 'Project settings credential bootstrap' {
         ) | Out-Null
 
         $parseErrors | Should -BeNullOrEmpty
-        $content | Should -Match 'Start-Process -FilePath \$tokenPage'
         $content | Should -Match 'Read-M365DscValidatedInput .* -AsSecureString'
-        $content | Should -Match 'Test-AzureDevOpsPersonalAccessToken'
-        $content | Should -Match 'Set-M365DscKeyVaultSecret'
+        $content | Should -Match 'Get-M365DscAzureDevOpsPatValidationError'
+        $content | Should -Match 'Set-M365DscSecretJson'
         $content | Should -Not -Match '(?im)^\s*(Set-Content|Out-File)\b'
     }
 }
@@ -1664,7 +1154,7 @@ Describe 'Development-owned Azure provisioning' {
         $resolvedLocalPath = Join-Path $isolationRoot 'pipelines'
         $developmentScripts = Join-Path $repositoryRoot 'lab\Azure'
         New-Item -ItemType Directory -Path $developmentScripts, $resolvedLocalPath -Force | Out-Null
-        $SecretBackend = 'KeyVault'
+        $SecretBackend = 'Kdbx'
         $script:ProjectName = 'Test'
         $selectedPipelineBranch = 'feature/pipelines'
         $script:targetEnvironmentNames = @('Dev')
@@ -1704,6 +1194,9 @@ param($ProjectName, $Tasks, $EnvironmentName, $BuildAgentPassword, $PipelineRepo
         {
             'param($PipelineBranch, $EnvironmentName)' |
                 Set-Content -LiteralPath (Join-Path $developmentScripts '21 Test Pipeline YAML.ps1')
+            $publisherPath = Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1'
+            New-Item -ItemType Directory -Path (Split-Path $publisherPath -Parent) -Force | Out-Null
+            'param($EnvironmentName)' | Set-Content -LiteralPath $publisherPath
         }
 
         $result = @(& $stageActions[$Index] | Where-Object { $_.Origin -eq 'Development' })
@@ -1717,12 +1210,10 @@ param($ProjectName, $Tasks, $EnvironmentName, $BuildAgentPassword, $PipelineRepo
     }
 
     It 'Accepts pipeline inputs without provisioning scripts or matching dependency pins' -ForEach @(
-        @{ Backend = 'KeyVault' }
         @{ Backend = 'Kdbx' }
     ) {
         $paths = @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') | ForEach-Object { "pipelines\$_.yml" }
         $paths += 'build.ps1', 'build.yaml', 'RequiredModules.psd1', 'source\Datum.yml'
-        if ($Backend -eq 'KeyVault') { $paths += 'pipelines\Troubleshooting\winrmDiagnostics.yml' }
         foreach ($relativePath in Get-M365DscPipelineCredentialAssetPaths)
         {
             $path = Join-Path $repositoryRoot $relativePath
@@ -1742,7 +1233,7 @@ param($ProjectName, $Tasks, $EnvironmentName, $BuildAgentPassword, $PipelineRepo
         Remove-Item -LiteralPath (Join-Path $resolvedLocalPath 'pipelines\deltaReport.yml')
         Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend $Backend -SourceRoot $repositoryRoot |
             Should -BeNullOrEmpty
-        $missingPath = if ($Backend -eq 'Kdbx') { 'build.ps1' } else { 'pipelines\build.yml' }
+        $missingPath = 'build.ps1'
         Remove-Item -LiteralPath (Join-Path $resolvedLocalPath $missingPath)
         Get-PipelineRepositoryIssues -RepositoryPath $resolvedLocalPath -Backend $Backend -SourceRoot $repositoryRoot |
             Should -Match ([regex]::Escape($missingPath))
@@ -1852,6 +1343,18 @@ Describe 'Pipeline checkout mutation isolation' {
         $pipelineRoot = Join-Path $isolationRoot 'pipeline'
         $originRoot = Join-Path $isolationRoot 'origin.git'
         New-Item -ItemType Directory -Path $sourceRoot -Force | Out-Null
+        $actualSourceRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+        foreach ($relativePath in @(
+            'pipelines\scripts\PatchMicrosoft365DscAADGroupsSettings.ps1',
+            'pipelines\scripts\LegacyDscModuleTasks.ps1',
+            '.build\PSResourceRetry.ps1',
+            'pipelines\scripts\Start-LocalDscConfiguration.ps1'
+        ))
+        {
+            $destination = Join-Path $sourceRoot $relativePath
+            New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $actualSourceRoot $relativePath) -Destination $destination
+        }
         Invoke-RepositoryGit -Arguments @('init', '--bare', '--initial-branch=main', $originRoot) | Out-Null
         Invoke-RepositoryGit -Arguments @('clone', $originRoot, $pipelineRoot) | Out-Null
         Invoke-RepositoryGit -Arguments @('-C', $pipelineRoot, 'config', 'user.name', 'Isolation test') | Out-Null
@@ -1927,7 +1430,7 @@ stages:
         $PipelineRepositoryPath = $pipelineRoot
         $PipelineBranch = 'main'
         $sourceRepositoryRoot = $sourceRoot
-        $secretBackend = 'KeyVault'
+        $secretBackend = 'Kdbx'
         $datum = @{ Global = @{ ProjectSettings = @{ AgentPoolName = 'ConfiguredPool' } } }
 
         & $pipelineAdaptation
@@ -2199,13 +1702,12 @@ Describe 'Azure DevOps pipeline branch defaults' {
 Describe 'Azure DevOps clone refresh approval' {
     BeforeEach {
         $previousSecretBackend = $env:M365DSC_SECRET_BACKEND
-        $env:M365DSC_SECRET_BACKEND = 'KeyVault'
+        $env:M365DSC_SECRET_BACKEND = 'Kdbx'
     }
     AfterEach {
         $env:M365DSC_SECRET_BACKEND = $previousSecretBackend
     }
     It 'Accepts the real <Backend> checkout and committed revision without parsing pipeline YAML as PowerShell' -TestCases @(
-        @{ Backend = 'KeyVault' }
         @{ Backend = 'Kdbx' }
     ) {
         param($Backend)
@@ -2227,10 +1729,10 @@ Describe 'Azure DevOps clone refresh approval' {
     It 'Detects when the imported checkout is missing the current Azure scripts' {
         $issues = @(Get-ImportedAzureScriptIssues -RepositoryPath $TestDrive)
 
-        $issues.Count | Should -Be 6
+        $issues.Count | Should -Be 9
         $issues[0] | Should -Match 'lab\\Azure\\00 Prep.ps1'
-        $issues[4] | Should -Match 'build.yaml'
-        $issues[5] | Should -Match 'build.ps1'
+        $issues[6] | Should -Match 'build.yaml'
+        $issues[7] | Should -Match 'build.ps1'
     }
 
     It 'Accepts a checkout containing all required scripts and parameters' {
@@ -2246,13 +1748,21 @@ Describe 'Azure DevOps clone refresh approval' {
             "param([string]`$$($scriptDefinition.Parameter))" |
                 Set-Content -LiteralPath $scriptPath
         }
-        $helperPath = Join-Path -Path $TestDrive -ChildPath 'lab\Azure\AzHelpers.psm1'
-        $null = New-Item -ItemType Directory -Path (Split-Path -Path $helperPath -Parent) -Force
-        'function Get-M365DscProjectSettingsFromKeyVault { param([object]$Datum) }' |
-            Set-Content -LiteralPath $helperPath
+        foreach ($entry in @(
+            @{ Path = 'lab\Secrets\SecretBackend.psm1'; Content = 'function Get-M365DscProjectSecrets { param([object]$Datum) }' }
+            @{ Path = 'lab\Secrets\Kdbx\Store.psm1'; Content = 'function Open-M365DscSecretStore { }' }
+            @{ Path = 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1'; Content = 'param([string[]]$EnvironmentName)' }
+        ))
+        {
+            $path = Join-Path $TestDrive $entry.Path
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+            $entry.Content | Set-Content -LiteralPath $path
+        }
 
         "  azureinit:`r`n    - test7`r`n    - LoadDatumConfigData`r`n    - ConfigDataPreparation" |
             Set-Content -LiteralPath (Join-Path -Path $TestDrive -ChildPath 'build.yaml')
+        New-Item -ItemType Directory -Path (Join-Path $TestDrive 'pipelines') -Force | Out-Null
+        'parameters: []' | Set-Content -LiteralPath (Join-Path $TestDrive 'pipelines\build.yml')
         @'
         $buildResult = @{}
         Invoke-Build @PSBoundParameters -Task $Tasks -File $MyInvocation.MyCommand.Path -Result $buildResult
@@ -2314,12 +1824,20 @@ Describe 'Azure DevOps clone refresh approval' {
             "param([string]`$$($scriptDefinition.Parameter))" |
                 Set-Content -LiteralPath $scriptPath
         }
-        $helperPath = Join-Path -Path $seedPath -ChildPath 'lab\Azure\AzHelpers.psm1'
-        $null = New-Item -ItemType Directory -Path (Split-Path -Path $helperPath -Parent) -Force
-        'function Get-M365DscProjectSettingsFromKeyVault { param([object]$Datum) }' |
-            Set-Content -LiteralPath $helperPath
+        foreach ($entry in @(
+            @{ Path = 'lab\Secrets\SecretBackend.psm1'; Content = 'function Get-M365DscProjectSecrets { param([object]$Datum) }' }
+            @{ Path = 'lab\Secrets\Kdbx\Store.psm1'; Content = 'function Open-M365DscSecretStore { }' }
+            @{ Path = 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1'; Content = 'param([string[]]$EnvironmentName)' }
+        ))
+        {
+            $path = Join-Path $seedPath $entry.Path
+            New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force | Out-Null
+            $entry.Content | Set-Content -LiteralPath $path
+        }
         "  azureinit:`r`n    - test7`r`n    - LoadDatumConfigData`r`n    - ConfigDataPreparation" |
             Set-Content -LiteralPath (Join-Path -Path $seedPath -ChildPath 'build.yaml')
+        New-Item -ItemType Directory -Path (Join-Path $seedPath 'pipelines') -Force | Out-Null
+        'parameters: []' | Set-Content -LiteralPath (Join-Path $seedPath 'pipelines\build.yml')
         @'
 $buildResult = @{}
 Invoke-Build @PSBoundParameters -Task $Tasks -File $MyInvocation.MyCommand.Path -Result $buildResult

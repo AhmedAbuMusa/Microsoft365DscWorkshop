@@ -15,7 +15,7 @@ Describe 'KDBX initialization from available project YAML settings' {
             LocalPath = 'C:\SyntheticTarget'; GitUserName = 'Synthetic Workshop'; GitUserEmail = 'workshop@example.invalid'
             AgentPoolName = 'synthetic-pool'; NumbertOfBuildAgents = 5
             PersonalAccessToken = 'must-not-use-yaml-pat'
-            BuildAgents = @{ UserName = 'worker'; AzureLocation = 'synthetic-region'; AzureRoleSize = 'synthetic-size'; Password = '<StoredInKeyVault>' }
+            BuildAgents = @{ UserName = 'worker'; AzureLocation = 'synthetic-region'; AzureRoleSize = 'synthetic-size' }
         }
         $capture = @{}
         Mock Import-Module {} -ParameterFilter { $Name -like '*Store.psm1' }
@@ -56,7 +56,9 @@ Describe 'KDBX initialization from available project YAML settings' {
         }
         $savedConfiguration = Get-Content -LiteralPath $configPath -Raw
         $savedConfiguration.Substring($savedConfiguration.IndexOf("`n") + 1) | Should -Be $before
-        ($savedConfiguration | ConvertFrom-Yaml).SecretStorePath | Should -Be $databasePath
+        $savedStorePath = ($savedConfiguration | ConvertFrom-Yaml).SecretStorePath
+        [IO.Path]::GetFullPath($savedStorePath, [IO.Path]::GetFullPath("$PSScriptRoot\..\..")) |
+            Should -Be $databasePath
         Should -Invoke Set-M365DscSecretJson -Times 2 -Exactly
         Should -Invoke Open-M365DscSecretStore -Times 1 -Exactly -ParameterFilter { $Create -and -not $Password }
         Should -Invoke Move-M365DscKdbxEnvironmentConfiguration -Times 1 -Exactly -ParameterFilter {

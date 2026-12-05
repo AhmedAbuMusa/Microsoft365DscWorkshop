@@ -1,5 +1,9 @@
 task ConfigDataPreparation {
 
+    if ($env:M365DSC_CREDENTIAL_DELIVERY -and $env:M365DSC_CREDENTIAL_DELIVERY -ne 'AzureDevOps')
+    {
+        throw 'Only AzureDevOps credential delivery is supported.'
+    }
     if ($env:M365DSC_CREDENTIAL_DELIVERY -eq 'AzureDevOps')
     {
         if (-not $env:BuildEnvironment)
@@ -13,66 +17,14 @@ task ConfigDataPreparation {
     {
         if (-not $env:BuildEnvironment)
         {
-            throw 'BuildEnvironment is required with M365DSC_METADATA_PATH; no Key Vault fallback is allowed.'
+            throw 'BuildEnvironment is required with M365DSC_METADATA_PATH.'
         }
         Import-Module -Name (Join-Path $BuildRoot 'pipelines\scripts\PipelineCredentials.psm1') -Force -ErrorAction Stop
         $datum = Update-M365DscDatumFromPipelineMetadata -Datum $datum -Path $env:M365DSC_METADATA_PATH -EnvironmentName $env:BuildEnvironment
     }
-    elseif ($env:M365DSC_SECRET_BACKEND -eq 'Kdbx')
+    elseif ($env:BuildEnvironment)
     {
-        if ($env:BuildEnvironment)
-        {
-            throw 'Operational Kdbx builds require M365DSC_METADATA_PATH; no Key Vault or database fallback is allowed.'
-        }
-        # Bootstrap's clean azureinit child uses public template data before identities exist.
-    }
-    else
-    {
-        $requiredModuleVersions = Import-PowerShellDataFile -Path (Join-Path -Path $BuildRoot -ChildPath 'RequiredModules.psd1')
-
-        try
-        {
-            foreach ($moduleName in 'Az.Accounts', 'Az.Resources')
-            {
-                $requiredVersion = $requiredModuleVersions[$moduleName]
-                if ($requiredVersion -is [hashtable])
-                {
-                    $requiredVersion = $requiredVersion.Version
-                }
-
-                if (-not $requiredVersion -or $requiredVersion -eq 'latest')
-                {
-                    throw "Module '$moduleName' must have an explicit version in RequiredModules.psd1."
-                }
-
-                $loadedModule = Get-Module -Name $moduleName | Select-Object -First 1
-                if ($loadedModule)
-                {
-                    if ($loadedModule.Version -ne [version]$requiredVersion)
-                    {
-                        throw "Module '$moduleName' version '$($loadedModule.Version)' is already loaded; expected '$requiredVersion'."
-                    }
-                }
-                else
-                {
-                    Import-Module -Name $moduleName -RequiredVersion $requiredVersion -ErrorAction Stop
-                }
-            }
-        }
-        catch
-        {
-            throw "Failed to load the pinned Azure PowerShell modules. $($_.Exception.Message)"
-        }
-
-        Import-Module -Name (Join-Path -Path $BuildRoot -ChildPath 'pipelines\scripts\WorkloadKeyVault.psm1') -Force -ErrorAction Stop
-        if ($env:BuildEnvironment)
-        {
-            $datum = Update-M365DscDatumFromKeyVault `
-                -Datum $datum `
-                -ProjectName $datum.Global.ProjectSettings.ProjectName `
-                -EnvironmentName $env:BuildEnvironment `
-                -ManagedIdentity
-        }
+        throw 'Operational Kdbx builds require AzureDevOps credential delivery or M365DSC_METADATA_PATH; workers cannot access the operator database.'
     }
 
     $global:azBuildParameters = @{}
@@ -81,11 +33,7 @@ task ConfigDataPreparation {
     {
         if ($env:BuildEnvironment -and $env.Name -eq $env:BuildEnvironment -and -not $env.Value.AzTenantId)
         {
-            if ($env:M365DSC_METADATA_PATH)
-            {
-                throw "Kdbx pipeline metadata did not provide tenant metadata for build environment '$($env.Name)'."
-            }
-            throw "Key Vault did not provide tenant metadata for build environment '$($env.Name)'."
+            throw "AzureDevOps pipeline credentials did not provide tenant metadata for build environment '$($env.Name)'."
         }
 
         Write-Build DarkGray "`tAdding Azure environment '$($env.Name)' to build parameters."

@@ -43,8 +43,14 @@ stages:
         @($parameter.Keys)[0] | Should -Be name
     }
 
-    It 'Keeps one workflow with scoped groups and conditionally initialized certificates for either delivery mode' {
-        Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test -PoolName Pool -CredentialDelivery KeyVault
+    It 'Keeps scoped AzureDevOps groups and initializes only requested certificates' {
+        $templatePath = Join-Path $pipelines 'buildTemplate.yml'
+        $legacy = Get-Content -LiteralPath $templatePath -Raw | ConvertFrom-Yaml -Ordered
+        $legacyDelivery = $legacy.parameters | Where-Object name -EQ credentialDelivery
+        $legacyDelivery.default = 'KeyVault'
+        $legacyDelivery.values = @('KeyVault', 'AzureDevOps')
+        $legacy | ConvertTo-Yaml | Set-Content -LiteralPath $templatePath
+        Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test -PoolName Pool -CredentialDelivery AzureDevOps
         $yaml = Get-Content -LiteralPath (Join-Path $pipelines 'buildTemplate.yml') -Raw | ConvertFrom-Yaml -Ordered
         $job = $yaml.stages[0].jobs[0]['${{ each environment in parameters.environments }}'][0]
         $job.steps[0].template | Should -Be credentialInitTemplate.yml
@@ -55,6 +61,8 @@ stages:
         @($job.steps | Where-Object { $_.name -like 'displayEnvVariables*' }) | Should -HaveCount 0
         ($job.steps | Where-Object name -EQ build).inputs.script | Should -Match '-Tasks build'
         $job.pool.demands | Should -Contain 'buildEnvironment -equals $(BuildEnvironment)'
+        ($yaml.parameters | Where-Object name -EQ credentialDelivery).default | Should -Be AzureDevOps
+        @(($yaml.parameters | Where-Object name -EQ credentialDelivery).values) | Should -Be @('AzureDevOps')
     }
 
     It 'Preserves legacy stage and deployment dependencies while excluding unselected predecessors' {
@@ -259,7 +267,7 @@ stages:
         { Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName '../Prod' -PoolName Pool -CredentialDelivery AzureDevOps } |
             Should -Throw '*valid environment alias*'
     }
-    It 'Scopes delta-report identifier groups to configured environments and remains idempotent across delivery modes' {
+    It 'Scopes delta-report identifier groups idempotently and rejects retired delivery without changing files' {
         Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test -PoolName Pool -CredentialDelivery AzureDevOps
         $path = Join-Path $pipelines 'deltaReport.yml'
         $before = Get-Content -LiteralPath $path -Raw
@@ -267,10 +275,9 @@ stages:
         @($yaml.variables | Where-Object group | ForEach-Object group) | Should -Be @('M365DSC-Dev-Secrets','M365DSC-Test-Secrets')
         Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test -PoolName Pool -CredentialDelivery AzureDevOps
         (Get-Content -LiteralPath $path -Raw) | Should -BeExactly $before
-        Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test -PoolName Pool -CredentialDelivery KeyVault
-        $yaml = Get-Content -LiteralPath $path -Raw | ConvertFrom-Yaml
-        $yaml.variables.unrelated | Should -Be preserved
-        $yaml.variables.M365DSC_CREDENTIAL_DELIVERY | Should -Be KeyVault
+        { Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev,Test -PoolName Pool -CredentialDelivery KeyVault } |
+            Should -Throw '*AzureDevOps*'
+        (Get-Content -LiteralPath $path -Raw) | Should -BeExactly $before
     }
 }
 

@@ -23,7 +23,7 @@ if (-not $organizationName -or $organizationName -eq '<OrganizationName>' -or
     -not $projectName -or $projectName -eq '<ProjectName>' -or
     -not $personalAccessToken -or $personalAccessToken -eq '<PersonalAccessToken>')
 {
-    throw 'Configure the Azure DevOps organization and project in ProjectSettings.yml, then store a valid PAT in the configured Key Vault.'
+    throw 'Configure the Azure DevOps organization and project in ProjectSettings.yml, then store a valid PAT in the operator KDBX database.'
 }
 
 Set-VSTeamAccount -Account "https://dev.azure.com/$organizationName/" -PersonalAccessToken $personalAccessToken -ErrorAction Stop

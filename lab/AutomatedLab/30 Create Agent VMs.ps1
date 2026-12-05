@@ -79,7 +79,7 @@ if (-not (Get-Module -Name Pester -ListAvailable | Where-Object Version -EQ 5.7.
 Import-Module -Name Pester -RequiredVersion 5.7.1
 
 $datum = New-DatumStructure -DefinitionFile $PSScriptRoot\..\..\source\Datum.yml
-$datum = Get-M365DscProjectSettingsFromKeyVault -Datum $datum -CredentialType build-agent-password
+$datum = Get-M365DscProjectSecrets -Datum $datum -CredentialType build-agent-password
 $environments = $datum.Global.Azure.Environments.Keys
 
 if ($EnvironmentName)
@@ -87,7 +87,7 @@ if ($EnvironmentName)
     Write-Host "Filtering environments to: $($EnvironmentName -join ', ')" -ForegroundColor Magenta
     $environments = $environments | Where-Object { $EnvironmentName -contains $_ }
 }
-Update-M365DscDatumFromKeyVault `
+Update-M365DscEnvironmentMetadata `
     -Datum $datum `
     -ProjectName $datum.Global.ProjectSettings.ProjectName `
     -EnvironmentName $environments `
@@ -106,7 +106,7 @@ foreach ($envName in $environments)
         TenantName             = $environment.AzTenantName
         SubscriptionId         = $environment.AzSubscriptionId
         ServicePrincipalId     = $setupIdentity.ApplicationId
-        ServicePrincipalSecret = ConvertTo-M365DscSecureString -Value $setupIdentity.ApplicationSecret
+        CertificateThumbprint  = $setupIdentity.CertificateThumbprint
     }
 
     # 'HasExchangeOnline' is maintained by the user and controls whether Exchange Online is expected.
@@ -134,7 +134,7 @@ foreach ($envName in $environments)
         TenantName             = $environment.AzTenantName
         SubscriptionId         = $environment.AzSubscriptionId
         ServicePrincipalId     = $setupIdentity.ApplicationId
-        ServicePrincipalSecret = ConvertTo-M365DscSecureString -Value $setupIdentity.ApplicationSecret
+        CertificateThumbprint  = $setupIdentity.CertificateThumbprint
     }
     # 'HasExchangeOnline' is maintained by the user and controls whether Exchange Online is expected.
     $param.SkipExchangeOnline = $environment.HasExchangeOnline -eq $false
@@ -244,7 +244,7 @@ foreach ($lab in $labs)
         TenantName             = $environment.AzTenantName
         SubscriptionId         = $environment.AzSubscriptionId
         ServicePrincipalId     = $setupIdentity.ApplicationId
-        ServicePrincipalSecret = ConvertTo-M365DscSecureString -Value $setupIdentity.ApplicationSecret
+        CertificateThumbprint  = $setupIdentity.CertificateThumbprint
     }
     # 'HasExchangeOnline' is maintained by the user and controls whether Exchange Online is expected.
     $param.SkipExchangeOnline = $environment.HasExchangeOnline -eq $false

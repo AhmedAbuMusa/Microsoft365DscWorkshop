@@ -288,7 +288,7 @@ function Set-M365DscPipelineConfiguration
         [Parameter(Mandatory)][string]$RepositoryPath,
         [Parameter(Mandatory)][string[]]$EnvironmentName,
         [Parameter(Mandatory)][string]$PoolName,
-        [Parameter(Mandatory)][ValidateSet('KeyVault', 'AzureDevOps')][string]$CredentialDelivery,
+        [Parameter(Mandatory)][ValidateSet('AzureDevOps')][string]$CredentialDelivery,
         [string[]]$TenantName
     )
 
@@ -385,13 +385,18 @@ function Set-M365DscPipelineConfiguration
         foreach ($parameter in @($yaml.parameters))
         {
             if (-not $parameter) { continue }
+            if ($parameter.name -eq 'credentialDelivery')
+            {
+                $parameter.default = 'AzureDevOps'
+                $parameter.values = @('AzureDevOps')
+            }
             $namedParameter = [ordered]@{ name = $parameter.name }
             foreach ($key in $parameter.Keys) { if ($key -ne 'name') { $namedParameter[$key] = $parameter[$key] } }
             $parameters.Add($namedParameter)
         }
         if (-not @($parameters | Where-Object name -EQ 'credentialDelivery').Count)
         {
-            $parameters.Add([ordered]@{ name = 'credentialDelivery'; type = 'string'; default = 'KeyVault'; values = @('KeyVault', 'AzureDevOps') })
+            $parameters.Add([ordered]@{ name = 'credentialDelivery'; type = 'string'; default = 'AzureDevOps'; values = @('AzureDevOps') })
         }
         if (-not @($parameters | Where-Object name -EQ 'environments').Count)
         {

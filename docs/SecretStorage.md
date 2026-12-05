@@ -1,6 +1,6 @@
-# Side-by-side secret backends
+# KDBX operator secret storage
 
-## Choose deliberately
+## Automated setup
 
 Run the Azure bootstrap from a fresh elevated PowerShell 7.6.10+ session:
 
@@ -8,71 +8,41 @@ Run the Azure bootstrap from a fresh elevated PowerShell 7.6.10+ session:
 & '.\lab\Start Azure Lab.ps1'
 ```
 
-Before dependency restoration, choose:
+KDBX is the only automated operator secret store. Bootstrap does not ask for a
+backend; it initializes or unlocks the portable password-encrypted database and
+persists `SecretStorage: Kdbx` for standalone operations. Unsupported backend
+settings stop standalone scripts explicitly. Workers receive native Azure DevOps
+secret variables and Secure Files, never the operator database or its passphrase.
+All non-secret configuration belongs in YAML, not KDBX.
 
-- **1 / KeyVault**: use existing Azure Key Vault credentials and managed-identity
-  pipelines when public endpoint access is permitted in every environment.
-- **2 / Kdbx**: use a portable password-encrypted operator/recovery database and
-  native Azure DevOps secret variables/Secure Files, without Key Vault.
-
-Bootstrap asks on every run, including resumes. Enter always selects KDBX,
-regardless of saved configuration. The legacy `-SecretBackend` argument is
-accepted for compatibility but no longer bypasses the question.
-All non-secret configuration, including the selector, belongs in YAML, not KDBX.
-
-The backend is deployment-wide, not an automatic per-environment fallback.
-If policy or firewall rules block Key Vault, investigate or explicitly select
-KDBX. Neither option weakens Azure Policy or public-access restrictions.
-Changing backend starts independent checkpoint history; a new KDBX deployment
-identity cannot inherit another database's completed work.
-
-Use a separate Azure DevOps project when provisioning another backend. Existing
-pipeline definitions with the same names but a different backend YAML path are
-rejected rather than silently redirected. Existing vaults, credentials, and
-applications are not migrated or removed by selecting KDBX.
+Automated Key Vault creation, access, role assignment, and networking have been
+removed. Existing vaults and their contents are not accessed, migrated, or deleted.
+The separate [manual App setup walkthrough](temp/GettingStarted%20App.md) is
+retained, but its Key Vault workflow is not implemented by automated lab scripts.
+A new KDBX deployment identity cannot inherit another database's completed work.
 
 ## Code boundaries
 
-- `lab/Secrets/SecretBackend.psm1`: the small shared selector/router.
-- `lab/Azure/AzHelpers.psm1`: existing Key Vault implementation and common Azure
-  helpers; original Key Vault APIs remain available.
-- `lab/Secrets/KeyVault/PublicEndpoint.psm1`: public-only readiness guard.
-- `lab/Azure/04 Setup Project Settings KDBX.ps1` and
-  `lab/Azure/04 Setup Project Settings Key Vault.ps1`: parallel lab entry points for
-  initializing project credential storage with the selected backend.
+- `lab/Secrets/SecretBackend.psm1`: shared KDBX credential and metadata entry points.
+- `lab/Azure/AzHelpers.psm1`: common Azure helpers, without Key Vault automation.
+- `lab/Azure/04 Setup Project Settings KDBX.ps1`: initialize project credentials.
 - `lab/Secrets/Kdbx/`: KDBX dependency restore, operator database, registration,
   protected worker certificate delivery, and native pipeline publishing.
-- `pipelines/`: one set of build/export/deployment workflows for both backends.
+- `pipelines/`: one set of build/export/deployment workflows using Azure DevOps delivery.
 - `pipelines/credentialInitTemplate.yml` and
   `pipelines/scripts/PipelineCredentials.psm1`: shared worker credential initialization;
   these never open the operator database.
-- `pipelines/scripts/WorkloadKeyVault.psm1` and `DscRuntime.psm1`: workload-owned
-  Key Vault consumption and DSC runtime behavior. Workload tasks do not import lab
+- `pipelines/scripts/DscRuntime.psm1`: workload-owned DSC runtime behavior.
+  Workload tasks do not import lab
   provisioning helpers. See [component contracts and legacy compatibility](Architecture.md).
 
 Shared VM, agent installation, repository import, and lifecycle scripts call
 the neutral router. They do not duplicate the storage implementations.
-AutomatedLab remains on its existing path.
+AutomatedLab operations use the same KDBX operator storage.
 
 Bootstrap verifies imported PowerShell scripts separately from pipeline/build
 YAML compatibility checks. Compatibility failures report the missing requirement
 before offering a clone refresh; pipeline YAML is not parsed as PowerShell.
-
-## Key Vault mode
-
-Continue configuring the existing public project settings and
-`CredentialVaultEnvironment` in `source/Global/ProjectSettings.yml`.
-The PAT and worker password stay as placeholders and are securely collected.
-`source/Global/Azure.yml` contains tenant domains and workload flags.
-
-The bootstrap selects public-only Key Vault regardless of a legacy private
-endpoint setting. `KeyVaultPublicOnly: true` also selects that behavior for
-standalone scripts. A private-only vault stops before endpoint discovery.
-Public network access does not remove the need for permitted firewall access,
-secret-list readiness, role-assignment rights, and workload consent.
-
-Legacy private-endpoint helpers are retained for existing explicitly administered
-workflows, not invoked automatically by this selection.
 
 ## KDBX mode
 
@@ -114,7 +84,7 @@ and agent work.
 
 ```powershell
 & '.\lab\Start Azure Lab.ps1'
-# Press Enter at the backend prompt to select KDBX.
+# Unlock the operator database when prompted.
 ```
 
 The default database path is:
@@ -145,10 +115,10 @@ clone path, Git settings, agent pool, count, and VM settings.
 Initialization prompts for a passphrase of at least 16 characters and securely
 prompts for a bootstrap PAT; a PAT in YAML is never used. A missing or placeholder
 VM administrator password is also securely prompted for. A configured VM password
-is accepted for compatibility; prefer leaving a placeholder in YAML.
+is accepted for compatibility; prefer omitting the password field from YAML.
 Only the PAT and VM password are saved in the project credential record.
 Existing databases are unlocked without re-prompting for saved credentials,
-never overwritten or populated from Key Vault.
+never overwritten or populated from external vaults.
 Before every interactive existing-database passphrase attempt, choose **1 / Unlock**
 (the Enter default) or **2 / New** to create a database from scratch instead.
 The new-database option asks for an unused path, then a new passphrase and confirmation.
@@ -184,7 +154,7 @@ retry/cancel without printing the token. Each credential is saved immediately
 after its validation succeeds. Cancelling or failing the worker-password prompt
 keeps the saved PAT. The next initialization unlocks the same database and
 requests only missing credentials; it does not treat a PAT-only record as complete.
-Keep credential placeholders in YAML. `source/Global/Azure.yml` contains only
+Keep credential fields out of YAML. `source/Global/Azure.yml` contains only
 tenant domains, Boolean workload flags, and identity names. Registration stores
 discovered tenant/subscription IDs and application/certificate identifiers in
 encrypted `Environment/<alias>` KDBX records, not public YAML.
@@ -245,8 +215,8 @@ Add production approvals/checks and restrict artifact retention/access.
 ```
 
 Each environment uses the variable group `M365DSC-<alias>-Secrets` and matching
-Export PFX Secure Files. Runtime tasks use `M365DSC_CREDENTIAL_DELIVERY` to select
-`AzureDevOps` or `KeyVault`, independently of the operator store.
+Export PFX Secure Files. Runtime tasks accept only
+`M365DSC_CREDENTIAL_DELIVERY=AzureDevOps`.
 The export certificate resource name `M365DSC-<alias>-Secrets.Export.pfx` is
 constructed from the compile-time environment template parameter. Secure File
 authorization happens before agent execution; it must not depend on a runtime

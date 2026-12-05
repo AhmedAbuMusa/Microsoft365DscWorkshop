@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 Import-Module VSTeam -RequiredVersion '7.15.2' -ErrorAction Stop
 Import-Module "$PSScriptRoot\AzHelpers.psm1" -Force -ErrorAction Stop
 $datum = New-DatumStructure -DefinitionFile "$PSScriptRoot\..\..\source\Datum.yml"
-Get-M365DscProjectSecrets -Datum $datum -CredentialType personal-access-token | Out-Null
+$datum = Get-M365DscProjectSecrets -Datum $datum -CredentialType personal-access-token
 $settings = $datum.Global.ProjectSettings
 Set-VSTeamAccount -Account "https://dev.azure.com/$($settings.OrganizationName)" `
     -PersonalAccessToken $settings.PersonalAccessToken -ErrorAction Stop

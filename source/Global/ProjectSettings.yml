@@ -1,9 +1,6 @@
 SecretStorePath: '.local\Secrets-03d09b152827472e84cc671d1a6ffab5\operator.kdbx'
 SecretStorage: Kdbx
-KeyVaultPublicOnly: true
 OrganizationName: LibreDynamics
-PersonalAccessToken: <StoredInKeyVault>
-CredentialVaultEnvironment: Dev
 ProjectName: 'DSC'
 RepositoryName: DSC
 GitHubRepositoryUrl: https://github.com/AhmedMahmoudMS/Microsoft365DscWorkshop.git
@@ -14,6 +11,5 @@ AgentPoolName: DSC
 NumbertOfBuildAgents: 3
 BuildAgents:
   UserName: worker
-  Password: <StoredInKeyVault>
   AzureLocation: West US 2
   AzureRoleSize: Standard_D4s_v7

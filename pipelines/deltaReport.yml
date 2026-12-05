@@ -16,7 +16,7 @@ variables:
   buildFolderName: output
   defaultBranch: main
   Agent.Source.Git.ShallowFetchDepth: 0
-  M365DSC_CREDENTIAL_DELIVERY: KeyVault
+  M365DSC_CREDENTIAL_DELIVERY: AzureDevOps
 resources:
   pipelines:
   - pipeline: exportPipeline

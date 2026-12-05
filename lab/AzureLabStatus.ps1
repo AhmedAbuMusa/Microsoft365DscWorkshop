@@ -1,7 +1,7 @@
 function Get-M365DscBootstrapStageMap
 {
     [ordered]@{
-        'bootstrap-project-settings' = @('credentials', 'kdbx-credentials')
+        'bootstrap-project-settings' = @('kdbx-credentials')
         'import-repository' = @('import')
         'verify-import' = @()
         'prepare-machine' = @('prep')
@@ -56,7 +56,7 @@ function Read-M365DscBootstrapStatusCheckpoint
             -not $checkpoint.StatusContext.ProjectSettingsHash -or
             -not $checkpoint.StatusContext.AzureHash -or
             ($checkpoint.StatusContext['SecretBackend'] -and
-                $checkpoint.StatusContext.SecretBackend -notin 'KeyVault', 'Kdbx')))
+                $checkpoint.StatusContext.SecretBackend -ne 'Kdbx')))
     {
         throw "Invalid status context in bootstrap checkpoint: '$Path'."
     }
@@ -273,9 +273,7 @@ function Get-M365DscAzureLabStatus
         $reason = 'Recorded prerequisites are complete. Runtime conditions in the dependency notes still apply.'
         $missing = @($operation.DependsOn | Where-Object { $statuses[$_] -ne 'Complete' })
         if ($operation.DependsOnAny.Count -and
-            -not @($operation.DependsOnAny | Where-Object { $statuses[$_] -eq 'Complete' }).Count -and
-            -not ($stageStatuses['bootstrap-project-settings'] -eq 'Complete' -and
-                'credentials' -in $operation.DependsOnAny -and 'kdbx-credentials' -in $operation.DependsOnAny))
+            -not @($operation.DependsOnAny | Where-Object { $statuses[$_] -eq 'Complete' }).Count)
         {
             $missing += '(' + ($operation.DependsOnAny -join ' OR ') + ')'
         }
@@ -287,12 +285,6 @@ function Get-M365DscAzureLabStatus
         {
             $status = 'Unknown'
             $reason = $evidence
-        }
-        elseif (($operation.Id -eq 'credentials' -and $backend -eq 'Kdbx') -or
-            ($operation.Id -eq 'kdbx-credentials' -and $backend -eq 'KeyVault'))
-        {
-            $status = 'Not applicable'
-            $reason = "The checkpoint uses the $backend backend."
         }
         elseif ($operation.Id -eq 'bootstrap')
         {

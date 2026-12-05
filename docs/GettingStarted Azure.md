@@ -27,17 +27,16 @@ Use an elevated PowerShell 7.6.10 or later terminal for **bootstrap** or **prep*
     Format-List Id, Category, Description, DependsOn, DependsOnAny, PrerequisiteNotes, FollowUp
 ```
 
-The menu includes 22 operations: the full bootstrap, a read-only **status** report, standalone KDBX initialization, and every numbered operation in `lab/Azure`: machine preparation, project Key Vault credentials, repository import, application registration, connection tests, Azure DevOps configuration, YAML previews, VM creation, agent setup, pipeline execution/cancellation/requeue, drift exercises, and worker start/stop/removal. Helper libraries are intentionally not executable menu entries. The app-registration operation is `10 Setup App Registrations.ps1`. The adjacent credential-storage options are:
+The menu includes the full bootstrap, a read-only **status** report, standalone KDBX initialization, and numbered Azure operations: machine preparation, repository import, application registration, connection tests, Azure DevOps configuration, YAML previews, VM creation, agent setup, pipeline execution/cancellation/requeue, drift exercises, and worker start/stop/removal. Helper libraries are intentionally not executable menu entries. The app-registration operation is `10 Setup App Registrations.ps1`.
 
-- **credentials**: `04 Setup Project Settings Key Vault.ps1`, for the KeyVault backend only.
-- **kdbx-credentials**: `lab/Azure/04 Setup Project Settings KDBX.ps1`, to create or unlock the operator database and initialize project credentials without Key Vault access. It reuses the configured database path (or the initializer's default), with passphrase and credential prompts inside the isolated child.
+**kdbx-credentials** runs `lab/Azure/04 Setup Project Settings KDBX.ps1` to create or unlock the operator database and initialize project credentials. It reuses the configured database path (or the initializer's default), with passphrase and credential prompts inside the isolated child. KDBX is the only supported operator secret store.
 
-The KDBX initializer saves the database path but does not switch the selected secret backend. Use the full bootstrap to select and persist the backend used by subsequent operations. Unlocking the database in this operation does not leave it unlocked in later child processes.
+The KDBX initializer saves the database path. Unlocking the database in this operation does not leave it unlocked in later child processes.
 
 - The main menu is a compact, aligned overview: number, operation ID, status badge, and short label. Blank lines and headings separate setup, workers, pipelines, optional drift exercises, and shutdown. Detailed descriptions and script paths no longer repeat on every redraw.
 - Select a displayed number or operation ID to run it. Use **details &lt;number/ID&gt;** (for example `details create` or `details 11`) to inspect an operation without running it. Details pause until Enter; cancelling the pause returns to the menu. **help** (or `?`) shows commands, the color legend, and safety notes. `0`, `q`, `quit`, or `exit` leaves the menu. Invalid entries offer Retry/Cancel.
 - The order follows the standalone workflow: preparation, backend credentials, repository/app setup and validation, worker creation/start/agent setup, pipeline execution and recovery, drift previews and exercises, then shutdown and removal. Full **bootstrap** remains the first shortcut for complete setup. Use operation IDs for stable selections; displayed numbers can change.
-- Every operation's **details** include a **Depends on** field listing direct prerequisites by operation ID; those operations' own prerequisites also apply. `+` means all listed prerequisites; `OR` means the credential initializer for the selected backend, not both. Notes identify conditional steps such as starting stopped workers, deploying the Test baseline before applying drift, and needing a canceled run before requeue. A completed bootstrap can satisfy setup prerequisites. These are guidance, not live readiness checks: selecting an operation does not automatically run its dependencies.
+- Every operation's **details** include a **Depends on** field listing direct prerequisites by operation ID; those operations' own prerequisites also apply. `+` means all listed prerequisites. Notes identify conditional steps such as starting stopped workers, deploying the Test baseline before applying drift, and needing a canceled run before requeue. A completed bootstrap can satisfy setup prerequisites. These are guidance, not live readiness checks: selecting an operation does not automatically run its dependencies.
 - Details also show a yellow **Follow-up** field describing the remaining operations needed to finish setup, recover from changes, or return to service. For runnable scripts, details appear before input/confirmation, and the follow-up is repeated after successful execution. Long explanations wrap with aligned indentation. `->` means then; `OR` means choose an alternative, not run both. Skip unchanged completed setup stages; initial setup is most safely handled by **bootstrap**. These plans do not inspect live readiness or automatically execute additional operations.
 - **Stable provisioning** here means working tenant application connections, delivered pipeline credentials, compiled pipeline YAML, and configured/running workers whose expected agents are Online with the correct environment capabilities. This does not require deploying DSC configuration or running every pipeline. Intentionally stopped/decommissioned workers are valid lifecycle end states, but are not pipeline-ready. Drift previews need no recovery; applied drift requires the same exercise's restore mode and rollback file, followed by verification.
 - Colors now primarily describe **status**, matching the badges: **Green** = Complete; **Cyan** = Ready; **Yellow** = Blocked/Cancelled/Interrupted (review details); **Red** = Failed or destructive cleanup; **Magenta** = Running; **DarkGray** = Unknown/Not applicable. Removal remains explicitly labeled destructive and red regardless of its status. The full legend is available through **help**, rather than repeated above every menu. Details use yellow follow-up guidance and gray dependency/script information. Text labels remain readable without relying on color; existing change confirmations still apply.
@@ -71,7 +70,6 @@ Row and status-detail colors follow this legend (destructive removal is always r
 | Interrupted | Yellow | The recorded bootstrap process ended without a final outcome. Review possible partial changes before retrying. |
 | Cancelled | Yellow | An explicit operator cancellation, not failure. |
 | Unknown | DarkGray | Checkpoint/deployment selection or the recorded outcome cannot be established. |
-| Not applicable | DarkGray | Credential initializer for the other backend. |
 
 These are **checkpoint evidence, not live resource health checks**. Complete does
 not prove that workers are still running, agents are Online, credentials remain
@@ -93,9 +91,8 @@ dependency readiness rather than historical completion.
 
 ### One current checkpoint per deployment
 
-The deployment ID depends on the secret backend, the KDBX deployment identity
-(when applicable), and the Azure DevOps organization/project/repository. KeyVault
-deployments also distinguish the credential-vault tenant. Mutable settings such
+The deployment ID depends on the KDBX deployment identity
+and the Azure DevOps organization/project/repository. Mutable settings such
 as checkout/clone paths, Git identity, upstream URL, pool, VM sizing, and tenant
 workload configuration do not create a new deployment ID.
 
@@ -175,13 +172,11 @@ confirmation that it completed successfully.
 
 ## Automated bootstrap
 
-`lab/Start Azure Lab.ps1` asks which secret backend to use on every run, including resumes. Press **Enter** for **Kdbx**, or select **KeyVault** when public endpoint access is permitted for every configured environment. The default is always KDBX, regardless of the previously saved choice. The legacy `-SecretBackend` argument is accepted for compatibility but does not bypass or answer the question. The non-secret selection is saved as `SecretStorage` in `source/Global/ProjectSettings.yml` for standalone scripts. One backend applies to the whole deployment; failures never silently switch backends.
+`lab/Start Azure Lab.ps1` uses KDBX only and does not prompt for a backend. It saves `SecretStorage: Kdbx` in `source/Global/ProjectSettings.yml` for standalone scripts. The optional compatibility argument accepts only `-SecretBackend Kdbx`. Automated Key Vault provisioning, access, role assignment, and private-endpoint networking have been removed; existing vaults are not modified or deleted.
 
-Key Vault mode retains the existing application, credential, and managed-identity pipeline workflow. It signs in to `CredentialVaultEnvironment`, creates or reuses the project vault, validates the securely entered PAT, and stores the PAT and worker password there. The bootstrap now selects public-only networking: disabled or unverified public access stops with guidance to select KDBX explicitly. It does not create a private endpoint, enable public access on a restricted vault, or bypass Azure Policy. Public access still requires permitted firewall rules and RBAC.
+KDBX keeps credentials and portable PFX certificates in a password-encrypted database, defaulting to the Git-ignored `.local\Secrets\operator.kdbx` in the development checkout. Custom external paths remain supported. Jobs receive authorized Azure DevOps Secure Files and secret variables, never the operator database or its passphrase. See [secret storage setup and recovery](SecretStorage.md). The separate [manual App setup walkthrough](temp/GettingStarted%20App.md) is unchanged.
 
-KDBX mode keeps credentials and portable PFX certificates in a password-encrypted database, defaulting to the Git-ignored `.local\Secrets\operator.kdbx` in the development checkout. Custom external paths remain supported. It uses separate application-registration/certificate-delivery code but the same pipeline workflows as Key Vault mode. Jobs receive authorized Secure Files and secret variables, never the operator database or its passphrase. See [secret backend setup and recovery](SecretStorage.md).
-
-Both modes import the configured GitHub repository into Azure DevOps and clone it locally for pipeline content. Provisioning always runs from the development checkout, including uncommitted script edits; provisioning changes do not need publishing to the pipeline source repository first. Start from a fresh elevated PowerShell 7 session; loaded Az.Accounts assemblies are rejected before setup.
+Bootstrap imports the configured GitHub repository into Azure DevOps and clones it locally for pipeline content. Provisioning always runs from the development checkout, including uncommitted script edits; provisioning changes do not need publishing to the pipeline source repository first. Start from a fresh elevated PowerShell 7 session; loaded Az.Accounts assemblies are rejected before setup.
 
 ### Repository ownership
 
@@ -196,7 +191,7 @@ component directory.
 | --- | --- |
 | Bootstrap, preparation, tenant applications, connection tests, VM creation, and agent installation | Development checkout from which `lab/Start Azure Lab.ps1` was launched. |
 | Provisioning helpers, Bicep templates, secret-backend tooling, dependency versions, and local `azureinit` build | Development checkout. |
-| Provisioning `ProjectSettings.yml` and `Azure.yml` | Development checkout; tenant YAML contains only names, workload flags and identity names. Discovered identifiers stay in encrypted KDBX records or Key Vault. |
+| Provisioning `ProjectSettings.yml` and `Azure.yml` | Development checkout; tenant YAML contains only names, workload flags and identity names. Discovered identifiers stay in encrypted KDBX records. |
 | Pipeline YAML, templates, DSC configuration, and pipeline runtime dependencies | Repository at `GitHubRepositoryUrl`, imported into Azure DevOps and cloned at `LocalPath`. |
 | Shared credential initialization and native build hooks | Wired into the imported pipeline repository by development-owned setup; workflow templates, stage names, deployment environments, and pipeline dependency pins remain pipeline-owned. |
 | Pipeline customization and Git commits/pushes made by project setup | The Azure DevOps clone only; never the development checkout. |
@@ -240,9 +235,8 @@ old checkout and its commits. The selected `ProjectName` and `LocalPath` are sav
 in the development `source/Global/ProjectSettings.yml`; the repository name and
 selected GitHub branch stay unchanged. Bootstrap refreshes its configuration and
 starts a checkpoint for that identity, rechecking provisioning rather than
-skipping work completed for the previous configuration. Existing Azure VMs and
-Key Vaults are not deleted. With Key Vault storage, a renamed project needs its
-own credential vault, so bootstrap runs credential setup again. A matching,
+skipping work completed for the previous configuration. Existing Azure resources
+are not deleted. A matching,
 successful existing import is still reused without prompting.
 
 The standalone import script also displays the branch menu. For explicit, noninteractive selection, it accepts `-Branch` and validates the name against the advertised GitHub branches:
@@ -252,7 +246,7 @@ The standalone import script also displays the branch menu. For explicit, nonint
 ```
 
 ```powershell
-# Prompt every time; Enter selects KDBX:
+# Initialize or unlock KDBX:
 & '.\lab\Start Azure Lab.ps1'
 # Optional custom KDBX location:
 & '.\lab\Start Azure Lab.ps1' -SecretStorePath 'C:\PrivateWorkshop\Secrets\operator.kdbx'
@@ -272,13 +266,11 @@ Explicit noninteractive arguments, invalid YAML configuration, and unrelated
 provisioning errors still stop with actionable errors rather than being hidden
 in input retry loops. Authentication-provider dialogs retain their own controls.
 
-The credential bootstrap can also be run separately with `lab/Azure/04 Setup Project Settings Key Vault.ps1`. Run it before the import-and-clone step so the PAT and build-agent password are already in Key Vault. The import-and-clone stage can then be run with `lab/Azure/05 Import GitHub Repository.ps1`; it loads the PAT from Key Vault, imports the GitHub repository into Azure DevOps, and creates the configured local checkout without continuing to tenant or VM setup. Restore the source checkout dependencies first:
-
-If the deterministic Key Vault name is soft-deleted or identifies a vault using legacy access policies, setup does not recover, reuse, or modify that vault. It generates the next deterministic name, creates a new, empty vault, and records the selected name as a tag on the dedicated credentials resource group so later scripts continue to find it. Re-enter or recreate credentials that existed only in the old vault. The setup also grants `Reader` on that resource group to principals that need to resolve the name; this does not grant access to the vault's secrets.
+The credential bootstrap can also be run separately with `lab/Azure/04 Setup Project Settings KDBX.ps1`. Run it before import so the PAT and build-agent password are already saved in KDBX. The import stage loads the PAT from KDBX, imports the GitHub repository into Azure DevOps, and creates the configured local checkout without continuing to tenant or VM setup. Restore the source checkout dependencies first:
 
 ```powershell
 pwsh -NoLogo -NoProfile -File .\Resolve-Dependency.ps1 -UsePSResourceGet -WithYAML
-& '.\lab\Azure\04 Setup Project Settings Key Vault.ps1'
+& '.\lab\Azure\04 Setup Project Settings KDBX.ps1'
 & '.\lab\Azure\05 Import GitHub Repository.ps1'
 ```
 
@@ -290,52 +282,13 @@ The terminal shows phase summaries, environment milestones, authentication instr
 
 Secure input prompts remain interactive in both the bootstrap and its child PowerShell processes. Prompt responses are not captured in the detailed log; device-login codes in recognized sign-in instructions are omitted from it. Warnings about unapproved module verbs and obsolete TFS support are retained only in the detailed log. Other warnings remain visible. Failed scripts retain their terminating error and do not mark the phase complete.
 
-Environment-specific operations print `[Environment: Dev]`-style context headers with the current operation and tenant domain. Once discovered, tenant ID, subscription ID, and Key Vault name are included. Headers identify environment switches during credential access, application registration, connection tests, VM provisioning, agent setup, and worker lifecycle operations. Initial configuration validation also lists each environment's tenant and enabled workloads. These messages never print PATs, passwords, application secrets, or certificate material.
+Environment-specific operations print `[Environment: Dev]`-style context headers with the current operation and tenant domain. Once discovered, tenant ID and subscription ID are included. Headers identify environment switches during credential access, application registration, connection tests, VM provisioning, agent setup, and worker lifecycle operations. Initial configuration validation also lists each environment's tenant and enabled workloads. These messages never print PATs, passwords, application secrets, or certificate material.
 
 Interactive Azure lab tenant sign-in uses device code (`Connect-AzAccount -UseDeviceAuthentication`). Open the URL displayed in the terminal, enter the displayed code, and sign in to the requested tenant; the PowerShell process does not launch an authentication browser window. Fresh sign-ins, expired-session reauthentication, Azure MFA claims challenges, and the Azure Policy audit's interactive sign-in use this flow. Device code does not bypass MFA, consent, or Conditional Access: if the tenant blocks it, authentication fails explicitly without falling back to browser/WAM login.
 
 Sign-in is reused per tenant. Before authenticating, the helper disables WAM for the current process, so preparation does not switch authentication modes after the first sign-in. The lab saves named `M365DscWorkshop-<tenant>` user contexts through Az.Accounts' standard current-user context/token cache, so isolated PowerShell processes can reuse the same authenticated session and selected subscription. It validates the cached token and tenant domain before reuse, and does not reuse service-principal contexts for interactive administrator work. Graph and delegated Exchange Online connections use tokens from that Azure session rather than starting separate credential prompts. Certificate, application-secret, and managed-identity authentication remain noninteractive and unchanged. Lab service disconnects retain the Azure sign-in; calling `Disconnect-M365Dsc` without `-KeepAzureContext` still explicitly signs out. No administrator password or custom token file is created. An explicitly reported interactive-authentication requirement triggers a fresh device-code sign-in, while unrelated token/network failures stop the operation.
 
-Updates to the lab's named Azure contexts do not require overwrite confirmation. The `-EnvironmentName` array filter remains separate from each scalar environment name used for app registration, logging, and Key Vault metadata loading.
-
-After granting operator access to a credential Key Vault, both project-credential setup and tenant app registration verify secret-list access before proceeding. Azure RBAC changes are not immediately visible to the Key Vault data plane. The readiness check retries authorization failures every ten seconds for up to 61 probes (ten minutes of waits), showing the environment and vault on each retry. Other HTTP failures and explicit firewall/private-connection denials stop immediately. If access still fails, the error preserves Azure's original details and points to the role assignment, deny assignments, and network access for investigation; no additional roles or credentials are granted automatically.
-
-If Azure reports `Public network access is disabled`, waiting or signing in again will not fix it. For this bootstrap, select KDBX explicitly and use its independent deployment workflow. Existing private-vault workflows still require approved private routing/DNS administered separately, as described below. The bootstrap does not enable public access, weaken firewall rules, or bypass policy; Azure's trusted-services option does not automatically admit a local PowerShell session.
-
-### Legacy private endpoint workflow (not selected by the bootstrap)
-
-The helpers below remain available for separately administered legacy setups with `KeyVaultPublicOnly: false` and no `M365DSC_KEYVAULT_PUBLIC_ONLY` process flag. The interactive bootstrap deliberately selects public-only Key Vault or KDBX instead. The following network operations are not performed when either bootstrap option is selected.
-
-The bootstrap can discover networking during the environment's Azure sign-in; no Azure login is needed in the editor session. For a vault with public access disabled, it first reads a previously verified `M365DscPrivateEndpointSubnetId` vault tag, then queries the vault's existing private endpoints for their subnet IDs. If neither exists, it enumerates the active subscription's existing VNet subnets, excluding delegated subnets and reserved gateway/firewall/Bastion/Route Server subnets. It selects a subnet only when exactly one candidate exists. Multiple candidates are listed and require an explicit choice. If no candidate exists, it creates a dedicated `<vault-name>-vnet` in the credentials resource group, with a `private-endpoints` subnet and disabled private-endpoint network policies, then provisions the endpoint/DNS path. A unique or newly created subnet does not guarantee routing: local DNS and TCP connectivity must still pass.
-
-After successful local connectivity validation, the subnet ID is remembered in a vault tag for future runs and credential hydration. Tenant-specific IDs are not written into Git or copied between checkouts. Existing endpoints are reused without changing their private-link connections; their DNS zone groups and links are discovered, missing VNet links are added to the existing zone, and a missing zone group is provisioned. Existing conflicting DNS zones or unapproved connections still require administrator action. Agent setup uses discovered networking too.
-
-Automatic network creation selects the first non-overlapping `/24` starting at `10.41.0.0/24` (up to `10.255.255.0/24`) and places a `/27` endpoint subnet inside it. This avoids existing IPv4 VNet ranges in the active subscription and the worker template's `10.40.0.0/16`; it does **not** check on-premises or other subscriptions' address spaces. The chosen range and network are printed before deployment. Existing VNets are not resized or replaced. Use an explicit, administrator-approved subnet when connecting networks that might overlap; VPN, peering, DNS forwarding, and deployment/endpoint costs remain your responsibility.
-
-An explicit setting takes precedence over discovery. For multiple candidates or a different desired network, configure the existing, reachable endpoint subnet in the development checkout's **local** `source/Global/ProjectSettings.yml` (bootstrap copies local configuration to the pipeline checkout; do not publish subscription-specific settings):
-
-```yaml
-KeyVaultNetworking:
-  Stage:
-    PrivateEndpointSubnetId: /subscriptions/<subscription>/resourceGroups/<network-rg>/providers/Microsoft.Network/virtualNetworks/<vnet>/subnets/<endpoint-subnet>
-    # Optional connected VNets that use Azure-provided DNS:
-    DnsVirtualNetworkIds:
-      - /subscriptions/<subscription>/resourceGroups/<network-rg>/providers/Microsoft.Network/virtualNetworks/<provisioning-vnet>
-```
-
-Use real resource IDs, repeat the entry for each environment that needs private connectivity, and leave public-only environments absent to preserve their existing behavior. The subnet and linked VNets must already exist in that environment's subscription. Reserve enough free subnet addresses for the endpoint and ensure subnet delegations/NSGs/route policies allow private endpoints and HTTPS. The endpoint is deployed in the subnet's region, which may differ from the vault's region.
-
-On vault creation **or reuse**, the bootstrap registers `Microsoft.Network` if needed, deploys a stable per-subnet private endpoint for the vault's `vault` service, checks connection approval, and provisions `privatelink.vaultcore.azure.net`, VNet links, and a private DNS zone group (Azure maintains the A record). The deployment is incremental and never deletes existing network resources. It also repairs configured project-credential connectivity before reading the PAT on resume. The operator needs deployment permissions in the vault resource group, subnet join permissions, VNet/DNS link permissions, and permission to approve the vault's private endpoint connection. Pending/rejected connections and policy failures stop explicitly.
-
-Provisioning verifies that the **actual vault hostname** resolves to an allocated endpoint IP from the local machine and that TCP 443 is reachable before accessing secrets. Creating a DNS link does not create routes: an on-premises machine still needs an approved VPN/ExpressRoute connection and conditional DNS forwarding for `privatelink.vaultcore.azure.net` through an Azure DNS Private Resolver or suitable DNS forwarder. Additional DNS-linked VNets must be routed to the endpoint subnet. No VPN, peering, hosts-file overrides, firewall exceptions, or DNS forwarding servers are created automatically. Only the documented dedicated VNet/subnet address range is selected when no existing subnet is available.
-
-Worker creation/adoption and agent setup also provision an endpoint in an otherwise isolated agent VM VNet, with a separate private DNS zone in the agent resource group. This prevents an isolated worker from resolving an unreachable provisioning-endpoint IP. Workers already in the configured or explicitly DNS-linked VNet reuse its endpoint/DNS path; those VNets must have routing in place. Workers with multiple NICs/subnets require an explicit topology and are rejected rather than guessed. DNS zones remain associated with their VNet, so do not link two zones of the same name to one VNet.
-
-New worker subnets explicitly disable private-endpoint network policies so their deny-inbound worker NSG does not block the vault endpoint. Existing/customer subnets and their security policies are not modified automatically; ensure their policies allow the endpoint traffic before adoption.
-
-Remembering the subnet requires permission to update the vault's tags (`Microsoft.Resources/tags/write`). Network discovery requires read access to the vault's private connections, endpoints, and subscription VNets.
-
-The ARM template runs using the already pinned `Az.Accounts` and `Az.Resources` dependencies. No `Az.Network`, `Az.PrivateDns`, Bicep CLI, or new module versions are required during the early credential bootstrap. Existing module restore installs these prerequisites normally. Private endpoints have Azure costs; resource cleanup remains an explicit administrator action.
+Updates to the lab's named Azure contexts do not require overwrite confirmation. The `-EnvironmentName` array filter remains separate from each scalar environment name used for app registration, logging, and KDBX metadata loading.
 
 Preparation errors are terminating: the bootstrapper will not mark the machine-preparation phase complete or continue to dependency restoration if the preparation script detects a loaded Az.Accounts assembly or another failure.
 
@@ -375,12 +328,12 @@ When resuming from a checkpoint created before repository separation, local prep
 
 Before running it:
 
-- Review the non-secret settings in `ProjectSettings.yml`, including `OrganizationName`, `ProjectName`, `RepositoryName`, `GitHubRepositoryUrl`, `LocalPath`, and `CredentialVaultEnvironment`. Set `CredentialVaultEnvironment` to an environment from `Azure.yml`; that environment's Key Vault holds the project PAT and build-agent password. Keep the PAT and password placeholders as-is. Update the agent pool and VM sizing settings as needed.
-- Configure the tenant domain and service flags for each environment in `Azure.yml`. Tenant/subscription IDs and application credentials are discovered during sign-in and stored in Key Vault.
+- Review the non-secret settings in `ProjectSettings.yml`, including `OrganizationName`, `ProjectName`, `RepositoryName`, `GitHubRepositoryUrl`, `LocalPath`, and `SecretStorePath`. Omit the PAT and password fields from public YAML; credentials are loaded in memory from KDBX. Update the agent pool and VM sizing settings as needed.
+- Configure the tenant domain and service flags for each environment in `Azure.yml`. Tenant/subscription IDs and application credentials are discovered during sign-in and stored in KDBX.
 - Publish pipeline changes to the GitHub branch you intend to select; provisioning changes can run directly from development. The initial GitHub-to-Azure-DevOps import is a snapshot; subsequent runs reuse the project/repository and integrate the selected branch into the pipeline checkout, then push the result to Azure DevOps without force. Updates fast-forward when possible; otherwise a merge preserves local commits on that branch, including pipeline customizations committed by project setup. GitHub itself is not modified. The import script can also be run separately to synchronize without provisioning. This is provisioning-time synchronization, not a background webhook: a GitHub push does not update Azure DevOps until the script runs. Only the selected branch is synchronized on subsequent runs; other branches and tags are not mirrored or deleted.
 - Keep tenant and project-specific settings in the development checkout. Import synchronization preserves pipeline-side configuration bytes during Git updates; bootstrap then refreshes those YAML copies from development. Synchronization refuses staged changes, other tracked local edits, and non-fast-forward Azure DevOps pushes. Commit or stash conflicting pipeline-checkout edits before retrying; do not force-push over Azure DevOps changes. If GitHub updates conflict with local commits, the merge is aborted, local commits and configuration are retained, and Azure DevOps is unchanged. Resolve those conflicts manually in the configured `LocalPath` checkout before retrying. A rejected push leaves successfully integrated commits local for retry. Untracked files are retained, and Git stops if an update would overwrite them. The pipeline checkout switches to the selected GitHub branch without discarding the previous branch's commits. The project PAT needs Azure DevOps Code read/write permission and permission to contribute to the selected branch; branch policies can reject direct synchronization pushes.
 
-The project PAT and build-agent password are stored in Azure Key Vault, not protected or written back to `ProjectSettings.yml`. Run elevated PowerShell 7 from the updated workshop checkout; repository synchronization uses the PAT from Key Vault:
+The project PAT and build-agent password are stored in KDBX, not written back to `ProjectSettings.yml`. Run elevated PowerShell 7 from the updated workshop checkout; repository synchronization uses the PAT from KDBX:
 
 ```powershell
 & '.\lab\Start Azure Lab.ps1'
@@ -390,11 +343,11 @@ Tenant administrator sign-in and consent remain interactive during app registrat
 
 To start or stop existing workers, run `lab/Azure/88 Start Workers.ps1` or `lab/Azure/89 Stop Workers.ps1` from PowerShell 7 in the development checkout (optionally with `-EnvironmentName Test`). Both scripts automatically run in a new profile-free child process and return to your existing terminal when finished; no manual terminal restart is needed before or after a run. Loaded modules and session variables in your terminal are left unchanged. The child retains interactive secret-store and sign-in prompts, so you may need to unlock KDBX or sign in again; in-memory authentication is not transferred. Each child prioritizes the restored repository modules and imports the pinned Azure dependencies before configuration, secret-store unlock, or sign-in. A dependency-loading failure stops the script with the underlying error; it does not mean the worker VM is missing.
 
-The PAT is validated for the configured Azure DevOps organization and stored in Key Vault; Git authentication is scoped to the required clone/push operations, and credentials are not embedded in clone URLs. The build-agent password is retrieved from Key Vault only when needed. Tenant IDs, subscriptions, application credentials, the PAT, and the worker password are not written to the public YAML manifests.
+The PAT is validated for the configured Azure DevOps organization and stored in KDBX; Git authentication is scoped to the required clone/push operations, and credentials are not embedded in clone URLs. The build-agent password is retrieved from KDBX only when needed. Tenant IDs, subscriptions, application credentials, the PAT, and the worker password are not written to the public YAML manifests.
 
-## Manual Key Vault setup
+## Run the automated stages individually
 
-The following steps describe the retained Key Vault path. For KDBX, initialize/unlock its operator database first and follow [the separate backend instructions](SecretStorage.md#kdbx-mode); common Azure scripts then route to the selected backend. Native pipeline publishing is required after project setup for KDBX.
+Initialize/unlock the operator database first and follow [the KDBX instructions](SecretStorage.md#kdbx-mode). Native pipeline publishing is required after project setup. For the separate, genuinely manual Key Vault process, see the unchanged [App setup walkthrough](temp/GettingStarted%20App.md).
 
 The following steps remain available when you prefer to run each stage yourself.
 
@@ -443,11 +396,11 @@ After the build succeeds, open a fresh PowerShell session at the repository root
 
 Edit [Azure.yml](../source/Global/Azure.yml). For each environment you intend to use, set `AzTenantName` and the service flags. During setup, sign in to the tenant and select the subscription to associate with that environment. Start with one environment, such as `Dev`, and remove unused environments and their corresponding folders under `source/BuildAgents`.
 
-The bootstrap stores tenant and subscription IDs, application IDs, secrets, and certificate material in Key Vault. Do not add these values to the tracked manifest. See [the tenant configuration section](GettingStarted.md#14-set-your-azure-tenant-details) for the manifest shape and service-flag notes.
+The bootstrap stores tenant and subscription IDs, application IDs, secrets, and certificate material in KDBX. Do not add these values to the tracked manifest. See [the tenant configuration section](GettingStarted.md#14-set-your-azure-tenant-details) for the manifest shape and service-flag notes.
 
 ### 5. Set up application registrations and test access
 
-Create the required applications and the environment credential Key Vault using the Azure-specific script:
+Create the required applications and save their credentials in KDBX using the Azure-specific script:
 
 ```powershell
 & '.\lab\Azure\10 Setup App Registrations.ps1'
@@ -463,10 +416,10 @@ For credential rotation, cleanup behavior, and tenant-service requirements, see 
 
 ### 6. Configure the Azure DevOps project
 
-Run the project credential bootstrap first if you have not already stored the PAT and build-agent password in Key Vault. It opens the configured Azure DevOps organization to create a PAT and validates it before storage:
+Run the project credential bootstrap first if you have not already stored the PAT and build-agent password in KDBX. It opens the configured Azure DevOps organization to create a PAT and validates it before storage:
 
 ```powershell
-& '.\lab\Azure\04 Setup Project Settings Key Vault.ps1'
+& '.\lab\Azure\04 Setup Project Settings KDBX.ps1'
 ```
 
 Then configure the Azure DevOps project:
@@ -501,13 +454,13 @@ Review the agent settings in [ProjectSettings.yml](../source/Global/ProjectSetti
 & '.\lab\Azure\30 Create Agent VMs.ps1'
 ```
 
-It creates one VM per configured environment, using the editable [Bicep template](../lab/templates/buildAgent.bicep). The script assigns a user-assigned managed identity and creates the supporting Azure resources. It adopts an existing VM with the expected name instead of creating a duplicate. The default configuration uses a NAT Gateway and public IP for outbound access; these incur recurring charges. The build-agent password is retrieved from Key Vault and is not written to `ProjectSettings.yml`.
+It creates one VM per configured environment, using the editable [Bicep template](../lab/templates/buildAgent.bicep). The script assigns a user-assigned managed identity and creates the supporting Azure resources. It adopts an existing VM with the expected name instead of creating a duplicate. The default configuration uses a NAT Gateway and public IP for outbound access; these incur recurring charges. The build-agent password is retrieved from KDBX and is not written to `ProjectSettings.yml`.
 
 ### 8. Configure and verify the agents
 
 Use Azure VM Run Command to install and configure the Azure DevOps agent on each VM:
 
-Agent setup validates the environment's active tenant/subscription and reads the assigned identity through `Az.Resources`, avoiding the same AutoRest cross-tenant authentication path as VM provisioning. Resource-list discovery uses the cmdlet's default listing API; after verifying the identity resource ID, a separate resource-ID read uses the managed-identity API to retrieve expanded client/principal properties. Key Vault role assignment and worker `AZURE_CLIENT_ID` configuration use those verified values.
+Agent setup validates the environment's active tenant/subscription and reads the assigned identity through `Az.Resources`, avoiding the same AutoRest cross-tenant authentication path as VM provisioning. Resource-list discovery uses the cmdlet's default listing API; after verifying the identity resource ID, a separate resource-ID read uses the managed-identity API to retrieve expanded client/principal properties. Worker `AZURE_CLIENT_ID` configuration uses those verified values; no vault roles are assigned.
 
 Worker Run Command creation, polling, and cleanup use `Invoke-AzRestMethod` rather than the generated Run Command cmdlets. Every request checks the VM resource ID against the active subscription and uses the VM's full ARM path. Credential values remain protected parameters; asynchronous execution, bounded polling, failure reporting, and cleanup are preserved. `-Restart` only resets provisioning checkpoints; it does not fix cross-tenant token errors and unnecessarily repeats successful phases.
 

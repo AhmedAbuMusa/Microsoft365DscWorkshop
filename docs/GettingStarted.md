@@ -112,7 +112,7 @@ After the build finishes, verify that it created artifacts, such as MOF files in
 
 ## 1.4. Set your Azure Tenant Details
 
-This solution can configure multiple Azure tenants. The tracked [Azure.yml](../source/Global/Azure.yml) is a public-safe manifest: it contains tenant domains, environment names, and service flags only. Tenant IDs, subscription IDs, application IDs, secrets, and certificate material are stored in the environment's Azure Key Vault.
+This solution can configure multiple Azure tenants. The tracked [Azure.yml](../source/Global/Azure.yml) is a public-safe manifest: it contains tenant domains, environment names, service flags, and identity names only. Tenant IDs, subscription IDs, application IDs, secrets, and certificate material are stored in the operator KDBX database.
 
 One Azure DevOps project can be used for multiple tenants. For this setup, each tenant needs its own Azure subscription to host that tenant's agent VM; the VM must be created in a subscription associated with the tenant it will manage.
 
@@ -156,27 +156,27 @@ After [00 Prep.ps1](../lab/AutomatedLab/00%20Prep.ps1) and [build.ps1](../build.
 
 ### 1.4.2. `10 Setup App Registrations.ps1`
 
-Run [10 Setup App Registrations.ps1](../lab/AutomatedLab/10%20Setup%20App%20Registrations.ps1). It signs in interactively to each tenant, prompts you to select an enabled subscription when needed, creates or reuses the required applications, and creates or reuses a persistent Key Vault for each environment. Tenant and subscription IDs, application IDs, client secrets, certificate thumbprints, and PFX data are written to Key Vault, not to `Azure.yml`.
+Initialize or unlock KDBX with [04 Setup Project Settings KDBX.ps1](../lab/Azure/04%20Setup%20Project%20Settings%20KDBX.ps1), then run [10 Setup App Registrations.ps1](../lab/AutomatedLab/10%20Setup%20App%20Registrations.ps1). It signs in interactively to each tenant, prompts you to select an enabled subscription when needed, and creates or reuses the required applications. Tenant and subscription IDs, application IDs, client secrets, certificate thumbprints, and PFX data are written to KDBX, not to `Azure.yml`. No vault is provisioned or accessed.
 
 ```powershell
 & '.\lab\AutomatedLab\10 Setup App Registrations.ps1'
 ```
 
-Existing credentials in Key Vault are reused. Missing credentials are created and stored there; rerunning the setup does not rotate them unless you explicitly pass `-RotateCredentials`. The signed-in operator receives Key Vault Secrets Officer access. The build-agent managed identity is granted Key Vault Secrets User access during agent setup.
+Existing credentials in KDBX are reused. Missing credentials are created and stored there; rerunning setup does not rotate them unless you explicitly pass `-RotateCredentials`. Worker credentials are delivered through protected VM parameters or authorized Azure DevOps secret variables and Secure Files, never the operator database.
 
-By default, the script reuses existing credentials and stores missing ones. Use `-RotateCredentials` only when you intend to add replacement credentials and update the Key Vault values:
+By default, the script reuses existing credentials and stores missing ones. Use `-RotateCredentials` only when you intend to add replacement credentials and update the KDBX values:
 
 ```powershell
 & '.\lab\AutomatedLab\10 Setup App Registrations.ps1' -RotateCredentials
 ```
 
-Previous client-secret credentials and Key Vault secret versions are retained. After verifying the replacements, revoke old app secrets and remove obsolete Key Vault secret versions as appropriate.
+Previous application credentials are retained. After verifying replacements, revoke old app secrets as appropriate and preserve encrypted recovery backups.
 
 - The `M365DscSetupApplication` app performs the initial environment setup. Although an Entra ID user could be used instead, authentication requirements may prevent the process from being automated.
 - The `M365DscLcmApplication` app is used by the Azure DevOps build agent(s) to put your tenant into the desired state. A service principal is also created in Exchange Online for each app.
 - The `M365DscExportApplication` app is used by the export pipeline. For details, see the [export guide](../export/readme.md).
 
-The credential resource groups and Key Vaults are intentionally separate from the VM resource groups and remain after worker cleanup.
+The operator KDBX database remains after worker cleanup.
 
 > :information_source: To remove the app registrations if you no longer want to use the project, run [98 Cleanup App Registrations.ps1](../lab/AutomatedLab/98%20Cleanup%20App%20Registrations.ps1) from the repository root:
 >
@@ -184,19 +184,19 @@ The credential resource groups and Key Vaults are intentionally separate from th
 > & '.\lab\AutomatedLab\98 Cleanup App Registrations.ps1'
 > ```
 
-The cleanup script removes the app registrations but intentionally leaves the credential resource groups and Key Vaults. Delete those resource groups manually only when the environment is permanently decommissioned.
+The cleanup script removes the app registrations but leaves the operator database and any separately administered vaults untouched.
 
 Before doing any Exchange Online prep work, the script reads the `HasExchangeOnline` setting of the environment from the [Azure.yml](../source/Global/Azure.yml) file. Set it to `false` for a tenant without an Exchange Online license: such a tenant cannot create the Exchange service principals and cannot be added to the Exchange role groups, so these steps are skipped. The same setting removes the Exchange layers from the Datum hierarchy, so no `cEXO*` configuration is compiled and no Exchange component is exported for that tenant. If the setting claims Exchange Online but the tenant is not licensed for it, the script stops with an explicit error.
 
 The `HasSharePointOnline` setting works similarly. Set it to `false` for a tenant that should not use SharePoint Online. This removes the SharePoint layers from the Datum hierarchy, so no `cSPO*` configuration is compiled or exported. If SharePoint Online is enabled but not provisioned, its admin URL (`https://<TenantName>-admin.sharepoint.com`) may not exist, and `cSPO*` resources can fail during enactment with `The current connection holds no SharePoint context`.
 
-The setup app secret and the LCM/export certificate private keys are only retrieved from Key Vault when a task needs them. Never copy `Azure.private.yml` into a public commit; it is an ignored local preservation file and is not part of the bootstrap flow. The repository has exposed tenant-specific values in its Git history before this change, so rotate any credential that may have been committed and consider coordinated history cleanup.
+The setup app secret and the LCM/export certificate private keys are only retrieved from KDBX when an operator task needs them. Workers use Azure DevOps delivery or installed certificates. Never copy `Azure.private.yml` into a public commit; it is an ignored local preservation file and is not part of the bootstrap flow. Rotate any credential that may have been committed and consider coordinated history cleanup.
 
 ---
 
 ### 1.4.3. `11 Test Connection.ps1`
 
-The previous step created the applications and credential vaults. This script loads the setup-app credential from Key Vault after interactive sign-in, then tests the configured tenant connections.
+The previous step created the applications and saved their credentials in KDBX. This script loads the setup-app credential from KDBX, then tests the configured tenant connections.
 
 Run [11 Test Connection.ps1](../lab/AutomatedLab/11%20Test%20Connection.ps1):
 
@@ -213,16 +213,16 @@ The last line of its output should be `Connection test completed`.
 
 This script configures the Azure DevOps project using the non-secret settings in [ProjectSettings.yml](../source/Global/ProjectSettings.yml).
 
-Before configuring the project, run [04 Setup Project Settings Key Vault.ps1](../lab/Azure/04%20Setup%20Project%20Settings%20Key%20Vault.ps1). It opens the PAT management page for the configured Azure DevOps organization, securely prompts for a PAT, validates it against that organization, and stores it in the Key Vault selected by `CredentialVaultEnvironment`. The build-agent password is also stored there. Neither value is written to `ProjectSettings.yml`.
+Before configuring the project, run [04 Setup Project Settings KDBX.ps1](../lab/Azure/04%20Setup%20Project%20Settings%20KDBX.ps1). It opens the PAT management page for the configured Azure DevOps organization, securely prompts for a PAT, validates it against that organization, and stores it in KDBX. The build-agent password is also stored there. Neither value is written to `ProjectSettings.yml`.
 
 ```powershell
-& '.\lab\Azure\04 Setup Project Settings Key Vault.ps1'
+& '.\lab\Azure\04 Setup Project Settings KDBX.ps1'
 & '.\lab\AutomatedLab\20 Configure AzDo Project.ps1'
 ```
 
 The script:
 
-- Reads the PAT from Azure Key Vault and configures the Azure DevOps organization.
+- Reads the PAT from KDBX and configures the Azure DevOps organization.
 - Creates the configured agent pool (named `DSC` by default).
 - Disables non-required project features.
 - Creates Azure DevOps environments based on [Azure.yml](../source/Global/Azure.yml).
@@ -285,7 +285,7 @@ The script [31 Agent Setup.ps1](../lab/Azure/31%20Agent%20Setup.ps1) uses Azure 
 - Azure DevOps Build Agent
 - The latest PowerShellGet module and NuGet package provider
 
-The script grants the VM's user-assigned managed identity read-only access to the environment Key Vault. The VM retrieves and imports the LCM and export certificates directly from Key Vault; PFX data and passwords are not sent as Run Command parameters.
+The operator retrieves the required certificates from KDBX and delivers them through protected VM Run Command parameters. The VM never opens KDBX, and no Key Vault access is configured.
 
 Run the script:
 
@@ -293,7 +293,7 @@ Run the script:
 & '.\lab\Azure\31 Agent Setup.ps1'
 ```
 
-The script then connects each agent to the specified Azure DevOps organization and adds it to the configured agent pool. It reads certificate thumbprints and private-key material from Key Vault and grants the agent's managed identity Key Vault Secrets User access.
+The script then connects each agent to the specified Azure DevOps organization and adds it to the configured agent pool. Certificate thumbprints and private-key material come from the operator KDBX database.
 
 The script verifies the certificates are installed on the agents and never writes their thumbprints to `Azure.yml`.
 

@@ -29,36 +29,27 @@ function Get-M365DscAzureLabOperation
         @{
             Id = 'prep'; Category = 'Setup'; Script = 'lab\Azure\00 Prep.ps1'
             MenuGroup = 'Provisioning and validation'; MenuLabel = 'Prepare local machine'
-            FollowUp = 'Initial setup: (credentials OR kdbx-credentials) -> import -> apps -> connections -> devops -> yaml -> create -> agents; or use bootstrap.'
+            FollowUp = 'Initial setup: kdbx-credentials -> import -> apps -> connections -> devops -> yaml -> create -> agents; or use bootstrap.'
             DependsOn = @(); DependsOnAny = @()
             PrerequisiteNotes = 'None; use elevation. Standalone steps also need restored workshop dependencies.'
             Description = 'Prepare the local machine and project settings. Requires elevation.'
             Impact = 'Installs modules for all users, configures remoting, Git, and Azure defaults.'
         }
         @{
-            Id = 'credentials'; Category = 'Setup'; Script = 'lab\Azure\04 Setup Project Settings Key Vault.ps1'
-            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Configure Key Vault credentials'
-            FollowUp = 'Initial setup: import -> apps -> connections -> devops -> yaml -> create -> agents. For an existing lab, revisit only consumers affected by credential changes.'
-            DependsOn = @('prep'); DependsOnAny = @()
-            PrerequisiteNotes = 'KeyVault backend only; alternative to kdbx-credentials.'
-            Description = 'Configure project credential storage in Key Vault (KeyVault backend only).'
-            Impact = 'Creates or reuses the project vault, assigns access, and stores securely entered credentials.'
-        }
-        @{
             Id = 'kdbx-credentials'; Category = 'Setup'; Script = 'lab\Azure\04 Setup Project Settings KDBX.ps1'
             MenuGroup = 'Provisioning and validation'; MenuLabel = 'Initialize / unlock KDBX'
             FollowUp = 'Unlock only: none. Initial setup: import -> apps -> connections -> devops -> publish pipeline secrets (see guide) -> yaml -> create -> agents.'
             DependsOn = @('prep'); DependsOnAny = @()
-            PrerequisiteNotes = 'Kdbx backend only; alternative to credentials. Select the backend through bootstrap.'
-            Description = 'Initialize or unlock KDBX project credential storage (no Key Vault access).'
+            PrerequisiteNotes = 'KDBX is the only supported operator secret store.'
+            Description = 'Initialize or unlock KDBX project credential storage.'
             Impact = 'Creates or unlocks the operator database, saves project credentials and its path, and migrates legacy tenant identifiers into encrypted storage. Does not switch the selected secret backend.'
         }
         @{
             Id = 'import'; Category = 'Setup'; Script = 'lab\Azure\05 Import GitHub Repository.ps1'
             MenuGroup = 'Provisioning and validation'; MenuLabel = 'Import / sync pipeline repository'
             FollowUp = 'Initial setup: apps -> connections -> devops -> yaml -> create -> agents. After a branch/content change: devops -> yaml; Kdbx secrets must be published before yaml.'
-            DependsOn = @('prep'); DependsOnAny = @('credentials', 'kdbx-credentials')
-            PrerequisiteNotes = 'Use the credential operation for the selected backend.'
+            DependsOn = @('prep', 'kdbx-credentials'); DependsOnAny = @()
+            PrerequisiteNotes = 'Initialize or unlock the operator KDBX database first.'
             Description = 'Import or synchronize GitHub content into Azure DevOps and its local pipeline checkout.'
             Impact = 'Creates or updates the Azure DevOps project, repository, branch, and pipeline checkout.'
         }
@@ -66,9 +57,9 @@ function Get-M365DscAzureLabOperation
             Id = 'apps'; Category = 'Setup'; Script = 'lab\Azure\10 Setup App Registrations.ps1'
             MenuGroup = 'Provisioning and validation'; MenuLabel = 'Set up tenant applications'
             FollowUp = 'connections -> devops -> yaml; then create -> agents if workers are missing, or agents if certificates changed. Kdbx: publish pipeline secrets before yaml.'
-            DependsOn = @('prep'); DependsOnAny = @('credentials', 'kdbx-credentials')
-            PrerequisiteNotes = 'Use the credential operation for the selected backend.'
-            Description = 'Create or reuse tenant app registrations using the configured secret backend.'
+            DependsOn = @('prep', 'kdbx-credentials'); DependsOnAny = @()
+            PrerequisiteNotes = 'Initialize or unlock the operator KDBX database first.'
+            Description = 'Create or reuse tenant app registrations using KDBX credential storage.'
             Impact = 'Registers applications, grants permissions, and stores credentials. Does not request credential rotation.'
         }
         @{
@@ -102,7 +93,7 @@ function Get-M365DscAzureLabOperation
             Id = 'create'; Category = 'Workers'; Script = 'lab\Azure\30 Create Agent VMs.ps1'
             MenuGroup = 'Workers'; MenuLabel = 'Create worker VMs'
             FollowUp = 'agents is required for new/recreated workers; run devops -> yaml first if not configured. VM creation alone does not make workers pipeline-ready.'
-            DependsOn = @('apps'); DependsOnAny = @('credentials', 'kdbx-credentials')
+            DependsOn = @('apps', 'kdbx-credentials'); DependsOnAny = @()
             PrerequisiteNotes = 'Bicep must be installed; bootstrap installs it when needed.'
             Description = 'Create or reuse Azure worker VMs.'
             Impact = 'Creates Azure compute and networking resources. Azure charges apply.'
@@ -309,7 +300,7 @@ function Show-M365DscAzureLabOperationDetail
     Write-M365DscAzureLabDetail -Label Purpose -Text $Operation.Description
     $dependencies = @(
         if ($Operation.DependsOn.Count) { $Operation.DependsOn -join ' + ' }
-        if ($Operation.DependsOnAny.Count) { '(' + ($Operation.DependsOnAny -join ' OR ') + '; selected backend)' }
+        if ($Operation.DependsOnAny.Count) { '(' + ($Operation.DependsOnAny -join ' OR ') + ')' }
     )
     $dependencyText = if ($dependencies.Count) { $dependencies -join ' + ' } else { 'none' }
     Write-M365DscAzureLabDetail -Label 'Depends on' -Text "$dependencyText. $($Operation.PrerequisiteNotes)" -ForegroundColor DarkGray
@@ -337,13 +328,13 @@ function Show-M365DscAzureLabMenuHelp
             @{ Color = 'Yellow'; Text = 'Blocked / Cancelled / Interrupted - review details' }
             @{ Color = 'Red'; Text = 'Failed, or a destructive cleanup operation' }
             @{ Color = 'Magenta'; Text = 'Running - recorded bootstrap process is active' }
-            @{ Color = 'DarkGray'; Text = 'Unknown / Not applicable - unavailable or other backend' }
+            @{ Color = 'DarkGray'; Text = 'Unknown / Not applicable - unavailable evidence' }
         ))
     {
         Write-Host ("    {0}: {1}" -f $entry.Color, $entry.Text) -ForegroundColor $entry.Color
     }
     Write-Host "`n  Complete is not live health; Ready does not check runtime conditions."
-    Write-Host '  Depends on: + means all; OR means the selected backend. Prerequisites'
+    Write-Host '  Depends on: + means all; OR means any listed alternative. Prerequisites'
     Write-Host '  have their own dependencies. Follow-ups are guidance, not automatic runs.'
     Write-Host '  Standalone actions do not set full-bootstrap completion markers.'
     Write-Host ''

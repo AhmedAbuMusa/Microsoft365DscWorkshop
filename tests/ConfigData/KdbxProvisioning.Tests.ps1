@@ -96,6 +96,97 @@ Describe 'Isolated KDBX application registration' {
     }
 }
 
+Describe 'Provisioning KDBX credential and metadata hydration' {
+    BeforeAll {
+        $preflights = @{}
+        foreach ($lab in 'Azure', 'AutomatedLab') {
+            $ast = Read-ProvisioningAst "$PSScriptRoot\..\..\lab\$lab\30 Create Agent VMs.ps1"
+            $start = $ast.EndBlock.Statements | Where-Object {
+                $_ -is [Management.Automation.Language.AssignmentStatementAst] -and
+                $_.Left.Extent.Text -eq '$datum' -and $_.Extent.Text -like '*New-DatumStructure*'
+            } | Select-Object -First 1
+            $end = $ast.EndBlock.Statements | Where-Object {
+                $_ -is [Management.Automation.Language.ForEachStatementAst]
+            } | Select-Object -First 1
+            $preflights[$lab] = [scriptblock]::Create(
+                $ast.Extent.Text.Substring($start.Extent.StartOffset, $end.Extent.EndOffset - $start.Extent.StartOffset))
+        }
+        function New-DatumStructure { [CmdletBinding()]param($DefinitionFile) }
+        function Get-M365DscProjectConfiguration { param($Datum) $Datum }
+        function Get-M365DscProjectSecrets { param($Datum, $CredentialType) }
+        function Update-M365DscEnvironmentMetadata {
+            param($Datum, $ProjectName, $EnvironmentName, [switch]$IncludeCredentials, $CredentialIdentityName)
+        }
+        function Write-M365DscEnvironmentContext { param($EnvironmentName, $TenantName, $TenantId, $SubscriptionId, $Operation) }
+        function Connect-M365Dsc {
+            [CmdletBinding()]param($TenantId, $TenantName, $SubscriptionId, $ServicePrincipalId, $CertificateThumbprint, $SkipExchangeOnline)
+        }
+        function Test-M365DscConnection { [CmdletBinding()]param($TenantId, $SubscriptionId, $SkipExchangeOnline) }
+    }
+    BeforeEach {
+        $EnvironmentName = @('Dev')
+        $BuildAgentPassword = $null
+        $publicDatum = @{ Global = @{
+            ProjectSettings = @{ ProjectName = 'synthetic'; BuildAgents = @{ UserName = 'yaml-worker' } }
+            Azure = @{ Environments = [ordered]@{
+                Dev = @{ AzTenantName = 'dev.example'; HasExchangeOnline = $false; Identities = @(@{ Name = 'M365DscSetupApplication' }) }
+                Test = @{ AzTenantName = 'test.example'; HasExchangeOnline = $true; Identities = @(@{ Name = 'M365DscSetupApplication' }) }
+            } }
+        } }
+        Mock Write-Host {}
+        Mock Write-M365DscEnvironmentContext {}
+        Mock New-DatumStructure { $publicDatum }
+        Mock Get-M365DscProjectSecrets {
+            $Datum.Global.ProjectSettings.BuildAgents.Password = 'encrypted-worker-password'
+            $Datum
+        }
+        Mock Update-M365DscEnvironmentMetadata {
+            foreach ($name in $EnvironmentName) {
+                $target = $Datum.Global.Azure.Environments[$name]
+                $target.AzTenantId = "tenant-$name"
+                $target.AzSubscriptionId = "subscription-$name"
+                $target.Identities = @(@{
+                    Name = 'M365DscSetupApplication'; ApplicationId = "app-$name"; CertificateThumbprint = "thumbprint-$name"
+                })
+            }
+            $Datum
+        }
+        Mock Connect-M365Dsc {}
+        Mock Test-M365DscConnection { $true }
+    }
+    It 'Hydrates only the selected <Lab> environment and worker password before connection' -TestCases @(
+        @{ Lab = 'Azure' }, @{ Lab = 'AutomatedLab' }
+    ) {
+        param($Lab)
+        & $preflights[$Lab]
+        Should -Invoke Get-M365DscProjectSecrets -Times 1 -Exactly -ParameterFilter { $CredentialType -eq 'build-agent-password' }
+        Should -Invoke Update-M365DscEnvironmentMetadata -Times 1 -Exactly -ParameterFilter {
+            @($EnvironmentName).Count -eq 1 -and @($EnvironmentName)[0] -eq 'Dev'
+        }
+        Should -Invoke Connect-M365Dsc -Times 1 -Exactly -ParameterFilter {
+            $TenantId -eq 'tenant-Dev' -and $SubscriptionId -eq 'subscription-Dev' -and $SkipExchangeOnline
+        }
+        if ($Lab -eq 'AutomatedLab') {
+            Should -Invoke Connect-M365Dsc -Times 1 -Exactly -ParameterFilter {
+                $ServicePrincipalId -eq 'app-Dev' -and $CertificateThumbprint -eq 'thumbprint-Dev'
+            }
+        }
+        $publicDatum.Global.ProjectSettings.BuildAgents.Password | Should -Be 'encrypted-worker-password'
+        $publicDatum.Global.ProjectSettings.BuildAgents.UserName | Should -Be 'yaml-worker'
+        $publicDatum.Global.Azure.Environments.Test.AzTenantId | Should -BeNullOrEmpty
+        $publicDatum.Global.Azure.Environments.Test.HasExchangeOnline | Should -BeTrue
+    }
+    It 'Stops <Lab> before Azure access if encrypted metadata cannot be hydrated' -TestCases @(
+        @{ Lab = 'Azure' }, @{ Lab = 'AutomatedLab' }
+    ) {
+        param($Lab)
+        Mock Update-M365DscEnvironmentMetadata { throw 'Synthetic encrypted metadata mismatch' }
+        { & $preflights[$Lab] } | Should -Throw '*encrypted metadata mismatch*'
+        Should -Invoke Connect-M365Dsc -Times 0
+        Should -Invoke Test-M365DscConnection -Times 0
+    }
+}
+
 Describe 'Subscription resource provider readiness' {
     BeforeAll {
         $ast = Read-ProvisioningAst "$PSScriptRoot\..\..\lab\Azure\AzHelpers.psm1"
@@ -332,10 +423,10 @@ Describe 'Worker VM provisioning backend isolation' {
         $ast = Read-ProvisioningAst "$PSScriptRoot\..\..\lab\Azure\30 Create Agent VMs.ps1"
         $loop = $ast.EndBlock.Statements | Where-Object {
             $_ -is [Management.Automation.Language.ForEachStatementAst] -and
-            $_.Extent.Text -like '*Initialize-M365DscAgentKeyVaultPrivateEndpoint*'
+            $_.Extent.Text -like '*Provisioning Azure agent VMs*'
         }
         $provision = [scriptblock]::Create($loop.Extent.Text)
-        function Write-M365DscEnvironmentContext { param($EnvironmentName, $TenantName, $TenantId, $SubscriptionId, $KeyVaultName, $Operation) }
+        function Write-M365DscEnvironmentContext { param($EnvironmentName, $TenantName, $TenantId, $SubscriptionId, $Operation) }
         function Connect-M365Dsc { [CmdletBinding()]param($TenantId, $TenantName, $SubscriptionId, $SkipExchangeOnline) }
         function Set-AzContext { [CmdletBinding()]param($TenantId, $SubscriptionId) }
         function Initialize-M365DscResourceProvider { [CmdletBinding()]param($SubscriptionId, $ProviderNamespace) }
@@ -346,7 +437,6 @@ Describe 'Worker VM provisioning backend isolation' {
         function Get-M365DscSecretBackend { param($Datum) $Datum.Global.ProjectSettings.SecretStorage }
         function Get-AzVM { [CmdletBinding()]param($ResourceGroupName, $Name, [switch]$Status) }
         function Start-AzVM { [CmdletBinding()]param($ResourceGroupName, $Name) }
-        function Initialize-M365DscAgentKeyVaultPrivateEndpoint { [CmdletBinding()]param($Datum, $EnvironmentName, $VM) }
         function Get-AzSnapshot { [CmdletBinding()]param($ResourceGroupName) }
         function New-AzSnapshotConfig { [CmdletBinding()]param($SourceResourceId, $Location, $CreateOption, $SkuName, $Tag) }
         function New-AzSnapshot { [CmdletBinding()]param($ResourceGroupName, $SnapshotName, $Snapshot) }
@@ -377,7 +467,6 @@ Describe 'Worker VM provisioning backend isolation' {
         Mock Get-M365DscAgentVm { $existingVm }
         Mock Get-AzVM { $existingVm }
         Mock Start-AzVM {}
-        Mock Initialize-M365DscAgentKeyVaultPrivateEndpoint { throw 'Unexpected Key Vault access in KDBX provisioning.' }
         Mock Get-AzSnapshot { @() }
         Mock New-AzSnapshotConfig { @{ SourceResourceId = $SourceResourceId } }
         Mock New-AzSnapshot { @{ Name = $SnapshotName } }
@@ -385,7 +474,6 @@ Describe 'Worker VM provisioning backend isolation' {
     It 'Reuses the existing KDBX VM and reaches disk snapshot creation without any Key Vault name' {
         & $provision
         $vmResourceGroupNames.Dev | Should -Be 'synthetic-rg'
-        Should -Invoke Initialize-M365DscAgentKeyVaultPrivateEndpoint -Times 0
         Should -Invoke New-AzSnapshot -Times 1 -Exactly -ParameterFilter {
             $ResourceGroupName -eq 'synthetic-rg' -and $SnapshotName -eq 'synthetic-vm-AfterInstall'
         }
@@ -426,22 +514,6 @@ Describe 'Worker VM provisioning backend isolation' {
             $DeploymentParameters.TemplateParameterObject.vmName -eq 'synthetic-vm'
         }
         Should -Invoke New-AzSnapshot -Times 1 -Exactly
-    }
-    It 'Keeps Key Vault network initialization for the Key Vault workflow' {
-        $datum.Global.ProjectSettings.SecretStorage = 'KeyVault'
-        $datum.Global.Azure.Environments.Dev.KeyVaultName = 'synthetic-vault'
-        Mock Initialize-M365DscAgentKeyVaultPrivateEndpoint {}
-        & $provision
-        Should -Invoke Initialize-M365DscAgentKeyVaultPrivateEndpoint -Times 1 -Exactly -ParameterFilter {
-            $EnvironmentName -eq 'Dev' -and $Datum.Global.Azure.Environments.Dev.KeyVaultName -eq 'synthetic-vault'
-        }
-        Should -Invoke New-AzSnapshot -Times 1 -Exactly
-    }
-    It 'Does not hide a genuine Key Vault networking failure or continue to snapshots' {
-        $datum.Global.ProjectSettings.SecretStorage = 'KeyVault'
-        Mock Initialize-M365DscAgentKeyVaultPrivateEndpoint { throw 'Synthetic vault networking failure' }
-        { & $provision } | Should -Throw '*vault networking failure*'
-        Should -Invoke New-AzSnapshot -Times 0
     }
 }
 
@@ -594,11 +666,6 @@ Describe 'Agent setup identity tenant isolation' {
             $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$vmStatus'
         }
         $prepareAgent = [scriptblock]::Create($loop.Extent.Text.Substring(0, $stop.Extent.StartOffset - $loop.Extent.StartOffset) + '}')
-        $clientIdAssignment = $loop.FindAll({
-            param($node)
-            $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$managedIdentityClientId'
-        }, $true) | Select-Object -First 1
-        $selectClientId = [scriptblock]::Create($clientIdAssignment.Extent.Text)
         function Write-M365DscEnvironmentContext { param($EnvironmentName, $TenantName, $TenantId, $SubscriptionId, $KeyVaultName, $Operation) }
         function Connect-M365Dsc { [CmdletBinding()]param($TenantId, $TenantName, $SubscriptionId, $SkipExchangeOnline) }
         function Set-AzContext { [CmdletBinding()]param($TenantId, $SubscriptionId) }
@@ -609,9 +676,6 @@ Describe 'Agent setup identity tenant isolation' {
         function Get-AzVM { [CmdletBinding()]param($ResourceGroupName, $Name) }
         function Get-AzResource { [CmdletBinding()]param($ResourceGroupName, $ResourceType, $ResourceId, $ApiVersion, [switch]$ExpandProperties) }
         function Get-AzUserAssignedIdentity { [CmdletBinding()]param($ResourceGroupName) }
-        function Resolve-M365DscKeyVaultName { param($ProjectName, $EnvironmentName, $TenantId, $SubscriptionId) 'synthetic-vault' }
-        function Get-AzKeyVault { [CmdletBinding()]param() }
-        function Ensure-M365DscKeyVaultRoleAssignment { param($VaultResourceId, $PrincipalId, $RoleDefinitionName) }
     }
     BeforeEach {
         $EnvironmentName = $null
@@ -660,8 +724,6 @@ Describe 'Agent setup identity tenant isolation' {
             else { @{ Name = $identities[$name].Name; ResourceId = $identities[$name].ResourceId } }
         }
         Mock Get-AzUserAssignedIdentity { throw 'Unexpected stale AutoRest token path' }
-        Mock Get-AzKeyVault { @{ VaultName = 'synthetic-vault'; ResourceId = 'synthetic-vault-id' } }
-        Mock Ensure-M365DscKeyVaultRoleAssignment {}
     }
     It 'Switches from the previous Prod context and reads Dev and Test identities using expanded ARM properties' {
         & $prepareAgent
@@ -672,17 +734,6 @@ Describe 'Agent setup identity tenant isolation' {
             $ResourceId -in @($identities.Dev.ResourceId, $identities.Test.ResourceId) -and $ApiVersion -eq '2023-01-31' -and $ExpandProperties
         }
         Should -Invoke Get-AzUserAssignedIdentity -Times 0
-        Should -Invoke Ensure-M365DscKeyVaultRoleAssignment -Times 0
-    }
-    It 'Uses the ARM principal ID for Key Vault access and the ARM client ID for worker authentication' {
-        $secretBackend = 'KeyVault'
-        & $prepareAgent
-        Should -Invoke Ensure-M365DscKeyVaultRoleAssignment -Times 1 -Exactly -ParameterFilter {
-            $PrincipalId -eq 'principal-Test' -and $RoleDefinitionName -eq 'Key Vault Secrets User'
-        }
-        $buildAgentIdentity = $identities.Test
-        . $selectClientId
-        $managedIdentityClientId | Should -Be 'client-Test'
     }
     It 'Stops before resource lookup when the active tenant or subscription is wrong' -TestCases @(
         @{ Tenant = 'tenant-prod'; Subscription = 'subscription-dev' },
@@ -695,11 +746,10 @@ Describe 'Agent setup identity tenant isolation' {
         { & $prepareAgent } | Should -Throw '*Azure context does not match*'
         Should -Invoke Get-AzResource -Times 0
     }
-    It 'Rejects an identity in a different subscription before granting vault access' {
-        $secretBackend = 'KeyVault'
+    It 'Rejects an identity in a different subscription before configuring the worker' {
         $identities.Dev.ResourceId = $identities.Dev.ResourceId.Replace('subscription-dev', 'subscription-prod')
         { & $prepareAgent } | Should -Throw '*expected resource ID*'
-        Should -Invoke Ensure-M365DscKeyVaultRoleAssignment -Times 0
+        Should -Invoke Get-AzResource -Times 0 -ParameterFilter { $ResourceId }
     }
     It 'Rejects missing ARM authentication properties rather than configuring an empty worker identity' -TestCases @(
         @{ Property = 'clientId' }, @{ Property = 'principalId' }
@@ -707,18 +757,52 @@ Describe 'Agent setup identity tenant isolation' {
         param($Property)
         $identities.Dev.Properties.Remove($Property)
         { & $prepareAgent } | Should -Throw '*client ID and principal ID*'
-        Should -Invoke Ensure-M365DscKeyVaultRoleAssignment -Times 0
     }
     It 'Rejects an identity not assigned to the selected VM' {
         Mock Get-AzVM { @{ Identity = @{ UserAssignedIdentities = @{} } } }
         { & $prepareAgent } | Should -Throw '*not assigned to VM*'
-        Should -Invoke Ensure-M365DscKeyVaultRoleAssignment -Times 0
     }
     It 'Propagates a failed identity detail read without granting permissions' {
-        $secretBackend = 'KeyVault'
         Mock Get-AzResource { throw 'Synthetic identity detail access denied' } -ParameterFilter { $ResourceId }
         { & $prepareAgent } | Should -Throw '*identity detail access denied*'
-        Should -Invoke Ensure-M365DscKeyVaultRoleAssignment -Times 0
+    }
+}
+
+Describe 'KDBX application cleanup binding isolation' {
+    BeforeAll {
+        $ast = Read-ProvisioningAst "$PSScriptRoot\..\..\lab\AutomatedLab\98 Cleanup App Registrations.ps1"
+        $loop = $ast.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.ForEachStatementAst] -and $node.Variable.VariablePath.UserPath -eq 'identity'
+        }, $true) | Select-Object -First 1
+        $cleanupApplications = [scriptblock]::Create($loop.Extent.Text)
+        function Get-M365DscIdentity { param($Name) }
+        function Remove-M365DscIdentityPermission { param($Identity, [switch]$SkipGraphApiPermissions) }
+        function Remove-M365DscIdentity { param($Identity) }
+    }
+    BeforeEach {
+        $deploymentId = 'synthetic-deployment'
+        $envName = 'Dev'
+        $environment = @{ Identities = @(@{ Name = 'M365DscSetupApplication'; ApplicationId = 'encrypted-app-id' }) }
+        Mock Write-Host {}
+        Mock Get-M365DscIdentity { @{ AppId = 'encrypted-app-id' } }
+        Mock Remove-M365DscIdentityPermission {}
+        Mock Remove-M365DscIdentity {}
+    }
+    It 'Removes the deployment-scoped application bound in encrypted metadata rather than the legacy role name' {
+        & $cleanupApplications
+        Should -Invoke Get-M365DscIdentity -Times 1 -Exactly -ParameterFilter {
+            $Name -eq 'M365DscSetupApplication-synthetic-deployment'
+        }
+        Should -Invoke Remove-M365DscIdentity -Times 1 -Exactly -ParameterFilter {
+            $Identity.AppId -eq 'encrypted-app-id'
+        }
+    }
+    It 'Refuses to remove an application whose ID differs from the encrypted binding' {
+        Mock Get-M365DscIdentity { @{ AppId = 'unrelated-app-id' } }
+        { & $cleanupApplications } | Should -Throw '*does not match its encrypted KDBX binding*'
+        Should -Invoke Remove-M365DscIdentityPermission -Times 0
+        Should -Invoke Remove-M365DscIdentity -Times 0
     }
 }
 
@@ -786,11 +870,7 @@ Describe 'KDBX protected worker delivery cleanup' {
         { Invoke-WorkerVmScript -VM $vm -ScriptBlock {} } | Should -Throw '*HTTP*403*GET*'
         Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly -ParameterFilter { $Method -eq 'DELETE' }
     }
-    It 'Preserves execution failures and cleans up in either backend' -TestCases @(
-        @{ Backend = 'Kdbx' }, @{ Backend = 'KeyVault' }
-    ) {
-        param($Backend)
-        $secretBackend = $Backend
+    It 'Preserves execution failures and cleans up protected parameters' {
         Mock Invoke-AzRestMethod {
             @{ StatusCode = 200; Content = '{"properties":{"instanceView":{"executionState":"Failed","exitCode":1,"error":"synthetic failure"}}}' }
         } -ParameterFilter { $Method -eq 'GET' }

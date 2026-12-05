@@ -262,18 +262,18 @@ Describe 'Public project settings manifest' -Tag Integration {
         $projectSettingsPath = Join-Path -Path $ProjectPath -ChildPath 'source\Global\ProjectSettings.yml'
         $projectSettingsContent = Get-Content -LiteralPath $projectSettingsPath -Raw
         $projectSettings = $projectSettingsContent | ConvertFrom-Yaml
-        $projectDatum = New-DatumStructure -DefinitionFile (Join-Path -Path $ProjectPath -ChildPath 'source\Datum.yml')
-        $configuredEnvironmentNames = @($projectDatum.Global.Azure.Environments.Keys)
     }
 
     It 'Keeps PAT and build-agent password out of the public YAML' {
-        $projectSettings.PersonalAccessToken | Should -Be '<StoredInKeyVault>'
-        $projectSettings.BuildAgents.Password | Should -Be '<StoredInKeyVault>'
-        $projectSettingsContent | Should -Not -Match '(?i)\[ENC=|Somepass1|PersonalAccessToken:\s*[^<\s]'
+        $projectSettings.Keys | Should -Not -Contain 'PersonalAccessToken'
+        $projectSettings.BuildAgents.Keys | Should -Not -Contain 'Password'
+        $projectSettingsContent | Should -Not -Match '(?i)\[ENC=|Somepass1|<StoredInKeyVault>'
     }
 
-    It 'Selects a configured environment for project-settings Key Vault credentials' {
-        $projectSettings.CredentialVaultEnvironment |
-            Should -BeIn $configuredEnvironmentNames
+    It 'Uses KDBX without public vault provisioning settings' {
+        $projectSettings.SecretStorage | Should -Be 'Kdbx'
+        $projectSettings.Keys | Should -Not -Contain 'KeyVaultPublicOnly'
+        $projectSettings.Keys | Should -Not -Contain 'KeyVaultNetworking'
+        $projectSettings.Keys | Should -Not -Contain 'CredentialVaultEnvironment'
     }
 }

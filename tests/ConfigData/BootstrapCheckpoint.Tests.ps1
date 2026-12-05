@@ -162,19 +162,6 @@ Describe 'Bootstrap project recovery state' {
         Should -Invoke Invoke-BootstrapChildScript -Times 0
     }
 
-    It 'Initializes renamed Key Vault credentials after import without claiming completion if setup fails' {
-        $SecretBackend = 'KeyVault'
-        Mock Invoke-BootstrapChildScript {
-            param($Path)
-            if ($Path -like '*04 Setup Project Settings Key Vault.ps1') { $script:LASTEXITCODE = 2 }
-            else { $script:LASTEXITCODE = 0 }
-        }
-
-        { . $script:ImportStageAction } | Should -Throw '*new project failed with exit code 2*'
-
-        $script:BootstrapCheckpoint.CompletedStages | Should -BeNullOrEmpty
-        Should -Invoke Invoke-BootstrapChildScript -Times 1 -Exactly -ParameterFilter { $Path -like '*04 Setup Project Settings Key Vault.ps1' }
-    }
 }
 
 Describe 'Bootstrap current deployment persistence' {

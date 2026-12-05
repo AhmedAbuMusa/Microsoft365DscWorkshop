@@ -15,6 +15,11 @@ if ($env:M365DSC_WORKLOAD_CONTRACT_VERSION -and $env:M365DSC_WORKLOAD_CONTRACT_V
     throw "Unsupported workload contract version '$($env:M365DSC_WORKLOAD_CONTRACT_VERSION)'. This worker supports version '1' or an unset legacy version."
 }
 
+if ($env:M365DSC_CREDENTIAL_DELIVERY -and $env:M365DSC_CREDENTIAL_DELIVERY -cne 'AzureDevOps')
+{
+    throw 'Only AzureDevOps credential delivery is supported. Publish credentials from the operator KDBX store before running this workload.'
+}
+
 $repositoryRoot = (Resolve-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..\..')).Path
 $requiredModulesPath = Join-Path -Path $repositoryRoot -ChildPath 'output\RequiredModules'
 $requiredModulesFile = Join-Path -Path $repositoryRoot -ChildPath 'RequiredModules.psd1'

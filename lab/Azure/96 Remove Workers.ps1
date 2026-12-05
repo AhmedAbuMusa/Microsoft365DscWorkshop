@@ -142,7 +142,7 @@ foreach ($envName in $datum.Global.Azure.Environments.Keys)
     }
 
     Write-M365DscEnvironmentContext -EnvironmentName $envName -TenantName $environment.AzTenantName `
-        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId -KeyVaultName $environment.KeyVaultName `
+        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId `
         -Operation 'Removing worker identities and VMs'
 
     $param = @{

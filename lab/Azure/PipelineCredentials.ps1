@@ -7,7 +7,6 @@ function Get-M365DscPipelineCredentialAssetPaths
         'pipelines\deltaReport.yml'
         'pipelines\scripts\PipelineCredentials.psm1'
         'pipelines\scripts\TestBuildRuntime.ps1'
-        'pipelines\scripts\WorkloadKeyVault.psm1'
         'pipelines\scripts\DscRuntime.psm1'
         '.build\ConfigDataPreparation.ps1'
         '.build\Export\ExportTenantData.ps1'
@@ -203,6 +202,7 @@ function Sync-M365DscPipelineCredentialAssets
     $hasTasks = Test-Path -LiteralPath $taskPath -PathType Leaf
     if ($hasTasks) { $paths += '.build\DscConfigurationTasks.ps1' }
     $retiredPaths = @(
+        'pipelines\scripts\WorkloadKeyVault.psm1',
         'pipelines\Kdbx\build.yml', 'pipelines\Kdbx\buildTemplate.yml', 'pipelines\Kdbx\deltaReport.yml',
         'pipelines\Kdbx\deploymentTemplate.yml', 'pipelines\Kdbx\export.yml', 'pipelines\Kdbx\exportTemplate.yml',
         'pipelines\Kdbx\initTemplate.yml', 'pipelines\Kdbx\push.yml', 'pipelines\Kdbx\reapply.yml',

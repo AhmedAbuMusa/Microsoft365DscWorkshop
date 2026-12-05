@@ -125,22 +125,6 @@ function Get-M365DscBootstrapDeploymentId {
     foreach ($name in @('SecretBackend', 'SecretStoreIdentity', 'OrganizationName', 'ProjectName', 'RepositoryName')) {
         $stable[$name] = ([string](Get-M365DscBootstrapStoreValue $Identity $name)).Trim().ToLowerInvariant()
     }
-    if ($stable.SecretBackend -eq 'keyvault') {
-        $environmentName = [string](Get-M365DscBootstrapStoreValue $Identity 'CredentialVaultEnvironment')
-        $tenants = @(
-            foreach ($environment in (Get-M365DscBootstrapStoreValue $Identity 'Environments')) {
-                $entry = ConvertTo-M365DscBootstrapStoreCanonicalValue $environment
-                if ($entry -is [System.Collections.IDictionary] -and
-                    ([string](Get-M365DscBootstrapStoreValue $entry 'Name')).Trim() -ieq $environmentName.Trim()) {
-                    ([string](Get-M365DscBootstrapStoreValue $entry 'TenantName')).Trim().ToLowerInvariant()
-                }
-            }
-        )
-        if ($tenants.Count -ne 1 -or [string]::IsNullOrWhiteSpace($tenants[0])) {
-            throw 'The KeyVault credential environment must identify exactly one tenant domain.'
-        }
-        $stable['CredentialVaultTenant'] = $tenants[0]
-    }
     return Get-M365DscBootstrapStoreHash $stable
 }
 
@@ -153,7 +137,7 @@ function Get-M365DscBootstrapConfigurationHashes {
     $groups = [ordered]@{
         Source = @('RepositoryRoot', 'LocalPath', 'GitHubRepositoryUrl')
         Git = @('GitUserName', 'GitUserEmail')
-        Credentials = @('CredentialVaultEnvironment', 'KeyVaultNetworking')
+        Credentials = @('SecretStoreIdentity')
         Tenants = @('Environments')
         Pool = @('AgentPoolName')
         Workers = @('NumberOfBuildAgents', 'BuildAgentUserName', 'BuildAgentLocation', 'BuildAgentVmSize')

@@ -34,7 +34,7 @@ function Get-M365DscWorkloadContract
 
     $legacy = $null -eq $content
     $relativeRoot = '.'
-    $delivery = @('KeyVault', 'AzureDevOps')
+    $delivery = @('AzureDevOps')
     if (-not $legacy)
     {
         $manifest = $content | ConvertFrom-Json -AsHashtable -ErrorAction Stop
@@ -52,10 +52,10 @@ function Get-M365DscWorkloadContract
             throw 'workloadRoot must be . or a repository-relative directory using forward slashes, without traversal or rooted paths.'
         }
         if ($manifest.credentialDelivery -isnot [array] -or -not $manifest.credentialDelivery.Count -or
-            @($manifest.credentialDelivery | Where-Object { $_ -cnotin 'KeyVault', 'AzureDevOps' }).Count -or
+            @($manifest.credentialDelivery | Where-Object { $_ -cne 'AzureDevOps' }).Count -or
             @($manifest.credentialDelivery | Select-Object -Unique).Count -ne $manifest.credentialDelivery.Count)
         {
-            throw 'credentialDelivery must be a nonempty array containing KeyVault and/or AzureDevOps without duplicates.'
+            throw 'credentialDelivery must contain only AzureDevOps, without duplicates. Workers never access the operator KDBX database.'
         }
         $relativeRoot = $manifest.workloadRoot
         $delivery = @($manifest.credentialDelivery)

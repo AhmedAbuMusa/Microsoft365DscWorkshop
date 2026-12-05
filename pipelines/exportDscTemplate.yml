@@ -3,9 +3,8 @@ parameters:
   type: string
 - name: credentialDelivery
   type: string
-  default: KeyVault
+  default: AzureDevOps
   values:
-  - KeyVault
   - AzureDevOps
 - name: environments
   type: object

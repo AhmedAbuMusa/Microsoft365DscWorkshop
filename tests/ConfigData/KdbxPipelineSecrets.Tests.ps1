@@ -320,7 +320,7 @@ Describe 'Explicit Kdbx native pipeline delivery' {
             $env:M365DSC_SECRET_BACKEND = 'Kdbx'
             $env:M365DSC_METADATA_PATH = ''
             { . $script:taskActions.ConfigDataPreparation } | Should -Throw '*Operational Kdbx builds require*'
-            { . $script:taskActions.ExportTenantData } | Should -Throw '*requires M365DSC_METADATA_PATH*'
+            { . $script:taskActions.ExportTenantData } | Should -Throw '*Kdbx export requires*'
             Should -Invoke Update-M365DscDatumFromKeyVault -Times 0
         }
 

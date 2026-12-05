@@ -11,6 +11,8 @@ if ($env:PSModulePath -notlike "*$requiredModulesPath*")
 }
 
 Import-Module -Name $PSScriptRoot\AzHelpers.psm1 -Force
+Import-Module -Name $PSScriptRoot\..\Secrets\Kdbx\Store.psm1 -ErrorAction Stop
+$deploymentId = Get-M365DscDeploymentId
 $datum = New-DatumStructure -DefinitionFile $PSScriptRoot\..\..\source\Datum.yml
 $environments = $datum.Global.Azure.Environments.Keys
 if ($EnvironmentName)
@@ -18,7 +20,7 @@ if ($EnvironmentName)
     $environments = $environments | Where-Object { $EnvironmentName -contains $_ }
 }
 $selectedEnvironmentNames = @($environments)
-Update-M365DscDatumFromKeyVault `
+Update-M365DscEnvironmentMetadata `
     -Datum $datum `
     -ProjectName $datum.Global.ProjectSettings.ProjectName `
     -EnvironmentName $selectedEnvironmentNames | Out-Null
@@ -43,12 +45,17 @@ foreach ($envName in $environments)
     }
     foreach ($identity in $environment.Identities.GetEnumerator())
     {
-        $azIdentity = Get-M365DscIdentity -Name $identity.Name
+        $applicationName = if ($identity.ApplicationId) { "$($identity.Name)-$deploymentId" } else { $identity.Name }
+        $azIdentity = Get-M365DscIdentity -Name $applicationName
 
         if (-not $azIdentity)
         {
             Write-Host "The application '$($identity.Name)' for environment '$envName' does not exist."
             continue
+        }
+        if ($identity.ApplicationId -and $azIdentity.AppId -ne $identity.ApplicationId)
+        {
+            throw "The application '$applicationName' does not match its encrypted KDBX binding; no permissions or application were removed."
         }
 
         Write-Host "Removing the permissions for the application '$($identity.Name)' for environment '$envName'."

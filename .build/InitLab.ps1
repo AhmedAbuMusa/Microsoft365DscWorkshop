@@ -24,7 +24,7 @@ task InitLab {
         # Exception is expected
     }
 
-    foreach ($runtimeModule in 'WorkloadKeyVault', 'PipelineCredentials', 'DscRuntime')
+    foreach ($runtimeModule in 'PipelineCredentials', 'DscRuntime')
     {
         $runtimeModulePath = Join-Path $ProjectPath "pipelines\scripts\$runtimeModule.psm1"
         Write-Host "Importing workload module '$runtimeModule' from '$runtimeModulePath'." -ForegroundColor Yellow

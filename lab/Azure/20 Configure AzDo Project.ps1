@@ -144,7 +144,6 @@ Import-Module -Name $PSScriptRoot\AzHelpers.psm1 -Force -ErrorAction Stop
 
 $datum = New-DatumStructure -DefinitionFile $PSScriptRoot\..\..\source\Datum.yml
 $datum = Get-M365DscProjectConfiguration -Datum $datum
-$secretBackend = Get-M365DscSecretBackend -Datum $datum
 $sourceRepositoryRoot = (Resolve-Path -LiteralPath "$PSScriptRoot\..\..").Path
 if (-not $PipelineRepositoryPath)
 {
@@ -159,7 +158,7 @@ $expectedRemote = "https://dev.azure.com/$($settings.OrganizationName)/$([Uri]::
 $PipelineRepositoryPath = Resolve-AzureDevOpsPipelineRepository -Path $PipelineRepositoryPath `
     -SourceRoot $sourceRepositoryRoot -ExpectedRemote $expectedRemote
 $workloadContract = Get-M365DscWorkloadContract -RepositoryRoot $PipelineRepositoryPath
-$delivery = if ($secretBackend -eq 'Kdbx') { 'AzureDevOps' } else { 'KeyVault' }
+$delivery = 'AzureDevOps'
 if ($delivery -notin $workloadContract.CredentialDelivery)
 {
     throw "Workload contract does not support credential delivery '$delivery'."
@@ -171,7 +170,7 @@ if ($PipelineBranch -and $checkoutBranch -cne $PipelineBranch)
     throw "The pipeline checkout is on '$checkoutBranch', not selected branch '$PipelineBranch'."
 }
 $PipelineBranch = [string]$checkoutBranch
-if ($secretBackend -eq 'Kdbx' -and $workloadContract.IsLegacy)
+if ($workloadContract.IsLegacy)
 {
     $artifactIssues = @(Get-M365DscPipelineCredentialAssetIssues -SourceRoot $sourceRepositoryRoot)
     if ($artifactIssues.Count) { throw ($artifactIssues -join ' ') }
@@ -210,28 +209,8 @@ $settingsGitPath = "$($workloadContract.Prefix)source/Global/ProjectSettings.yml
 Sync-M365DscPipelinePublicConfiguration -SourceRoot $sourceRepositoryRoot -TargetRoot $PipelineRepositoryPath
 $settingsChanges = @(git -C $PipelineRepositoryPath diff --name-only -- $settingsGitPath)
 if ($LASTEXITCODE -ne 0) { throw 'Failed to inspect pipeline ProjectSettings.yml changes.' }
-if ($secretBackend -eq 'KeyVault' -and $settingsChanges.Count -gt 0)
-{
-    git -C $PipelineRepositoryPath add -- $settingsGitPath
-    if ($LASTEXITCODE -ne 0)
-    {
-        throw 'Failed to stage ProjectSettings.yml.'
-    }
 
-    git -C $PipelineRepositoryPath commit --only -m 'Updated Azure DevOps Organization Data' -- $settingsGitPath | Out-Null
-    if ($LASTEXITCODE -ne 0)
-    {
-        throw 'Failed to commit ProjectSettings.yml.'
-    }
-
-    git -C $PipelineRepositoryPath push --no-force origin "HEAD:refs/heads/$PipelineBranch"
-    if ($LASTEXITCODE -ne 0)
-    {
-        throw 'Failed to push ProjectSettings.yml. The commit remains local; synchronize the branch before rerunning this script.'
-    }
-}
-
-Get-M365DscProjectSecrets -Datum $datum -CredentialType personal-access-token | Out-Null
+$datum = Get-M365DscProjectSecrets -Datum $datum -CredentialType personal-access-token
 Set-VSTeamAccount -Account "https://dev.azure.com/$($datum.Global.ProjectSettings.OrganizationName)/" -PersonalAccessToken $datum.Global.ProjectSettings.PersonalAccessToken -ErrorAction Stop
 Write-Host "Connected to Azure DevOps organization '$($datum.Global.ProjectSettings.OrganizationName)' with PAT."
 
@@ -370,7 +349,7 @@ $environments = @($azureConfiguration.Environments.Keys | ForEach-Object { [stri
 $tenantNames = @($environments | ForEach-Object { [string]$azureConfiguration.Environments[$_].AzTenantName } |
     Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRepositoryRoot -TargetRoot $PipelineRepositoryPath -Branch $PipelineBranch
-$delivery = if ($secretBackend -eq 'Kdbx') { 'AzureDevOps' } else { 'KeyVault' }
+$delivery = 'AzureDevOps'
 Set-M365DscPipelineConfiguration -RepositoryPath $PipelineRepositoryPath -EnvironmentName $environments `
     -PoolName $datum.Global.ProjectSettings.AgentPoolName -CredentialDelivery $delivery -TenantName $tenantNames
 $workloadContract = Get-M365DscWorkloadContract -RepositoryRoot $PipelineRepositoryPath
@@ -388,7 +367,7 @@ if ($changedFiles.Count)
 {
     git -C $PipelineRepositoryPath add -- $changedFiles
     if ($LASTEXITCODE -ne 0) { throw 'Could not stage configured pipeline YAML.' }
-    git -C $PipelineRepositoryPath commit --only -m 'Configure shared pipelines and native or Key Vault credential initialization' `
+    git -C $PipelineRepositoryPath commit --only -m 'Configure shared pipelines and native credential initialization' `
         -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>' -- $changedFiles | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not commit configured pipeline YAML.' }
 }
@@ -400,8 +379,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not push configured pipelines. The commi
 # ----------------------------------------------------------
 
 Write-Host 'Creating pipelines in project.'
-$pipelineNames = 'build', 'deltaReport', 'export', 'push', 'reapply', 'test', 'winrmDiagnostics'
-if ($secretBackend -eq 'Kdbx') { $pipelineNames = @($pipelineNames | Where-Object { $_ -ne 'winrmDiagnostics' }) }
+$pipelineNames = 'build', 'deltaReport', 'export', 'push', 'reapply', 'test'
 $repositoryName = $datum.Global.ProjectSettings.RepositoryName
 $repo = Get-VSTeamGitRepository -Name $repositoryName -ProjectName $datum.Global.ProjectSettings.ProjectName
 foreach ($pipelineName in $pipelineNames)
@@ -414,7 +392,7 @@ foreach ($pipelineName in $pipelineNames)
     if ($existingPipeline.Count -eq 1)
     {
         $definition = Invoke-VSTeamRequest -Area pipelines -Id $existingPipeline[0].id -Version 7.1 -Method Get -ProjectName $datum.Global.ProjectSettings.ProjectName
-        $previousPath = if ($secretBackend -eq 'Kdbx') { "pipelines/Kdbx/$pipelineName.yml" } else { $null }
+        $previousPath = "pipelines/Kdbx/$pipelineName.yml"
         if (-not $definition.configuration.path -or
             ($definition.configuration.path -replace '\\', '/').TrimStart('/') -notin @($pipelinePath, $previousPath))
         {

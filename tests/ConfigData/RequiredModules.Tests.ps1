@@ -49,16 +49,7 @@ Describe 'Build tool versions in RequiredModules.psd1' {
     }
 }
 
-Describe 'Pinned Azure module loading' {
-    It 'Loads Az.Accounts before Az.Resources using exact RequiredModules versions' {
-        $path = Join-Path -Path $PSScriptRoot -ChildPath '..\..\.build\ConfigDataPreparation.ps1'
-        $content = Get-Content -Path $path -Raw
-
-        $content | Should -Match 'Import-PowerShellDataFile -Path \(Join-Path -Path \$BuildRoot -ChildPath ''RequiredModules\.psd1''\)'
-        $content | Should -Match 'foreach \(\$moduleName in ''Az\.Accounts'', ''Az\.Resources''\)'
-        $content | Should -Match 'Import-Module -Name \$moduleName -RequiredVersion \$requiredVersion -ErrorAction Stop'
-    }
-
+Describe 'Pinned workload module loading' {
     It 'Imports the pinned ExchangeOnlineManagement version during export initialization' {
         $path = Join-Path -Path $PSScriptRoot -ChildPath '..\..\.build\InitLab.ps1'
         $content = Get-Content -Path $path -Raw

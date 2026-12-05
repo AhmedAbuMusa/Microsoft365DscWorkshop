@@ -52,7 +52,7 @@ foreach ($envName in $environments)
 {
     $environment = $datum.Global.Azure.Environments.$envName
     Write-M365DscEnvironmentContext -EnvironmentName $envName -TenantName $environment.AzTenantName `
-        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId -KeyVaultName $environment.KeyVaultName `
+        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId `
         -Operation 'Testing connections before VM provisioning'
 
     $param = @{
@@ -74,7 +74,7 @@ foreach ($envName in $environments)
 {
     $environment = $datum.Global.Azure.Environments.$envName
     Write-M365DscEnvironmentContext -EnvironmentName $envName -TenantName $environment.AzTenantName `
-        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId -KeyVaultName $environment.KeyVaultName `
+        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId `
         -Operation 'Provisioning Azure agent VMs'
 
     Write-Host "Connecting to environment '$envName'" -ForegroundColor Magenta
@@ -175,10 +175,6 @@ foreach ($envName in $environments)
     }
 
     $vm = Get-AzVM -ResourceGroupName $resourceGroupName -Name $vmName -ErrorAction Stop
-    if ((Get-M365DscSecretBackend -Datum $datum) -eq 'KeyVault')
-    {
-        Initialize-M365DscAgentKeyVaultPrivateEndpoint -Datum $datum -EnvironmentName $envName -VM $vm -ErrorAction Stop
-    }
     $snapshotPrefix = $vmName
     if ($snapshotPrefix.Length -gt 55)
     {
@@ -261,7 +257,7 @@ foreach ($envName in $environments)
     $environment = $datum.Global.Azure.Environments."$envName"
 
     Write-M365DscEnvironmentContext -EnvironmentName $envName -TenantName $environment.AzTenantName `
-        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId -KeyVaultName $environment.KeyVaultName `
+        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId `
         -Operation 'Assigning VM managed identities and permissions'
 
     Write-Host "Connecting to environment '$envName'" -ForegroundColor Magenta

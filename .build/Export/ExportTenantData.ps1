@@ -4,11 +4,15 @@ task ExportTenantData {
     $exportConfig = Get-Content -Path $configPath -Raw | ConvertFrom-Yaml
 
     $pipelineCertificate = $null
+    if ($env:M365DSC_CREDENTIAL_DELIVERY -and $env:M365DSC_CREDENTIAL_DELIVERY -ne 'AzureDevOps')
+    {
+        throw 'Only AzureDevOps credential delivery is supported.'
+    }
     if ($env:M365DSC_CREDENTIAL_DELIVERY -eq 'AzureDevOps')
     {
         if (-not $env:BuildEnvironment -or -not $env:M365DSC_EXPORT_PFX_PATH -or -not $env:M365DSC_EXPORT_PFX_PASSWORD)
         {
-            throw 'Native export requires BuildEnvironment, M365DSC_EXPORT_PFX_PATH and M365DSC_EXPORT_PFX_PASSWORD; no Key Vault fallback is allowed.'
+            throw 'Native export requires BuildEnvironment, M365DSC_EXPORT_PFX_PATH and M365DSC_EXPORT_PFX_PASSWORD.'
         }
         Import-Module -Name (Join-Path $ProjectPath 'pipelines\scripts\PipelineCredentials.psm1') -Force -ErrorAction Stop
         $environment = Get-M365DscPipelineEnvironment -Datum $datum -EnvironmentName $env:BuildEnvironment
@@ -21,7 +25,7 @@ task ExportTenantData {
     {
         if (-not $env:BuildEnvironment -or -not $env:M365DSC_EXPORT_PFX_PATH -or -not $env:M365DSC_EXPORT_PFX_PASSWORD)
         {
-            throw 'Kdbx export requires BuildEnvironment, M365DSC_EXPORT_PFX_PATH and M365DSC_EXPORT_PFX_PASSWORD; no Key Vault fallback is allowed.'
+            throw 'Kdbx export requires BuildEnvironment, M365DSC_EXPORT_PFX_PATH and M365DSC_EXPORT_PFX_PASSWORD.'
         }
         Import-Module -Name (Join-Path $ProjectPath 'pipelines\scripts\PipelineCredentials.psm1') -Force -ErrorAction Stop
         $datum = Update-M365DscDatumFromPipelineMetadata -Datum $datum -Path $env:M365DSC_METADATA_PATH -EnvironmentName $env:BuildEnvironment
@@ -31,28 +35,9 @@ task ExportTenantData {
             -Password (ConvertTo-M365DscPipelineSecureString -Value $env:M365DSC_EXPORT_PFX_PASSWORD) `
             -ExpectedThumbprint $exportIdentity.CertificateThumbprint
     }
-    elseif ($env:M365DSC_SECRET_BACKEND -eq 'Kdbx')
-    {
-        throw 'Kdbx export requires M365DSC_METADATA_PATH; no Key Vault or database fallback is allowed.'
-    }
     else
     {
-        Import-Module -Name (Join-Path -Path $ProjectPath -ChildPath 'pipelines\scripts\WorkloadKeyVault.psm1') -Force -ErrorAction Stop
-        $selectedEnvironmentNames = if ($env:BuildEnvironment)
-        {
-            @([string]$env:BuildEnvironment)
-        }
-        else
-        {
-            @($datum.Global.Azure.Environments.Keys)
-        }
-        $datum = Update-M365DscDatumFromKeyVault `
-            -Datum $datum `
-            -ProjectName $datum.Global.ProjectSettings.ProjectName `
-            -EnvironmentName $selectedEnvironmentNames `
-            -ManagedIdentity:([bool]$env:BuildEnvironment) `
-            -IncludeCredentials `
-            -CredentialIdentityName 'M365DscExportApplication'
+        throw 'Kdbx export requires AzureDevOps credential delivery or M365DSC_METADATA_PATH; workers cannot access the operator database.'
     }
 
     try

@@ -38,7 +38,7 @@ Describe 'Separate KDBX operator storage' {
         $deployment = Get-M365DscDeploymentId
         $versions = Import-PowerShellDataFile $PSScriptRoot\..\..\RequiredModules.psd1
         $moduleRoot = Join-Path $PSScriptRoot '..\..\output\RequiredModules'
-        foreach ($name in 'Az.Resources','Az.KeyVault') {
+        foreach ($name in 'Az.Accounts','Az.Resources') {
             Import-Module (Join-Path $moduleRoot "$name\$($versions[$name])\$name.psd1") -ErrorAction Stop
         }
         Close-M365DscSecretStore

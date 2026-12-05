@@ -16,7 +16,6 @@ try
     Import-Module -Name Az.Accounts -RequiredVersion $requiredModuleVersions['Az.Accounts'] -ErrorAction Stop
     Import-Module -Name Az.Compute -RequiredVersion $requiredModuleVersions['Az.Compute'] -ErrorAction Stop
     Import-Module -Name Az.Resources -RequiredVersion $requiredModuleVersions['Az.Resources'] -ErrorAction Stop
-    Import-Module -Name Az.KeyVault -RequiredVersion $requiredModuleVersions['Az.KeyVault'] -ErrorAction Stop
     Import-Module -Name Az.ManagedServiceIdentity -RequiredVersion $requiredModuleVersions['Az.ManagedServiceIdentity'] -ErrorAction Stop
 }
 catch
@@ -32,8 +31,7 @@ if ($EnvironmentName)
 Import-Module -Name $PSScriptRoot\AzHelpers.psm1 -Force
 $datum = New-DatumStructure -DefinitionFile $PSScriptRoot\..\..\source\Datum.yml
 $datum = Get-M365DscProjectConfiguration -Datum $datum
-$secretBackend = Get-M365DscSecretBackend -Datum $datum
-if ($secretBackend -eq 'Kdbx') { Import-Module $PSScriptRoot\..\Secrets\Kdbx\Store.psm1 -ErrorAction Stop }
+Import-Module $PSScriptRoot\..\Secrets\Kdbx\Store.psm1 -ErrorAction Stop
 $certificatesToInstall = 'M365DscLcmApplication', 'M365DscExportApplication'
 $selectedEnvironments = @($datum.Global.Azure.Environments.Keys | Where-Object {
         -not $EnvironmentName -or $_ -in $EnvironmentName
@@ -53,82 +51,28 @@ foreach ($envKey in $datum.Global.Azure.Environments.Keys)
 
     $environment = $datum.Global.Azure.Environments[$envKey]
     $projectName = $datum.Global.ProjectSettings.ProjectName
-    if ($secretBackend -eq 'Kdbx')
-    {
-        Connect-M365DscEnvironmentContext -TenantName $environment.AzTenantName `
-            -SubscriptionId $environment.AzSubscriptionId | Out-Null
-    }
+    Connect-M365DscEnvironmentContext -TenantName $environment.AzTenantName `
+        -SubscriptionId $environment.AzSubscriptionId | Out-Null
     $vm = Get-M365DscAgentVm -ProjectName $projectName -EnvironmentName $envKey -ErrorAction Stop
     if ($null -eq $vm)
     {
         throw "Environment '$envKey': the agent VM must exist before certificate and agent setup."
     }
-    if ($secretBackend -eq 'Kdbx')
+    foreach ($role in $certificatesToInstall)
     {
-        foreach ($role in $certificatesToInstall)
-        {
-            $stored = Get-M365DscStoredCertificate -EnvironmentName $envKey -IdentityName $role
-            try
-            {
-                $identity = @($environment.Identities | Where-Object Name -EQ $role)
-                if ($identity.Count -ne 1 -or $stored.Thumbprint -ne $identity[0].CertificateThumbprint)
-                {
-                    throw "Recovery certificate mismatch for '$envKey/$role'."
-                }
-            }
-            finally
-            {
-                $stored.Password.Dispose()
-                [Array]::Clear($stored.Pfx, 0, $stored.Pfx.Length)
-            }
-        }
-        continue
-    }
-    Initialize-M365DscAgentKeyVaultPrivateEndpoint -Datum $datum -EnvironmentName $envKey -VM $vm -ErrorAction Stop
-    Write-M365DscEnvironmentContext -EnvironmentName $envKey -TenantName $environment.AzTenantName `
-        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId -KeyVaultName $environment.KeyVaultName `
-        -Operation 'Installing application certificates'
-    Connect-M365DscEnvironmentContext `
-        -TenantName $environment.AzTenantName `
-        -SubscriptionId $environment.AzSubscriptionId | Out-Null
-
-    $vaultName = Resolve-M365DscKeyVaultName `
-        -ProjectName $datum.Global.ProjectSettings.ProjectName `
-        -EnvironmentName $envKey `
-        -TenantId $environment.AzTenantId `
-        -SubscriptionId $environment.AzSubscriptionId
-
-    foreach ($certificateToInstall in $certificatesToInstall)
-    {
-        $identity = $environment.Identities | Where-Object Name -EQ $certificateToInstall
-        $thumbprint = $identity.CertificateThumbprint
-        if ([string]::IsNullOrWhiteSpace($thumbprint) -or $thumbprint -like '<*')
-        {
-            throw "Certificate thumbprint for '$certificateToInstall' is not configured in environment '$envKey'."
-        }
-
-        $pfxName = Get-M365DscKeyVaultSecretName -IdentityName $certificateToInstall -CredentialType pfx
-        $pfxPasswordName = Get-M365DscKeyVaultSecretName -IdentityName $certificateToInstall -CredentialType pfx-password
-        $pfxBase64Secure = Get-M365DscKeyVaultSecret -VaultName $vaultName -Name $pfxName
-        $pfxPasswordSecure = Get-M365DscKeyVaultSecret -VaultName $vaultName -Name $pfxPasswordName
-        $pfxBase64 = [System.Net.NetworkCredential]::new('', $pfxBase64Secure).Password
-        $pfxPassword = [System.Net.NetworkCredential]::new('', $pfxPasswordSecure).Password
-        $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
-            [Convert]::FromBase64String($pfxBase64),
-            $pfxPassword,
-            [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
-        )
+        $stored = Get-M365DscStoredCertificate -EnvironmentName $envKey -IdentityName $role
         try
         {
-            if (-not $certificate.HasPrivateKey -or
-                -not [string]::Equals($certificate.Thumbprint, $thumbprint, [StringComparison]::OrdinalIgnoreCase))
+            $identity = @($environment.Identities | Where-Object Name -EQ $role)
+            if ($identity.Count -ne 1 -or $stored.Thumbprint -ne $identity[0].CertificateThumbprint)
             {
-                throw "The Key Vault certificate for '$certificateToInstall' does not match configured thumbprint '$thumbprint' or has no private key."
+                throw "Recovery certificate mismatch for '$envKey/$role'."
             }
         }
         finally
         {
-            $certificate.Dispose()
+            $stored.Password.Dispose()
+            [Array]::Clear($stored.Pfx, 0, $stored.Pfx.Length)
         }
     }
 }
@@ -242,10 +186,6 @@ function Invoke-WorkerVmScript
         $output = [string]$instanceView.Output
         $errorOutput = [string]$instanceView.Error
         $exitCode = $instanceView.ExitCode
-        if ($secretBackend -ne 'Kdbx')
-        {
-            Invoke-WorkerVmRunCommandRequest -VM $VM -RunCommandName $runCommandName -Method DELETE
-        }
 
         if ($executionState -ne 'Succeeded' -or $exitCode -ne 0)
         {
@@ -259,10 +199,7 @@ function Invoke-WorkerVmScript
     }
     finally
     {
-        if ($secretBackend -eq 'Kdbx')
-        {
-            Invoke-WorkerVmRunCommandRequest -VM $VM -RunCommandName $runCommandName -Method DELETE
-        }
+        Invoke-WorkerVmRunCommandRequest -VM $VM -RunCommandName $runCommandName -Method DELETE
     }
 }
 
@@ -281,7 +218,7 @@ foreach ($envName in $datum.Global.Azure.Environments.Keys)
 
     $environment = $datum.Global.Azure.Environments.$envName
     Write-M365DscEnvironmentContext -EnvironmentName $envName -TenantName $environment.AzTenantName `
-        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId -KeyVaultName $environment.KeyVaultName `
+        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId `
         -Operation 'Configuring the Azure DevOps agent'
 
     Write-Host "Connecting to environment '$envName'" -ForegroundColor Magenta
@@ -338,25 +275,6 @@ foreach ($envName in $datum.Global.Azure.Environments.Keys)
     if ($identityResourceId -notin $vmIdentityIds)
     {
         throw "Managed identity '$buildAgentIdentityName' is not assigned to VM '$vmName'. Run '30 Create Agent VMs.ps1' first."
-    }
-
-    if ($secretBackend -eq 'KeyVault')
-    {
-        $vaultName = Resolve-M365DscKeyVaultName `
-            -ProjectName $projectName `
-            -EnvironmentName $envName `
-            -TenantId $environment.AzTenantId `
-            -SubscriptionId $environment.AzSubscriptionId
-        $vault = Get-AzKeyVault -ErrorAction Stop |
-            Where-Object VaultName -EQ $vaultName
-        if (-not $vault)
-        {
-            throw "Key Vault '$vaultName' was not found. Run '10 Setup App Registrations.ps1' first."
-        }
-        Ensure-M365DscKeyVaultRoleAssignment `
-            -VaultResourceId $vault.ResourceId `
-            -PrincipalId $buildAgentIdentity.Properties.principalId `
-            -RoleDefinitionName 'Key Vault Secrets User'
     }
 
     $vmStatus = Get-AzVM -ResourceGroupName $resourceGroupName -Name $vmName -Status -ErrorAction Stop
@@ -637,126 +555,8 @@ foreach ($envName in $datum.Global.Azure.Environments.Keys)
     #   Upload M365DscLcmApplication certificate for authentication with Azure
     # ---------------------------------------------------------------------------
 
-    if ($secretBackend -eq 'Kdbx')
-    {
-        & "$PSScriptRoot\..\Secrets\Kdbx\Worker Certificates.ps1" -VM $vm -Environment $environment `
-            -EnvironmentName $envName -InvokeCommand ${function:Invoke-WorkerVmScript}
-    }
-    else
-    {
-        foreach ($certificateToInstall in $certificatesToInstall)
-        {
-            $certificateThumbprint = ($environment.Identities | Where-Object Name -EQ $certificateToInstall).CertificateThumbprint
-            $pfxName = Get-M365DscKeyVaultSecretName -IdentityName $certificateToInstall -CredentialType pfx
-            $pfxPasswordName = Get-M365DscKeyVaultSecretName -IdentityName $certificateToInstall -CredentialType pfx-password
-            $managedIdentityClientId = $buildAgentIdentity.Properties.clientId
-
-            Write-Host "Installing certificate '$certificateToInstall' on VM '$($vm.Name)'."
-            Invoke-WorkerVmScript -VM $vm -ScriptBlock {
-                param(
-                    [string]$VaultName,
-                    [string]$PfxName,
-                    [string]$PfxPasswordName,
-                    [string]$ManagedIdentityClientId,
-                    [string]$CertificateThumbprint,
-                    [string]$AzKeyVaultVersion
-                )
-                $ErrorActionPreference = 'Stop'
-
-                $installedAzKeyVault = Get-Module -Name Az.KeyVault -ListAvailable |
-                    Where-Object Version -EQ ([version]$AzKeyVaultVersion) |
-                    Select-Object -First 1
-                if (-not $installedAzKeyVault)
-                {
-                    Write-Output "Installing Az.KeyVault version $AzKeyVaultVersion from PSGallery."
-                    Install-Module -Name Az.KeyVault -RequiredVersion $AzKeyVaultVersion -Repository PSGallery -Scope AllUsers -Force -AllowClobber -Confirm:$false -ErrorAction Stop
-                }
-                else
-                {
-                    Write-Output "Az.KeyVault version $AzKeyVaultVersion is already installed."
-                }
-
-                Import-Module -Name Az.KeyVault -RequiredVersion $AzKeyVaultVersion -ErrorAction Stop
-                [Environment]::SetEnvironmentVariable('AZURE_CLIENT_ID', $ManagedIdentityClientId, 'Machine')
-                Write-Output "Connecting to managed identity '$ManagedIdentityClientId' for Key Vault access."
-                Connect-AzAccount -Identity -AccountId $ManagedIdentityClientId -ErrorAction Stop | Out-Null
-                Write-Output 'Connected to the managed identity.'
-
-                $pfxBase64 = $null
-                $pfxPassword = $null
-                for ($attempt = 1; $attempt -le 12; $attempt++)
-                {
-                    try
-                    {
-                        Write-Output "Reading certificate secrets from Key Vault (attempt $attempt of 12)."
-                        $pfxBase64 = Get-AzKeyVaultSecret -VaultName $VaultName -Name $PfxName -AsPlainText -ErrorAction Stop
-                        $pfxPassword = Get-AzKeyVaultSecret -VaultName $VaultName -Name $PfxPasswordName -AsPlainText -ErrorAction Stop
-                        break
-                    }
-                    catch
-                    {
-                        if ($attempt -eq 12)
-                        {
-                            throw "The VM managed identity could not read certificate secrets from Key Vault '$VaultName'. $($_.Exception.Message)"
-                        }
-
-                        Write-Output 'Key Vault secret retrieval failed; retrying in 10 seconds.'
-                        Start-Sleep -Seconds 10
-                    }
-                }
-
-                if ([string]::IsNullOrWhiteSpace($pfxBase64) -or [string]::IsNullOrWhiteSpace($pfxPassword))
-                {
-                    throw "Key Vault certificate secrets for '$CertificateThumbprint' were empty."
-                }
-
-                $certificatePath = Join-Path -Path $env:TEMP -ChildPath "$CertificateThumbprint.pfx"
-                try
-                {
-                    [System.IO.File]::WriteAllBytes($certificatePath, [Convert]::FromBase64String($pfxBase64))
-                    Write-Output 'Importing the certificate into the LocalMachine certificate store.'
-                    $securePfxPassword = [securestring]::new()
-                    try
-                    {
-                        foreach ($character in $pfxPassword.ToCharArray())
-                        {
-                            $securePfxPassword.AppendChar($character)
-                        }
-                        $securePfxPassword.MakeReadOnly()
-                        Import-PfxCertificate `
-                            -FilePath $certificatePath `
-                            -Password $securePfxPassword `
-                            -CertStoreLocation Cert:\LocalMachine\My `
-                            -ErrorAction Stop | Out-Null
-                    }
-                    finally
-                    {
-                        $securePfxPassword.Dispose()
-                    }
-                }
-                finally
-                {
-                    Remove-Item -Path $certificatePath -Force -ErrorAction SilentlyContinue
-                }
-
-                $installedCertificate = Get-Item -Path "Cert:\LocalMachine\My\$CertificateThumbprint" -ErrorAction Stop
-                if (-not $installedCertificate.HasPrivateKey)
-                {
-                    throw "Certificate '$CertificateThumbprint' was imported without its private key."
-                }
-                Write-Output "Certificate '$CertificateThumbprint' is installed with its private key."
-            } -Parameters @{
-                VaultName             = $vaultName
-                PfxName               = $pfxName
-                PfxPasswordName       = $pfxPasswordName
-                ManagedIdentityClientId = $managedIdentityClientId
-                CertificateThumbprint = $certificateThumbprint
-                AzKeyVaultVersion     = [string]$requiredModuleVersions['Az.KeyVault']
-            } -TimeoutInSeconds 600
-
-        }
-
-    }
+    & "$PSScriptRoot\..\Secrets\Kdbx\Worker Certificates.ps1" -VM $vm -Environment $environment `
+        -EnvironmentName $envName -InvokeCommand ${function:Invoke-WorkerVmScript}
     Write-Host "Restarting VM '$($vm.Name)' after installing certificates."
     Restart-AzVM -ResourceGroupName $vm.ResourceGroupName -Name $vm.Name -ErrorAction Stop | Out-Null
 

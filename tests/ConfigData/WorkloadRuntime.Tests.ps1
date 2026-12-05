@@ -8,7 +8,7 @@ BeforeAll {
     }
     foreach ($path in '.build\ConfigDataPreparation.ps1', '.build\InitLab.ps1', '.build\DscConfigurationTasks.ps1',
         '.build\Export\ExportTenantData.ps1', '.build\Export\DeltaReport.ps1', '.build\Export\DeltaReport.Helpers.ps1',
-        'pipelines\scripts\WorkloadKeyVault.psm1', 'pipelines\scripts\DscRuntime.psm1', 'pipelines\scripts\PipelineCredentials.psm1',
+        'pipelines\scripts\DscRuntime.psm1', 'pipelines\scripts\PipelineCredentials.psm1',
         'pipelines\scripts\TestBuildRuntime.ps1',
         'RequiredModules.psd1', 'export\ExportConfiguration.yml', 'export\MofConvert.psm1')
     {
@@ -21,19 +21,11 @@ BeforeAll {
         -Destination "$script:workloadRoot\export\Kingsland.MofParser"
     Import-Module powershell-yaml -ErrorAction Stop
     Import-Module "$script:workloadRoot\pipelines\scripts\PipelineCredentials.psm1" -Force -ErrorAction Stop
-    Import-Module "$script:workloadRoot\pipelines\scripts\WorkloadKeyVault.psm1" -Force -ErrorAction Stop
 
     $script:commandStubs = New-Module -Name WorkloadRuntimeTestCommands -ScriptBlock {
         function Write-Build { param($Color, $Message) }
         function Export-M365DSCConfiguration { param($Components, $ApplicationId, $TenantId, $Path, $CertificateThumbprint, $ApplicationSecret) }
         function Connect-ExchangeOnline { param($UserPrincipalName, $Credential) }
-        function Get-AzKeyVault { param($VaultName, $ResourceGroupName) throw 'Unmocked cloud access' }
-        function Get-AzKeyVaultSecret { param($VaultName, $Name) throw 'Unmocked cloud access' }
-        function Get-AzResourceGroup { param($Name) throw 'Unmocked cloud access' }
-        function Get-AzContext { throw 'Unmocked cloud access' }
-        function Get-AzSubscription { param($TenantId) throw 'Unmocked cloud access' }
-        function Connect-AzAccount { param([switch]$Identity, $AccountId, $Tenant) throw 'Unmocked cloud access' }
-        function Set-AzContext { param($TenantId, $SubscriptionId) throw 'Unmocked cloud access' }
         function Test-DscConfiguration { param([switch]$Detailed) throw 'Unmocked DSC access' }
         function Get-DscLocalConfigurationManager { throw 'Unmocked DSC access' }
         function Join-M365DSCConfiguration { param($ConfigurationFile, $ConfigurationPath) }
@@ -80,7 +72,7 @@ BeforeAll {
 }
 
 AfterAll {
-    Remove-Module WorkloadKeyVault, DscRuntime, PipelineCredentials, MofConvert -ErrorAction SilentlyContinue
+    Remove-Module DscRuntime, PipelineCredentials, MofConvert -ErrorAction SilentlyContinue
     Remove-Module $script:commandStubs -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $script:fixtureRoot -Recurse -Force
 }
@@ -120,19 +112,16 @@ Describe 'Workload tasks with no provisioning checkout' {
         Should -Invoke Import-Module -Times 1 -Exactly -ParameterFilter { $Name -like '*\PipelineCredentials.psm1' }
     }
 
-    It 'Uses the workload Key Vault consumer for build metadata without requesting credentials' {
-        Mock Import-Module {} -ParameterFilter { $Name -like 'Az.*' }
-        Mock Get-Module { $null } -ParameterFilter { $Name -like 'Az.*' }
-        Mock Update-M365DscDatumFromKeyVault {
-            $Datum.Global.Azure.Environments.Dev.AzTenantId = '01234567-89ab-cdef-0123-456789abcdef'
-            $Datum
-        }
-        . $script:actions.ConfigDataPreparation
-        $global:azBuildParameters.Dev.AzTenantId | Should -Be '01234567-89ab-cdef-0123-456789abcdef'
-        Should -Invoke Update-M365DscDatumFromKeyVault -Times 1 -Exactly -ParameterFilter {
-            $ManagedIdentity -and $EnvironmentName -eq 'Dev' -and -not $IncludeCredentials
-        }
-        Should -Invoke Import-Module -Times 1 -Exactly -ParameterFilter { $Name -like '*\WorkloadKeyVault.psm1' }
+    It 'Rejects an operational build without AzureDevOps credentials before importing any consumer' {
+        { . $script:actions.ConfigDataPreparation } | Should -Throw '*Operational Kdbx builds require*'
+        Should -Invoke Import-Module -Times 0
+    }
+
+    It 'Rejects retired delivery before importing any consumer' {
+        $env:M365DSC_CREDENTIAL_DELIVERY = 'KeyVault'
+        { . $script:actions.ConfigDataPreparation } | Should -Throw '*Only AzureDevOps*'
+        { . $script:actions.ExportTenantData } | Should -Throw '*Only AzureDevOps*'
+        Should -Invoke Import-Module -Times 0
     }
 
     It 'Exports legacy metadata and cleans up its imported certificate after failure' {
@@ -147,20 +136,9 @@ Describe 'Workload tasks with no provisioning checkout' {
         Should -Invoke Remove-M365DscPipelineCertificate -Times 1 -ParameterFilter { $Certificate.Imported }
     }
 
-    It 'Requests credentials only for the Key Vault export identity' {
-        Mock Update-M365DscDatumFromKeyVault {
-            $Datum.Global.Azure.Environments.Dev.AzTenantId = '01234567-89ab-cdef-0123-456789abcdef'
-            $Datum.Global.Azure.Environments.Dev.Identities = @(
-                @{ Name = 'M365DscExportApplication'; ApplicationId = 'export-app'; ApplicationSecret = 'synthetic-secret' }
-            )
-            $Datum
-        }
-        Mock Export-M365DSCConfiguration {}
-        . $script:actions.ExportTenantData
-        Should -Invoke Update-M365DscDatumFromKeyVault -Times 1 -Exactly -ParameterFilter {
-            $ManagedIdentity -and $EnvironmentName -eq 'Dev' -and $IncludeCredentials -and $CredentialIdentityName -eq 'M365DscExportApplication'
-        }
-        Should -Invoke Export-M365DSCConfiguration -ParameterFilter { $ApplicationSecret -eq 'synthetic-secret' }
+    It 'Rejects an export without AzureDevOps credentials instead of requesting cloud secrets' {
+        { . $script:actions.ExportTenantData } | Should -Throw '*Kdbx export requires*'
+        Should -Invoke Import-Module -Times 0
     }
 
     It 'Initializes export and MOF consumers without certificate provisioning helpers' {
@@ -168,7 +146,7 @@ Describe 'Workload tasks with no provisioning checkout' {
         Mock Connect-ExchangeOnline {}
         . $script:actions.InitLab
         Get-Command Convert-MofToYaml -ErrorAction Stop | Should -Not -BeNullOrEmpty
-        Should -Invoke Import-Module -Times 3 -Exactly -ParameterFilter { $Name -like '*\pipelines\scripts\*.psm1' }
+        Should -Invoke Import-Module -Times 2 -Exactly -ParameterFilter { $Name -like '*\pipelines\scripts\*.psm1' }
         Should -Invoke Import-Module -Times 0 -ParameterFilter { $Name -match '(?i)[\\/]lab[\\/]|CertHelpers|AutomatedLab' }
     }
 
@@ -183,7 +161,7 @@ Describe 'Workload tasks with no provisioning checkout' {
     }
 
     It 'Anonymizes delta reports through the workload <Delivery> consumer' -ForEach @(
-        @{ Delivery = 'Metadata' }, @{ Delivery = 'KeyVault' }
+        @{ Delivery = 'Metadata' }, @{ Delivery = 'AzureDevOps' }
     ) {
         $env:DeltaReportInputDirectory = Join-Path $script:fixtureRoot "exports-$Delivery"
         $env:DeltaReportOutputDirectory = Join-Path $script:fixtureRoot "reports-$Delivery"
@@ -206,11 +184,9 @@ Describe 'Workload tasks with no provisioning checkout' {
         else
         {
             $datum.Global.Azure | ConvertTo-Yaml | Set-Content "$ProjectPath\source\Global\Azure.yml"
-            function New-DatumStructure { param($DefinitionFile) New-WorkloadRuntimeDatum }
-            Mock Import-Module {} -ParameterFilter { $Name -like 'Az.*' }
-            Mock Update-M365DscDatumFromKeyVault {
-                $Datum.Global.Azure.Environments.Dev.AzTenantId = '01234567-89ab-cdef-0123-456789abcdef'
-                $Datum
+            $env:M365DSC_CREDENTIAL_DELIVERY = 'AzureDevOps'
+            Mock Get-M365DscPipelineTenantIdentifierMap {
+                @{ 'dev.example.com' = 'Dev'; '01234567-89ab-cdef-0123-456789abcdef' = 'Dev' }
             }
         }
         . $script:actions.NewM365DscDeltaReport
@@ -220,165 +196,6 @@ Describe 'Workload tasks with no provisioning checkout' {
         if ($Delivery -eq 'Metadata')
         {
             @(Get-ChildItem -LiteralPath $env:DeltaReportOutputDirectory -Filter *.ps1 -Recurse) | Should -HaveCount 0
-        }
-        if ($Delivery -eq 'KeyVault')
-        {
-            Should -Invoke Update-M365DscDatumFromKeyVault -Times 1 -ParameterFilter {
-                $ManagedIdentity -and -not $IncludeCredentials -and $EnvironmentName -eq 'Dev'
-            }
-        }
-    }
-}
-
-Describe 'Workload Key Vault read contract' {
-    BeforeEach {
-        InModuleScope WorkloadKeyVault {
-            $script:previousClientId = $env:AZURE_CLIENT_ID
-            $env:AZURE_CLIENT_ID = 'agent-client'
-            Mock Connect-AzAccount {}
-            Mock Set-AzContext {}
-            Mock Get-AzContext { @{ Tenant = @{ Id = 'tenant-id' }; Subscription = @{ Id = 'subscription-id' } } }
-            Mock Get-AzSubscription { @{ Id = 'subscription-id'; State = 'Enabled' } }
-        }
-    }
-    AfterEach { InModuleScope WorkloadKeyVault { $env:AZURE_CLIENT_ID = $script:previousClientId } }
-
-    It 'Uses the configured user-assigned managed identity and active enabled subscription' {
-        InModuleScope WorkloadKeyVault {
-            $context = Connect-M365DscEnvironmentContext -TenantName dev.example.com -ManagedIdentity
-            $context.Subscription.Id | Should -Be 'subscription-id'
-            Should -Invoke Connect-AzAccount -Times 1 -Exactly -ParameterFilter { $Identity -and $AccountId -eq 'agent-client' }
-            Should -Invoke Set-AzContext -Times 1 -Exactly -ParameterFilter { $TenantId -eq 'tenant-id' -and $SubscriptionId -eq 'subscription-id' }
-        }
-    }
-
-    It 'Fails closed without a managed identity client ID' {
-        InModuleScope WorkloadKeyVault {
-            $env:AZURE_CLIENT_ID = ''
-            { Connect-M365DscEnvironmentContext -TenantName dev.example.com -ManagedIdentity } | Should -Throw '*AZURE_CLIENT_ID*'
-            Should -Invoke Connect-AzAccount -Times 0
-        }
-    }
-
-    It 'Retains interactive tenant authentication and validated subscription selection' {
-        InModuleScope WorkloadKeyVault {
-            Mock Get-AzSubscription {
-                @{ Id = 'first'; State = 'Enabled'; Name = 'First' }
-                @{ Id = 'second'; State = 'Enabled'; Name = 'Second' }
-                @{ Id = 'disabled'; State = 'Disabled' }
-            }
-            Mock Read-Host { '2' }
-            Connect-M365DscEnvironmentContext -TenantName dev.example.com | Out-Null
-            Should -Invoke Connect-AzAccount -Times 1 -Exactly -ParameterFilter { $Tenant -eq 'dev.example.com' -and -not $Identity }
-            Should -Invoke Set-AzContext -Times 1 -Exactly -ParameterFilter { $SubscriptionId -eq 'second' }
-        }
-    }
-
-    It 'Does not prompt when a managed identity cannot uniquely select an enabled subscription' {
-        InModuleScope WorkloadKeyVault {
-            Mock Get-AzSubscription { @{ Id = 'first'; State = 'Enabled' }; @{ Id = 'second'; State = 'Enabled' } }
-            Mock Read-Host { throw 'Unexpected prompt' }
-            { Connect-M365DscEnvironmentContext -TenantName dev.example.com -ManagedIdentity } | Should -Throw '*multiple subscriptions*'
-            Should -Invoke Read-Host -Times 0
-        }
-    }
-
-    It 'Honors the recorded RBAC vault even when a newer generation exists' {
-        InModuleScope WorkloadKeyVault {
-            $script:firstVault = Get-M365DscKeyVaultName -ProjectName Workshop -EnvironmentName Dev -TenantId tenant-id -SubscriptionId subscription-id
-            $script:newerVault = Get-M365DscKeyVaultName -ProjectName Workshop -EnvironmentName Dev -TenantId tenant-id -SubscriptionId subscription-id -Generation 2
-            Mock Get-AzResourceGroup { @{ Tags = @{ M365DscKeyVaultName = $script:firstVault } } }
-            Mock Get-AzKeyVault {
-                if ($VaultName) { @{ VaultName = $VaultName; EnableRbacAuthorization = $true } }
-                else { @{ VaultName = $script:firstVault }; @{ VaultName = $script:newerVault }; @{ VaultName = 'unrelated' } }
-            }
-            Resolve-M365DscKeyVaultName -ProjectName Workshop -EnvironmentName Dev -TenantId tenant-id -SubscriptionId subscription-id |
-                Should -Be $script:firstVault
-        }
-    }
-
-    It 'Chooses the latest active RBAC generation without a recorded vault and rejects invalid tags' {
-        InModuleScope WorkloadKeyVault {
-            $script:firstVault = Get-M365DscKeyVaultName -ProjectName Workshop -EnvironmentName Dev -TenantId tenant-id -SubscriptionId subscription-id
-            $script:newerVault = Get-M365DscKeyVaultName -ProjectName Workshop -EnvironmentName Dev -TenantId tenant-id -SubscriptionId subscription-id -Generation 2
-            Mock Get-AzResourceGroup { @{ Tags = @{} } }
-            Mock Get-AzKeyVault {
-                if ($VaultName) { @{ VaultName = $VaultName; EnableRbacAuthorization = $true } }
-                else { @{ VaultName = $script:firstVault }; @{ VaultName = $script:newerVault } }
-            }
-            Resolve-M365DscKeyVaultName -ProjectName Workshop -EnvironmentName Dev -TenantId tenant-id -SubscriptionId subscription-id |
-                Should -Be $script:newerVault
-            Mock Get-AzResourceGroup { @{ Tags = @{ M365DscKeyVaultName = 'unrelated' } } }
-            { Resolve-M365DscKeyVaultName -ProjectName Workshop -EnvironmentName Dev -TenantId tenant-id -SubscriptionId subscription-id } |
-                Should -Throw '*recorded*invalid*'
-        }
-    }
-
-    It 'Rejects vault lookup in a different subscription' {
-        InModuleScope WorkloadKeyVault {
-            { Resolve-M365DscKeyVaultName -ProjectName Workshop -EnvironmentName Dev -TenantId tenant-id -SubscriptionId other } |
-                Should -Throw '*does not match*'
-        }
-    }
-
-    Context 'Metadata and export credential hydration' {
-        BeforeEach {
-            InModuleScope WorkloadKeyVault {
-                Mock Resolve-M365DscKeyVaultName { 'runtime-vault' }
-                Mock Test-M365DscKeyVaultSecret { $true }
-                Mock Get-M365DscKeyVaultSecret {
-                    $value = switch ($Name)
-                    {
-                        'environment-tenant-id' { 'tenant-id' }
-                        'environment-tenant-name' { 'dev.example.com' }
-                        'environment-subscription-id' { 'subscription-id' }
-                        default { "value-for-$Name" }
-                    }
-                    ConvertTo-SecureString $value -AsPlainText -Force
-                }
-                $script:datum = @{ Global = @{ Azure = @{ Environments = @{
-                                Dev = @{ AzTenantName = 'dev.example.com'; HasExchangeOnline = $true; HasSharePointOnline = $false }
-                                Test = @{ AzTenantName = 'untouched' }
-                            } } } }
-            }
-        }
-        It 'Reads selected tenant and identity metadata without reading application secrets' {
-            InModuleScope WorkloadKeyVault {
-                $result = Update-M365DscDatumFromKeyVault -Datum $script:datum -ProjectName Workshop -EnvironmentName Dev -ManagedIdentity
-                $result.Global.Azure.Environments.Dev.AzTenantId | Should -Be tenant-id
-                $result.Global.Azure.Environments.Dev.HasExchangeOnline | Should -BeTrue
-                $result.Global.Azure.Environments.Dev.HasSharePointOnline | Should -BeFalse
-                $result.Global.Azure.Environments.Dev.Identities | Should -HaveCount 3
-                $result.Global.Azure.Environments.Test.AzTenantName | Should -Be untouched
-                Should -Invoke Get-M365DscKeyVaultSecret -Times 0 -ParameterFilter { $Name -like '*-secret' }
-            }
-        }
-        It 'Reads only the requested export identity secret when credentials are enabled' {
-            InModuleScope WorkloadKeyVault {
-                $result = Update-M365DscDatumFromKeyVault -Datum $script:datum -ProjectName Workshop -EnvironmentName Dev `
-                    -ManagedIdentity -IncludeCredentials -CredentialIdentityName M365DscExportApplication
-                $export = $result.Global.Azure.Environments.Dev.Identities | Where-Object Name -EQ M365DscExportApplication
-                $export.ApplicationSecret | Should -Be 'value-for-m365dscexportapplication-secret'
-                Should -Invoke Get-M365DscKeyVaultSecret -Times 1 -Exactly -ParameterFilter { $Name -like '*-secret' }
-            }
-        }
-        It 'Rejects mismatched tenant metadata before reading identities' {
-            InModuleScope WorkloadKeyVault {
-                Mock Get-M365DscKeyVaultSecret { ConvertTo-SecureString wrong-tenant -AsPlainText -Force } `
-                    -ParameterFilter { $Name -eq 'environment-tenant-id' }
-                { Update-M365DscDatumFromKeyVault -Datum $script:datum -ProjectName Workshop -EnvironmentName Dev -ManagedIdentity } |
-                    Should -Throw '*does not match*'
-                Should -Invoke Get-M365DscKeyVaultSecret -Times 0 -ParameterFilter { $Name -like '*-application-id' }
-            }
-        }
-        It 'Rejects missing metadata and unknown environments without provisioning' {
-            InModuleScope WorkloadKeyVault {
-                Mock Test-M365DscKeyVaultSecret { $false }
-                { Update-M365DscDatumFromKeyVault -Datum $script:datum -ProjectName Workshop -EnvironmentName Dev -ManagedIdentity } |
-                    Should -Throw '*missing required environment metadata*'
-                { Update-M365DscDatumFromKeyVault -Datum $script:datum -ProjectName Workshop -EnvironmentName Unknown -ManagedIdentity } |
-                    Should -Throw '*Unknown environment*'
-            }
         }
     }
 }
@@ -423,8 +240,15 @@ Describe 'Workload DSC runtime status helpers' {
 }
 
 Describe 'Worker workload contract version preflight' {
-    BeforeEach { $script:previousContractVersion = $env:M365DSC_WORKLOAD_CONTRACT_VERSION }
-    AfterEach { $env:M365DSC_WORKLOAD_CONTRACT_VERSION = $script:previousContractVersion }
+    BeforeEach {
+        $script:previousContractVersion = $env:M365DSC_WORKLOAD_CONTRACT_VERSION
+        $script:previousDelivery = $env:M365DSC_CREDENTIAL_DELIVERY
+        $env:M365DSC_CREDENTIAL_DELIVERY = 'AzureDevOps'
+    }
+    AfterEach {
+        $env:M365DSC_WORKLOAD_CONTRACT_VERSION = $script:previousContractVersion
+        $env:M365DSC_CREDENTIAL_DELIVERY = $script:previousDelivery
+    }
 
     It 'Accepts <Label> before checking existing dependency requirements' -ForEach @(
         @{ Label = 'legacy unset version'; ContractVersion = $null }
@@ -439,6 +263,33 @@ Describe 'Worker workload contract version preflight' {
     ) {
         $env:M365DSC_WORKLOAD_CONTRACT_VERSION = $ContractVersion
         { & "$script:workloadRoot\pipelines\scripts\TestBuildRuntime.ps1" } | Should -Throw '*Unsupported workload contract version*'
+    }
+
+    It 'Rejects retired credential delivery before dependency restoration or runtime imports' {
+        $env:M365DSC_WORKLOAD_CONTRACT_VERSION = '1'
+        $env:M365DSC_CREDENTIAL_DELIVERY = 'KeyVault'
+        { & "$script:workloadRoot\pipelines\scripts\TestBuildRuntime.ps1" } | Should -Throw '*Only AzureDevOps*'
+    }
+}
+
+Describe 'Automated workload KDBX-only boundary' {
+    It 'Contains no callable vault operations or operator database imports in workload tasks' {
+        $repository = (Resolve-Path "$PSScriptRoot\..\..").Path
+        foreach ($file in Get-ChildItem (Join-Path $repository 'pipelines'), (Join-Path $repository '.build') -Recurse -File |
+            Where-Object Extension -In '.ps1', '.psm1')
+        {
+            $errors = $null
+            $ast = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
+            $errors | Should -BeNullOrEmpty
+            $commands = @($ast.FindAll({
+                param($node)
+                $node -is [Management.Automation.Language.CommandAst] -and (
+                    $node.GetCommandName() -match '(?i)KeyVault' -or
+                    ($node.GetCommandName() -eq 'Import-Module' -and
+                        $node.Extent.Text -match '(?i)WorkloadKeyVault|Az\.KeyVault|lab[\\/].*Kdbx'))
+            }, $true))
+            $commands | Should -BeNullOrEmpty -Because "$($file.Name) must consume only published worker credentials"
+        }
     }
 }
 

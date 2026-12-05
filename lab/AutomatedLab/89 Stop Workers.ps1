@@ -21,7 +21,7 @@ $datum = New-DatumStructure -DefinitionFile $PSScriptRoot\..\..\source\Datum.yml
 $selectedEnvironmentNames = @($datum.Global.Azure.Environments.Keys | Where-Object {
         -not $EnvironmentName -or $_ -in $EnvironmentName
     })
-Update-M365DscDatumFromKeyVault `
+Update-M365DscEnvironmentMetadata `
     -Datum $datum `
     -ProjectName $projectSettings.ProjectName `
     -EnvironmentName $selectedEnvironmentNames | Out-Null

@@ -76,7 +76,7 @@ if ((git status -s) -like '*source/Global/ProjectSettings.yml')
     }
 }
 
-Get-M365DscProjectSettingsFromKeyVault -Datum $datum -CredentialType personal-access-token | Out-Null
+$datum = Get-M365DscProjectSecrets -Datum $datum -CredentialType personal-access-token
 Set-VSTeamAccount -Account "https://dev.azure.com/$($datum.Global.ProjectSettings.OrganizationName)/" -PersonalAccessToken $datum.Global.ProjectSettings.PersonalAccessToken -ErrorAction Stop
 Write-Host "Connected to Azure DevOps organization '$($datum.Global.ProjectSettings.OrganizationName)' with PAT."
 

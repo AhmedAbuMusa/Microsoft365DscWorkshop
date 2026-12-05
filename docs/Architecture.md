@@ -14,7 +14,6 @@ settings remain at `source/Global/ProjectSettings.yml`; the workload receives a
 separate, restricted projection, not ownership of the operator settings.
 
 Workload tasks consume workload-owned runtime modules under `pipelines/scripts/`.
-`WorkloadKeyVault.psm1` consumes Key Vault credentials and metadata;
 `PipelineCredentials.psm1` consumes native Azure DevOps credentials and legacy
 metadata; `DscRuntime.psm1` owns DSC status and LCM runtime operations.
 They do not load operator provisioning helpers. Provisioning does not execute
@@ -36,7 +35,7 @@ A workload repository opts in by committing `M365Dsc.Workload.json` at its Git r
 {
   "contractVersion": 1,
   "workloadRoot": ".",
-  "credentialDelivery": ["KeyVault", "AzureDevOps"]
+  "credentialDelivery": ["AzureDevOps"]
 }
 ```
 
@@ -45,9 +44,10 @@ A workload repository opts in by committing `M365Dsc.Workload.json` at its Git r
 - `workloadRoot` is `.` for a workload-only repository or the repository-relative
   component directory, for example `workloads`. Nested paths use forward slashes.
   Absolute paths, traversal, and workload-root symlinks/junctions are rejected.
-- `credentialDelivery` is a nonempty array of supported delivery modes:
-  `KeyVault`, `AzureDevOps`, or both. KDBX operator storage uses `AzureDevOps`
-  delivery, never direct worker access to the database.
+- `credentialDelivery` contains only `AzureDevOps`. KDBX is the operator's
+  encrypted recovery store; workers receive environment-scoped secret variable
+  groups and approved Secure Files, never the database or its passphrase.
+  Legacy vault delivery declarations are rejected, not silently migrated.
 
 Paths inside the component retain their normal shape: `pipelines/build.yml`,
 `build.ps1`, `build.yaml`, `RequiredModules.psd1`, and `source/Datum.yml`.
@@ -57,8 +57,8 @@ set task working directories and script paths appropriately for that component;
 provisioning does not rewrite workload task implementations or their internal paths.
 
 The six standard entry points are `build`, `export`, `push`, `reapply`, `test`,
-and `deltaReport`; Key Vault deployments also use
-`pipelines/Troubleshooting/winrmDiagnostics.yml`.
+and `deltaReport`. The optional `pipelines/Troubleshooting/winrmDiagnostics.yml`
+is a diagnostic workflow, not a credential-delivery prerequisite.
 Workloads own their templates, credential initialization, and runtime modules.
 Provisioning validates required inputs, configures entry-point environment/pool
 defaults and credential-delivery variables, and creates/wires Azure DevOps pipeline
@@ -74,8 +74,10 @@ Public configuration transferred into the workload is:
 
 The contract does not transfer PATs, worker passwords, operator database paths,
 local checkout paths, Git identity, or infrastructure settings. Pipeline credentials
-and discovered identifiers use the existing authorized Key Vault or Secure
-Files/variable-group channels. No operator database is published.
+and discovered identifiers use authorized Secure Files/variable-group channels.
+No operator database is published, and no automated runtime accesses a vault.
+Missing worker credentials fail closed. Local template-only builds can use
+synthetic identifiers before tenant applications exist.
 
 Configured entry points receive `M365DSC_WORKLOAD_CONTRACT_VERSION: '1'`.
 An absent version remains compatible with existing pipelines; an unsupported
@@ -124,6 +126,9 @@ adaptation before files are changed. Reconfiguration is idempotent; the complete
 resolver is not replaced with the development version. Contract-aware workloads
 remain responsible for their own restore resilience. No pipeline or tenant
 operation is retried by this download-level mitigation.
+The legacy runtime publisher removes tracked `WorkloadKeyVault.psm1` consumers
+when publishing the shared Azure DevOps runtime; local edits are rejected before
+retirement. Template delivery defaults and allowed values are AzureDevOps-only.
 For recognized legacy `StartDscConfiguration` tasks, the publisher narrowly
 adapts the initial and retry push calls to a development-owned
 `pipelines\scripts\Start-LocalDscConfiguration.ps1` helper. It requires exactly

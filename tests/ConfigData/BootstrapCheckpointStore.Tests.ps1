@@ -4,12 +4,11 @@ BeforeAll {
 
     function New-TestIdentity {
         return @{
-            SecretBackend = 'KeyVault'
+            SecretBackend = 'Kdbx'
             SecretStoreIdentity = 'durable-store-1'
             OrganizationName = 'organization'
             ProjectName = 'project'
             RepositoryName = 'repository'
-            CredentialVaultEnvironment = 'Test'
             Environments = @(
                 @{ Name = 'Test'; TenantName = 'example.onmicrosoft.com'; Enabled = $true }
                 @{ Name = 'Prod'; TenantName = 'production.onmicrosoft.com'; Enabled = $false }
@@ -63,7 +62,6 @@ Describe 'Bootstrap checkpoint store' {
         $identity.Environments[0].Name = 'Renamed'
         $identity.Environments[0].Enabled = $false
         $identity.Environments = @($identity.Environments[1], $identity.Environments[0])
-        $identity.CredentialVaultEnvironment = 'Renamed'
         Get-M365DscBootstrapDeploymentId $identity | Should -BeExactly $id
     }
 
@@ -71,7 +69,7 @@ Describe 'Bootstrap checkpoint store' {
         $id = Get-M365DscBootstrapDeploymentId $identity
         $identity.OrganizationName = ' ORGANIZATION '
         $identity.ProjectName = ' PROJECT '
-        $identity.SecretBackend = ' KEYVAULT '
+        $identity.SecretBackend = ' KDBX '
         $identity.Environments[0].TenantName = ' EXAMPLE.ONMICROSOFT.COM '
         Get-M365DscBootstrapDeploymentId $identity | Should -BeExactly $id
     }
@@ -88,20 +86,16 @@ Describe 'Bootstrap checkpoint store' {
         Get-M365DscBootstrapDeploymentId $identity | Should -Not -Be $id
     }
 
-    It 'binds KeyVault to its credential tenant but not unrelated tenant changes' {
+    It 'keeps the KDBX deployment stable across tenant changes' {
         $id = Get-M365DscBootstrapDeploymentId $identity
         $identity.Environments[1].TenantName = 'unrelated.example'
         Get-M365DscBootstrapDeploymentId $identity | Should -Be $id
         $identity.Environments[0].TenantName = 'different.example'
-        Get-M365DscBootstrapDeploymentId $identity | Should -Not -Be $id
-        $identity.CredentialVaultEnvironment = 'missing'
-        { Get-M365DscBootstrapDeploymentId $identity } | Should -Throw '*exactly one tenant*'
+        Get-M365DscBootstrapDeploymentId $identity | Should -Be $id
     }
 
-    It 'does not bind KeePass to environment selection' {
-        $identity.SecretBackend = 'KeePass'
+    It 'does not bind KDBX to environment selection' {
         $id = Get-M365DscBootstrapDeploymentId $identity
-        $identity.CredentialVaultEnvironment = 'missing'
         $identity.Environments = @()
         Get-M365DscBootstrapDeploymentId $identity | Should -Be $id
     }

@@ -114,6 +114,10 @@ task NewM365DscDeltaReport {
     $tenantIdentifierMap = $null
     if ($env:DeltaReportAnonymizeTenantIdentifiers -eq 'true')
     {
+        if ($env:M365DSC_CREDENTIAL_DELIVERY -and $env:M365DSC_CREDENTIAL_DELIVERY -ne 'AzureDevOps')
+        {
+            throw 'Only AzureDevOps credential delivery is supported.'
+        }
         if ($env:M365DSC_CREDENTIAL_DELIVERY -eq 'AzureDevOps')
         {
             Import-Module -Name (Join-Path $ProjectPath 'pipelines\scripts\PipelineCredentials.psm1') -Force -ErrorAction Stop
@@ -161,79 +165,9 @@ task NewM365DscDeltaReport {
                 }
             }
         }
-        elseif ($env:M365DSC_SECRET_BACKEND -eq 'Kdbx')
-        {
-            throw 'Kdbx delta anonymization requires M365DSC_METADATA_PATHS or M365DSC_METADATA_PATH; no Key Vault or database fallback is allowed.'
-        }
         else
         {
-            if (-not $env:BuildEnvironment)
-            {
-                Write-Error "Set 'BuildEnvironment' so the build agent can load tenant IDs from Key Vault using its managed identity before anonymizing the delta report." -ErrorAction Stop
-            }
-
-            $azureConfigurationPath = Join-Path -Path $ProjectPath -ChildPath 'source\Global\Azure.yml'
-            if (-not (Test-Path -LiteralPath $azureConfigurationPath -PathType Leaf))
-            {
-                Write-Error "Azure configuration file '$azureConfigurationPath' was not found; tenant identifiers cannot be anonymized." -ErrorAction Stop
-            }
-
-            $azureConfiguration = Get-Content -LiteralPath $azureConfigurationPath -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
-            if ($null -eq $azureConfiguration.Environments)
-            {
-                Write-Error "Azure configuration file '$azureConfigurationPath' does not define Environments; tenant identifiers cannot be anonymized." -ErrorAction Stop
-            }
-
-            $requiredModuleVersions = Import-PowerShellDataFile -Path (Join-Path -Path $ProjectPath -ChildPath 'RequiredModules.psd1')
-            Import-Module -Name Az.Accounts -RequiredVersion $requiredModuleVersions['Az.Accounts'] -ErrorAction Stop
-            Import-Module -Name Az.KeyVault -RequiredVersion $requiredModuleVersions['Az.KeyVault'] -ErrorAction Stop
-            Import-Module -Name (Join-Path -Path $ProjectPath -ChildPath 'pipelines\scripts\WorkloadKeyVault.psm1') -Force -ErrorAction Stop
-            $datum = New-DatumStructure -DefinitionFile (Join-Path -Path $ProjectPath -ChildPath 'source\Datum.yml')
-            Update-M365DscDatumFromKeyVault `
-                -Datum $datum `
-                -ProjectName $datum.Global.ProjectSettings.ProjectName `
-                -EnvironmentName ([string]$env:BuildEnvironment) `
-                -ManagedIdentity | Out-Null
-
-            $tenantIdentifierMap = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
-            foreach ($environment in $datum.Global.Azure.Environments.GetEnumerator())
-            {
-                $tenantName = [string]$environment.Value.AzTenantName
-                $tenantId = [string]$environment.Value.AzTenantId
-                if ([string]::IsNullOrWhiteSpace($tenantName))
-                {
-                    Write-Error "Environment '$($environment.Name)' is missing its public tenant name; refusing to anonymize the delta report." -ErrorAction Stop
-                }
-
-                $tenantIdentifierMap[$tenantName] = [string]$environment.Name
-                if ($tenantId)
-                {
-                    if ($tenantIdentifierMap.Contains($tenantId) -and $tenantIdentifierMap[$tenantId] -ne $environment.Name)
-                    {
-                        Write-Error "Tenant identifier '$tenantId' maps to more than one environment." -ErrorAction Stop
-                    }
-
-                    $tenantIdentifierMap[$tenantId] = [string]$environment.Name
-                }
-            }
-
-            foreach ($tenantName in $mergedConfigurations.Keys)
-            {
-                if (-not $tenantIdentifierMap.Contains($tenantName))
-                {
-                    if ($tenantName -eq 'delta-report-test.onmicrosoft.com')
-                    {
-                        $tenantIdentifierMap[$tenantName] = 'Synthetic'
-                        continue
-                    }
-
-                    Write-Error "Exported tenant '$tenantName' is not configured in '$azureConfigurationPath'; refusing to publish an incompletely anonymized report." -ErrorAction Stop
-                }
-                if ($tenantIdentifierMap[$tenantName] -ne $env:BuildEnvironment)
-                {
-                    Write-Error "The build agent's managed identity can load Key Vault metadata only for '$($env:BuildEnvironment)'; refusing to publish a report containing tenant identifiers for '$tenantName'." -ErrorAction Stop
-                }
-            }
+            throw 'Kdbx delta anonymization requires AzureDevOps credential delivery, M365DSC_METADATA_PATHS or M365DSC_METADATA_PATH; workers cannot access the operator database.'
         }
     }
 

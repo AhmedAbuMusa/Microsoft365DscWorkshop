@@ -2,7 +2,6 @@
   "contractVersion": 1,
   "workloadRoot": ".",
   "credentialDelivery": [
-    "KeyVault",
     "AzureDevOps"
   ]
 }

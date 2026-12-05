@@ -28,7 +28,7 @@ BeforeAll {
     }
 
     function Set-TestWorkloadContract {
-        param([string]$Root, [string]$WorkloadRoot = '.', [string[]]$Delivery = @('KeyVault', 'AzureDevOps'))
+        param([string]$Root, [string]$WorkloadRoot = '.', [string[]]$Delivery = @('AzureDevOps'))
         @{
             contractVersion = 1
             workloadRoot = $WorkloadRoot
@@ -97,6 +97,7 @@ Describe 'Workload integration contract and legacy layout' {
         $contract = Get-M365DscWorkloadContract -RepositoryRoot $root
         $contract.IsLegacy | Should -BeTrue
         $contract.Root | Should -Be $root
+        $contract.CredentialDelivery | Should -Be @('AzureDevOps')
         Get-M365DscWorkloadConfigurationPaths -Contract $contract |
             Should -Be @('source/Global/ProjectSettings.yml', 'source/Global/Azure.yml')
         @(Get-ChildItem $root -Force) | Should -HaveCount 0
@@ -111,7 +112,6 @@ Describe 'Workload integration contract and legacy layout' {
         $contract.IsLegacy | Should -BeFalse
         $contract.ContractVersion | Should -Be 1
         Get-PipelineRepositoryIssues -RepositoryPath $root -Backend Kdbx -SourceRoot $source | Should -BeNullOrEmpty
-        Get-PipelineRepositoryIssues -RepositoryPath $root -Backend KeyVault -SourceRoot $source | Should -BeNullOrEmpty
         Test-Path (Join-Path $contract.Root 'lab') | Should -BeFalse
         if ($RelativeRoot -ne '.')
         {
@@ -130,6 +130,9 @@ Describe 'Workload integration contract and legacy layout' {
         @{ Case = 'traversal'; Json = '{"contractVersion":1,"workloadRoot":"../outside","credentialDelivery":["KeyVault"]}' }
         @{ Case = 'rooted path'; Json = '{"contractVersion":1,"workloadRoot":"C:\\outside","credentialDelivery":["KeyVault"]}' }
         @{ Case = 'missing delivery'; Json = '{"contractVersion":1,"workloadRoot":"."}' }
+        @{ Case = 'retired vault delivery'; Json = '{"contractVersion":1,"workloadRoot":".","credentialDelivery":["KeyVault"]}' }
+        @{ Case = 'mixed delivery'; Json = '{"contractVersion":1,"workloadRoot":".","credentialDelivery":["KeyVault","AzureDevOps"]}' }
+        @{ Case = 'duplicate delivery'; Json = '{"contractVersion":1,"workloadRoot":".","credentialDelivery":["AzureDevOps","AzureDevOps"]}' }
         @{ Case = 'unsupported delivery'; Json = '{"contractVersion":1,"workloadRoot":".","credentialDelivery":["Kdbx"]}' }
         @{ Case = 'scalar delivery'; Json = '{"contractVersion":1,"workloadRoot":".","credentialDelivery":"KeyVault"}' }
         @{ Case = 'empty contract'; Json = '' }
@@ -142,10 +145,8 @@ Describe 'Workload integration contract and legacy layout' {
     It 'Checks the requested credential delivery and missing workload-owned inputs before configuration' {
         Set-TestWorkloadContract -Root $root -Delivery AzureDevOps
         Initialize-TestWorkload -Root $root
-        Get-PipelineRepositoryIssues -RepositoryPath $root -Backend KeyVault -SourceRoot $source |
-            Should -Match 'does not support credential delivery'
         { Set-M365DscPipelineConfiguration -RepositoryPath $root -EnvironmentName Dev -PoolName Pool -CredentialDelivery KeyVault } |
-            Should -Throw '*does not support credential delivery*'
+            Should -Throw '*AzureDevOps*'
         Remove-Item -LiteralPath (Join-Path $root 'pipelines\scripts\PipelineCredentials.psm1')
         Get-PipelineRepositoryIssues -RepositoryPath $root -Backend Kdbx -SourceRoot $source |
             Should -Match 'PipelineCredentials.psm1'
@@ -254,7 +255,20 @@ Describe 'Workload integration contract and legacy layout' {
     }
 
     It 'Publishes legacy patch hooks idempotently without replacing owner task scripts' {
-        $development = (Resolve-Path "$PSScriptRoot\..\..").Path
+        $repository = (Resolve-Path "$PSScriptRoot\..\..").Path
+        $development = $source
+        foreach ($path in @(
+            Get-M365DscPipelineCredentialAssetPaths
+            'pipelines\scripts\PatchMicrosoft365DscAADGroupsSettings.ps1'
+            'pipelines\scripts\LegacyDscModuleTasks.ps1'
+            'pipelines\scripts\Start-LocalDscConfiguration.ps1'
+            '.build\PSResourceRetry.ps1'
+        ))
+        {
+            $destination = Join-Path $development $path
+            New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $repository $path) -Destination $destination
+        }
         foreach ($path in Get-M365DscPipelineCredentialAssetPaths)
         {
             $destination = Join-Path $root $path
@@ -284,6 +298,7 @@ if ($savePSResourceError)
 }
 '@ | Set-Content -LiteralPath "$root\Resolve-Dependency.ps1"
         $expectedTasks = ConvertTo-M365DscLocalDeploymentTasks -Content (Get-Content "$root\.build\DscConfigurationTasks.ps1" -Raw)
+        'retired vault consumer' | Set-Content -LiteralPath "$root\pipelines\scripts\WorkloadKeyVault.psm1"
         $origin = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).git"
         Invoke-TestWorkloadGit -Arguments @('init', '--bare', '--initial-branch=main', $origin) | Out-Null
         Invoke-TestWorkloadGit -Arguments @('init', '--initial-branch=main', $root) | Out-Null
@@ -294,10 +309,17 @@ if ($savePSResourceError)
         Invoke-TestWorkloadGit -Arguments @('-C', $root, 'remote', 'add', 'origin', $origin)
         Invoke-TestWorkloadGit -Arguments @('-C', $root, 'push', '-u', 'origin', 'main') | Out-Null
 
+        $retiredPath = Join-Path $root 'pipelines\scripts\WorkloadKeyVault.psm1'
+        'owner local edits' | Set-Content -LiteralPath $retiredPath
+        { Sync-M365DscPipelineCredentialAssets -SourceRoot $development -TargetRoot $root -Branch main } |
+            Should -Throw '*existing KDBX worker artifact edits*'
+        Get-Content -LiteralPath $retiredPath -Raw | Should -Match 'owner local edits'
+        'retired vault consumer' | Set-Content -LiteralPath $retiredPath
         Sync-M365DscPipelineCredentialAssets -SourceRoot $development -TargetRoot $root -Branch main
         $commit = Invoke-TestWorkloadGit -Arguments @('-C', $root, 'rev-parse', 'HEAD')
         @(Invoke-TestWorkloadGit -Arguments @('-C', $root, 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD')) |
-            Should -Be @('.build/DscConfigurationTasks.ps1', '.build/LegacyDscModuleTasks.ps1', '.build/PSResourceRetry.ps1', 'Resolve-Dependency.ps1', 'pipelines/scripts/PatchMicrosoft365DscAADGroupsSettings.ps1', 'pipelines/scripts/Start-LocalDscConfiguration.ps1')
+            Should -Be @('.build/DscConfigurationTasks.ps1', '.build/LegacyDscModuleTasks.ps1', '.build/PSResourceRetry.ps1', 'Resolve-Dependency.ps1', 'pipelines/scripts/PatchMicrosoft365DscAADGroupsSettings.ps1', 'pipelines/scripts/Start-LocalDscConfiguration.ps1', 'pipelines/scripts/WorkloadKeyVault.psm1')
+        Test-Path -LiteralPath "$root\pipelines\scripts\WorkloadKeyVault.psm1" | Should -BeFalse
         (Get-FileHash "$root\.build\LegacyDscModuleTasks.ps1").Hash |
             Should -Be (Get-FileHash "$development\pipelines\scripts\LegacyDscModuleTasks.ps1").Hash
         (Get-Content "$root\.build\DscConfigurationTasks.ps1" -Raw) | Should -BeExactly $expectedTasks

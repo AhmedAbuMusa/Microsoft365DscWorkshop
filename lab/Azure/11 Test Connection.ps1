@@ -37,7 +37,7 @@ foreach ($envName in $environments)
     $environment = $datum.Global.Azure.Environments."$envName"
     $setupIdentity = $environment.Identities | Where-Object Name -EQ $SetupApplicationName
     Write-M365DscEnvironmentContext -EnvironmentName $envName -TenantName $environment.AzTenantName `
-        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId -KeyVaultName $environment.KeyVaultName `
+        -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId `
         -Operation 'Testing tenant application connections'
 
     if (-not $setupIdentity.ApplicationId)

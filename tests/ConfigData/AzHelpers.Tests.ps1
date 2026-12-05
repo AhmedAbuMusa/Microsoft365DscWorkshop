@@ -1560,6 +1560,56 @@ Describe 'Transient PowerShell Gallery restore failures' -Tag Integration {
         $script:saveResourceAttempts | Should -Be 2
         $script:retryDelays | Should -Be @(5)
     }
+
+    It 'Retries Gallery 502 responses at exactly thirty-second intervals without changing package parameters' {
+        Mock Save-PSResource {
+            $script:saveResourceAttempts++
+            if ($script:saveResourceAttempts -lt 3) { throw 'Response status code does not indicate success: 502 (Bad Gateway).' }
+        }
+        Mock Start-Sleep { $script:retryDelays += $Seconds }
+        Mock Get-Random { throw 'Fixed delays must not use jitter.' }
+        $parameters = @{ Name = 'DscConfig.M365'; Version = '0.8.0-preview0001'; Path = $TestDrive; Prerelease = $true }
+        Invoke-SavePSResourceWithRetry -Parameters $parameters -ModuleName $parameters.Name -RetryIntervalSeconds 30
+        $script:saveResourceAttempts | Should -Be 3
+        $script:retryDelays | Should -Be @(30,30)
+        Should -Invoke Save-PSResource -Times 3 -Exactly -ParameterFilter {
+            $Name -eq 'DscConfig.M365' -and $Version -eq '0.8.0-preview0001' -and $Prerelease -eq $true -and $Path -eq $TestDrive
+        }
+    }
+
+    It 'Stops after five failed attempts and four thirty-second waits' {
+        Mock Save-PSResource {
+            $script:saveResourceAttempts++
+            throw '502 (Bad Gateway)'
+        }
+        Mock Start-Sleep { $script:retryDelays += $Seconds }
+        { Invoke-SavePSResourceWithRetry -Parameters @{ Name = 'TestModule' } -ModuleName TestModule -RetryIntervalSeconds 30 } |
+            Should -Throw '*after 5 attempts*'
+        $script:saveResourceAttempts | Should -Be 5
+        $script:retryDelays | Should -Be @(30,30,30,30)
+    }
+
+    It 'Does not retry permanent HTTP <Status> errors with a fixed interval' -ForEach @(
+        @{ Status = 401 }, @{ Status = 404 }
+    ) {
+        Mock Save-PSResource { $script:saveResourceAttempts++; throw "HTTP $Status permanent failure" }
+        Mock Start-Sleep { throw 'Permanent failures must not sleep.' }
+        { Invoke-SavePSResourceWithRetry -Parameters @{ Name = 'TestModule' } -ModuleName TestModule -RetryIntervalSeconds 30 } |
+            Should -Throw "*HTTP $Status*"
+        $script:saveResourceAttempts | Should -Be 1
+        Should -Invoke Start-Sleep -Times 0
+    }
+
+    It 'Retries nonterminating download errors rather than treating them as success' {
+        Mock Save-PSResource {
+            $script:saveResourceAttempts++
+            if ($script:saveResourceAttempts -eq 1) { Write-Error '502 (Bad Gateway)' -ErrorAction Continue }
+        }
+        Mock Start-Sleep { $script:retryDelays += $Seconds }
+        Invoke-SavePSResourceWithRetry -Parameters @{ Name = 'TestModule' } -ModuleName TestModule -RetryIntervalSeconds 30
+        $script:saveResourceAttempts | Should -Be 2
+        $script:retryDelays | Should -Be @(30)
+    }
 }
 
 Describe 'Build agent identity in the lab scripts' -Tag Integration {

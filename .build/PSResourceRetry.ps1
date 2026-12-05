@@ -62,7 +62,11 @@ function Invoke-SavePSResourceWithRetry
 
         [Parameter()]
         [ValidateRange(1, 60)]
-        [int] $InitialDelaySeconds = 5
+        [int] $InitialDelaySeconds = 5,
+
+        [Parameter()]
+        [ValidateRange(1, 60)]
+        [int] $RetryIntervalSeconds
     )
 
     $maximumAttempts = $RetryCount + 1
@@ -105,9 +109,16 @@ function Invoke-SavePSResourceWithRetry
             )
         }
 
-        $backoffSeconds = [int]($InitialDelaySeconds * [System.Math]::Pow(2, $attempt - 1))
-        $jitterSeconds = Get-Random -Minimum 0 -Maximum 4
-        $delaySeconds = [System.Math]::Min(60, $backoffSeconds + $jitterSeconds)
+        $delaySeconds = if ($PSBoundParameters.ContainsKey('RetryIntervalSeconds'))
+        {
+            $RetryIntervalSeconds
+        }
+        else
+        {
+            $backoffSeconds = [int]($InitialDelaySeconds * [System.Math]::Pow(2, $attempt - 1))
+            $jitterSeconds = Get-Random -Minimum 0 -Maximum 4
+            [System.Math]::Min(60, $backoffSeconds + $jitterSeconds)
+        }
         Write-Warning "Transient PowerShell Gallery failure for '$ModuleName' on attempt $attempt/${maximumAttempts}: $($saveError.Exception.Message)"
         Write-Host "Retrying '$ModuleName' in $delaySeconds second(s); next attempt is $($attempt + 1)/$maximumAttempts." -ForegroundColor Yellow
         Start-Sleep -Seconds $delaySeconds

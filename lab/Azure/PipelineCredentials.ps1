@@ -29,6 +29,117 @@ function Get-M365DscPipelineCredentialAssetIssues
     }
 }
 
+function ConvertTo-M365DscRetryingDependencyResolver
+{
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Content)
+
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($Content, [ref]$null, [ref]$errors)
+    if ($errors -or -not $ast.ParamBlock) { throw 'Cannot adapt an invalid dependency resolver or one without a parameter block.' }
+    $newline = if ($Content.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $edits = [Collections.Generic.List[object]]::new()
+    $helperCall = '. (Join-Path -Path $PSScriptRoot -ChildPath ''.build\PSResourceRetry.ps1'')'
+    $helperCalls = @($ast.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.CommandAst] -and
+        $node.InvocationOperator -eq [Management.Automation.Language.TokenKind]::Dot -and
+        $node.Extent.Text -eq $helperCall
+    }, $true))
+    if ($helperCalls.Count -gt 1) { throw 'The dependency resolver contains duplicate retry helper imports.' }
+    if (-not $helperCalls.Count)
+    {
+        $edits.Add(@{ Start = $ast.ParamBlock.Extent.EndOffset; Length = 0; Text = "$newline$newline$helperCall" })
+    }
+    elseif ($helperCalls[0].Extent.StartOffset -lt $ast.ParamBlock.Extent.EndOffset)
+    {
+        throw 'The dependency resolver retry helper import is not after its parameter block.'
+    }
+    foreach ($variable in 'savePowerShellGetParameters', 'savePSResourceParameters')
+    {
+        $calls = @($ast.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.CommandAst] -and
+            $node.GetCommandName() -in 'Save-PSResource', 'Invoke-SavePSResourceWithRetry' -and
+            $node.Extent.Text -match ('(?:@|-Parameters\s+\$)' + $variable + '(?:\s|$)')
+        }, $true))
+        if ($calls.Count -ne 1) { throw "Expected one dependency restore call for '$variable'; found $($calls.Count). No resolver changes were written." }
+        $call = $calls[0]
+        $replacement = 'Invoke-SavePSResourceWithRetry -Parameters $' + $variable +
+            ' -ModuleName $' + $variable + '.Name -RetryCount 4 -RetryIntervalSeconds 30'
+        $supported = @(
+            "Save-PSResource @$variable"
+            "Save-PSResource @$variable -ErrorVariable 'savePSResourceError'"
+            ('Invoke-SavePSResourceWithRetry -Parameters $' + $variable + ' -ModuleName $' + $variable + '.Name')
+            $replacement
+        )
+        if ($call.Extent.Text -cnotin $supported) { throw "Unsupported restore options for '$variable'; refusing to overwrite owner behavior." }
+        $edits.Add(@{ Start = $call.Extent.StartOffset; Length = $call.Extent.EndOffset - $call.Extent.StartOffset; Text = $replacement })
+    }
+    $warnings = @($ast.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and
+        $node.Clauses[0].Item1.Extent.Text -eq '$savePSResourceError'
+    }, $true))
+    foreach ($warning in $warnings)
+    {
+        $expected = "if (`$savePSResourceError) { Write-Warning -Message 'Save-PSResource could not save (replace) one or more dependencies. This can be due to the module is loaded into the session (and referencing assemblies). Close the current session and open a new session and try again.' }"
+        if (($warning.Extent.Text -replace '\s+', ' ') -cne $expected)
+        {
+            throw 'The dependency resolver has customized restore error handling; refusing to remove it.'
+        }
+        $lineStart = $Content.LastIndexOf("`n", $warning.Extent.StartOffset) + 1
+        $start = if ($Content.Substring($lineStart, $warning.Extent.StartOffset - $lineStart).Trim().Length -eq 0) { $lineStart } else { $warning.Extent.StartOffset }
+        $edits.Add(@{ Start = $start; Length = $warning.Extent.EndOffset - $start; Text = '' })
+    }
+    foreach ($edit in $edits | Sort-Object Start -Descending)
+    {
+        $Content = $Content.Remove($edit.Start, $edit.Length).Insert($edit.Start, $edit.Text)
+    }
+    $null = [Management.Automation.Language.Parser]::ParseInput($Content, [ref]$null, [ref]$errors)
+    if ($errors) { throw 'Generated retrying dependency resolver failed PowerShell syntax validation.' }
+    return $Content
+}
+
+function ConvertTo-M365DscLocalDeploymentTasks
+{
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Content)
+
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($Content, [ref]$null, [ref]$errors)
+    if ($errors) { throw 'Cannot adapt an invalid DSC task script.' }
+    $tasks = @($ast.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.CommandAst] -and
+        $node.GetCommandName() -eq 'task' -and
+        $node.CommandElements[1].Extent.Text -eq 'StartDscConfiguration'
+    }, $true))
+    if ($tasks.Count -ne 1) { throw 'Expected exactly one StartDscConfiguration task; local deployment adaptation was not written.' }
+    $original = 'Start-DscConfiguration -Path "$mofOutputDirectory\$environment" -Wait -Force -Verbose -ErrorAction Stop'
+    $replacement = '& (Join-Path $ProjectPath ''pipelines\scripts\Start-LocalDscConfiguration.ps1'') -Path "$mofOutputDirectory\$environment" -Wait -Force -Verbose -ErrorAction Stop'
+    $calls = @($tasks[0].FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.CommandAst] -and (
+            $node.GetCommandName() -eq 'Start-DscConfiguration' -or
+            $node.Extent.Text.StartsWith('& (Join-Path $ProjectPath ''pipelines\scripts\Start-LocalDscConfiguration.ps1'')'))
+    }, $true))
+    if ($calls.Count -ne 2) { throw 'Expected the initial and retry DSC deployment calls; owner task behavior was not changed.' }
+    foreach ($call in $calls | Sort-Object { $_.Extent.StartOffset } -Descending)
+    {
+        if ($call.Extent.Text -cnotin @($original, $replacement))
+        {
+            throw 'The DSC deployment call has custom parameters; refusing to replace its transport.'
+        }
+        $Content = $Content.Remove($call.Extent.StartOffset, $call.Extent.EndOffset - $call.Extent.StartOffset).Insert($call.Extent.StartOffset, $replacement)
+    }
+    $null = [Management.Automation.Language.Parser]::ParseInput($Content, [ref]$null, [ref]$errors)
+    if ($errors) { throw 'Generated local DSC deployment tasks failed syntax validation.' }
+    return $Content
+}
+
 function Sync-M365DscPipelineCredentialAssets
 {
     [CmdletBinding()]
@@ -56,6 +167,8 @@ function Sync-M365DscPipelineCredentialAssets
     $legacyAssets = [ordered]@{
         'pipelines\scripts\PatchMicrosoft365DscAADGroupsSettings.ps1' = 'pipelines\scripts\PatchMicrosoft365DscAADGroupsSettings.ps1'
         '.build\LegacyDscModuleTasks.ps1' = 'pipelines\scripts\LegacyDscModuleTasks.ps1'
+        '.build\PSResourceRetry.ps1' = '.build\PSResourceRetry.ps1'
+        'pipelines\scripts\Start-LocalDscConfiguration.ps1' = 'pipelines\scripts\Start-LocalDscConfiguration.ps1'
     }
     $issues = @(
         Get-M365DscPipelineCredentialAssetIssues -SourceRoot $source
@@ -83,6 +196,12 @@ function Sync-M365DscPipelineCredentialAssets
     $paths = @(Get-M365DscPipelineCredentialAssetPaths | Where-Object {
         $_ -ne 'pipelines\deltaReport.yml' -or -not $existingDeltaReport.Count
     }) + @($legacyAssets.Keys)
+    $resolverPath = Join-Path $target 'Resolve-Dependency.ps1'
+    $hasResolver = Test-Path -LiteralPath $resolverPath -PathType Leaf
+    if ($hasResolver) { $paths += 'Resolve-Dependency.ps1' }
+    $taskPath = Join-Path $target '.build\DscConfigurationTasks.ps1'
+    $hasTasks = Test-Path -LiteralPath $taskPath -PathType Leaf
+    if ($hasTasks) { $paths += '.build\DscConfigurationTasks.ps1' }
     $retiredPaths = @(
         'pipelines\Kdbx\build.yml', 'pipelines\Kdbx\buildTemplate.yml', 'pipelines\Kdbx\deltaReport.yml',
         'pipelines\Kdbx\deploymentTemplate.yml', 'pipelines\Kdbx\export.yml', 'pipelines\Kdbx\exportTemplate.yml',
@@ -120,6 +239,22 @@ function Sync-M365DscPipelineCredentialAssets
             throw "Untracked KDBX artifact '$relativePath' already exists. It will not be overwritten."
         }
     }
+    $resolverContent = if ($hasResolver)
+    {
+        ConvertTo-M365DscRetryingDependencyResolver -Content (Get-Content -LiteralPath $resolverPath -Raw -ErrorAction Stop)
+    }
+    else
+    {
+        Write-Host '[Compatibility] No Resolve-Dependency.ps1 exists; no dependency resolver was adapted.'
+    }
+    $taskContent = if ($hasTasks)
+    {
+        ConvertTo-M365DscLocalDeploymentTasks -Content (Get-Content -LiteralPath $taskPath -Raw -ErrorAction Stop)
+    }
+    else
+    {
+        Write-Host '[Compatibility] No DSC task script exists; no local deployment calls were adapted.'
+    }
     $retiredTracked = @(git -C $target ls-files -- $retiredGitPaths)
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect retired pipeline artifacts.' }
     if ($retiredTracked.Count)
@@ -129,6 +264,15 @@ function Sync-M365DscPipelineCredentialAssets
     }
     foreach ($relativePath in $paths)
     {
+        if ($relativePath -in 'Resolve-Dependency.ps1', '.build\DscConfigurationTasks.ps1')
+        {
+            $adaptedPath = Join-Path $target $relativePath
+            $adaptedContent = if ($relativePath -eq 'Resolve-Dependency.ps1') { $resolverContent } else { $taskContent }
+            $originalBytes = [IO.File]::ReadAllBytes($adaptedPath)
+            $hasBom = $originalBytes.Length -ge 3 -and $originalBytes[0] -eq 239 -and $originalBytes[1] -eq 187 -and $originalBytes[2] -eq 191
+            [IO.File]::WriteAllText($adaptedPath, $adaptedContent, [Text.UTF8Encoding]::new($hasBom))
+            continue
+        }
         $destination = Join-Path $target $relativePath
         $null = New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force
         $sourcePath = if ($legacyAssets.Contains($relativePath)) { $legacyAssets[$relativePath] } else { $relativePath }

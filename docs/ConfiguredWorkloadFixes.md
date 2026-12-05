@@ -431,6 +431,223 @@ separately from WL-001; it does not by itself mean the checkout repair failed.
   policy after the identified cause is addressed; document the verified repair
   under the appropriate owner/category before retiring any temporary code.
 
+## DEP-002 - Transient PowerShell Gallery package download failures
+
+- **Category:** External service availability failure with a workload resilience
+  mitigation. The observed HTTP 502 is not evidence that DscConfig.M365 is
+  defective or that the pinned version should change.
+- **Reproduction:** The operator's screenshot of push run **443**
+  (`20261203.1`) in Azure DevOps project **DSC** shows Prod failing in the
+  dependency-resolution portion of `InitializeModuleFolder`. `Save-PSResource`
+  receives HTTP **502 (Bad Gateway)** downloading
+  `https://www.powershellgallery.com/api/v2/package/DscConfig.M365/0.8.0-preview0001`.
+  Test and Dev build stages are green. This is separate from DSC resource
+  execution and desired-state validation.
+- **Temporary implementation:** Development's existing retry helper now accepts
+  an optional fixed retry interval while retaining exponential-backoff defaults
+  for existing callers. The legacy runtime publisher copies it to
+  `.build/PSResourceRetry.ps1`, dot-sources it after the configured resolver's
+  parameter block and replaces its two recognized direct `Save-PSResource`
+  calls with `Invoke-SavePSResourceWithRetry`. These calls specify four retries
+  (five total attempts) and exactly **30 seconds** between failures. Package
+  names, versions, prerelease flags and destination parameters are preserved.
+  The recognized old warning-only restore handler is removed: an exhausted or
+  permanent failure now propagates explicitly instead of continuing.
+- **Scope and safety:** Retries target actual worker downloads, not bootstrapper
+  URL probes or entire pipeline runs. Transient status codes include 408, 429
+  and 5xx, along with recognized transient connectivity errors. Authentication
+  and missing-package failures are not retried. There are at most four waits
+  (120 seconds total sleeping), excluding time spent in download attempts.
+  The adapter preserves surrounding resolver behavior and line endings, is
+  idempotent, and rejects unsupported call options, changed warning handlers
+  or missing/ambiguous expected restore calls before writing any files.
+  Workloads without a resolver receive an explicit no-adaptation message.
+  Contract-aware workload files are not changed.
+- **Validation evidence:** **34 focused tests passed**, covering exact
+  30-second delays, five-attempt exhaustion, HTTP 401/404 without retry,
+  nonterminating download errors, preserved package parameters, existing
+  exponential-backoff behavior, LF/CRLF adaptation idempotence, rejection of
+  unsupported owner changes, local-Git publication idempotence and the workload
+  contract boundary. Sleeps and package downloads are mocked. PowerShell parser
+  and whitespace checks pass; mocked preview messages are not hosted compilation.
+- **Publication evidence:** Published commit
+  `65cd495015c3ef7b57f93f1baa8e61805d2ee42f` to
+  `https://dev.azure.com/LibreDynamics/DSC/_git/DSC`, branch
+  `ahmed/deltareport-2x`, following the current development project settings.
+  This is project **DSC**, not the earlier **DSC79** target. Only
+  `.build/PSResourceRetry.ps1` and `Resolve-Dependency.ps1` changed. The resolver
+  matches the verified development-adapter output; Azure DevOps Git API
+  retrieval verified both committed blob identities and the remote branch tip
+  was confirmed. Pipeline YAML, dependency pins, tenant policy and unrelated
+  local development configuration edits were not changed.
+- **Runtime evidence:** The operator's screenshot of push run **447**
+  (`20261203.2`) shows the pipeline progressing through builds, successful Prod
+  deployment/validation, and successful patched-worker module initialization in
+  Test. Test then fails during DSC's WinRM connection (INV-002), not package
+  restore. The screenshot does not identify the executed commit or show a
+  transient download followed by recovery, so it does not prove retry recovery.
+  The assistant did not queue this run.
+- **Live retry validation still required:** A future transient failure should
+  show attempt counts and 30-second wait messages; persistent failure must still
+  fail the task clearly. A successful restore without a transient failure
+  verifies progress through restore, not actual retry recovery.
+- **Permanent owner-side change:** Own bounded transient retry handling around
+  the workload's actual PSResourceGet restore calls, retaining exact package
+  pins and terminal failure propagation. Prefer the upstream resolver's native
+  retry support if it provides and verifies equivalent behavior.
+- **Removal condition:** Supported owner resolver versions implement tested
+  retry behavior and fail clearly on exhaustion; then retire this legacy
+  injection and helper publication without losing download resilience.
+
+## INV-002 - Test deployment fails WinRM authentication
+
+- **Category:** Confirmed compiled-target/worker identity mismatch in run 449,
+  following the original transport/authentication failure in run 447.
+  Separate from Gallery availability and DSC resource bugs.
+- **Reproduction:** Push run **447** (`20261203.2`), project **DSC**, successfully
+  checks out source, downloads the MOF and initializes patched worker modules
+  in Test. `Start-DscConfiguration -Path` then fails twice, including the task's
+  existing delayed retry, with WinRM error `0x803380e4`. The message requires
+  HTTPS or an appropriately trusted destination when Kerberos/domain
+  authentication is unavailable. The displayed target is `LcmDSCTest`.
+- **Initial published implementation:** Development owns
+  `pipelines/scripts/Start-LocalDscConfiguration.ps1`. It requires exactly one
+  configuration MOF, rejects metadata-only input, and verifies its filename
+  against `[Environment]::MachineName` or `localhost` before opening any session.
+  For a verified local target, it creates an explicit DCOM CIM session and
+  passes that session to `Start-DscConfiguration -Path`, preserving `Wait`,
+  `Force`, and error propagation. It closes the session in `finally`; cleanup
+  failures produce a warning without hiding the deployment error. No artifact
+  is renamed or rewritten and no WinRM/TrustedHosts setting is changed.
+  A foreign/stale target is refused with actual worker, agent and environment
+  information; the helper does not turn a remote deployment into a local one.
+- **User-authorized two-digit aliases (development update):** The operator
+  subsequently authorized tolerating the two-digit project suffix difference.
+  The development helper now accepts the same `Lcm` project stem (letters and
+  hyphens) and Dev/Test/Prod environment with an optional exactly two ASCII-digit
+  suffix before the environment, case-insensitively. Examples include
+  `LcmDSCProd` / `LcmDSC79Prod` in either direction, and
+  `LcmDSC79Prod` / `LcmDSC80Prod`. The alias path also requires
+  `BUILDENVIRONMENT` to match that environment and requires `-Wait`.
+  This is not arbitrary substring matching: different project stems,
+  cross-environment names, one/three-digit suffixes relative to the unsuffixed
+  stem, FQDN extensions and missing/wrong environment selections are rejected.
+  The accepted mapping is logged as a warning. A byte-identical temporary MOF
+  copy is named for the actual worker and DSC receives an explicit local-worker
+  DCOM session; it does not attempt to contact the alias hostname. The original
+  artifact stays unchanged. Temporary files/directories are removed in `finally`
+  on success or failure, with cleanup errors reported without hiding the
+  deployment error.
+  This update is made in the development-owned helper and its tests, not as a
+  configured-checkout edit. The existing legacy asset publisher will deliver it
+  on a subsequent explicit runtime publication. The configured checkout remains
+  at the earlier strict-identity commit
+  `dfdc5ff4eaf1f259f78cc8fdd4da2a8b8aded2bb`; no new push or pipeline run was
+  performed for this development-only change.
+- **Alias update validation:** **57 focused tests passed**, including 18 new
+  alias cases covering both mapping directions, different two-digit values,
+  Dev/Test/Prod and case-insensitive environment matching, rejected near-matches,
+  byte-preserving local-name staging, synchronous execution and cleanup on
+  deployment/session failures. Cleanup warnings preserve the primary error.
+  Existing exact-match/localhost behavior, task adaptation, publisher
+  idempotence and contract boundaries still pass. Platform identity and the
+  temporary root are substituted only in test copies; production exposes no
+  machine-identity override. Windows PowerShell 5.1 parser and whitespace checks
+  pass. The configured checkout's unchanged commit and clean state were verified.
+  No live deployment is claimed.
+- **Development integration:** The development task uses the helper for its two
+  push attempts. `lab/Azure/PipelineCredentials.ps1` publishes the helper and
+  narrowly replaces only the two recognized push calls in the legacy owner's
+  `.build/DscConfigurationTasks.ps1`. It preserves owner imports, initialization,
+  retry timing, reapply and validation. Adaptation is idempotent and preserves
+  line endings and UTF-8 BOM; custom transport/call shapes or ambiguous tasks
+  stop before publication writes. Contract-aware workloads are not modified.
+- **Pre-repair source evidence:** The configured DSC task called
+  `Start-DscConfiguration -Path` without an explicit CIM session or credentials.
+  The compiled MOF filename determines the target in this mode. Workload node
+  names incorporate the configured project name. Deployment agent selection
+  uses `buildEnvironment` demands, not a specific computer-name match. These
+  mechanisms permit a target/worker mismatch but do not establish that one
+  occurred. Prod deployment and validation are green in the screenshot.
+- **Subsequent runtime evidence:** The operator's screenshot of push run **449**
+  (`20261203.3`) shows the published local helper executing in the Prod
+  deployment. It refuses MOF target `LcmDSCProd` because the actual worker and
+  `Agent.MachineName` are `LcmDSC79Prod`. The existing outer task retries after
+  24 seconds, then reports the same identity error. No configuration was applied
+  by either guarded attempt. This proves an identity mismatch and execution of
+  the safeguard, not successful DCOM deployment or the exact run source SHA.
+  The screenshot includes Prod, Test and Dev stages, rather than a Test-only
+  selection.
+- **Naming trace:** Both development and configured public settings currently
+  specify `ProjectName: DSC` and `AgentPoolName: DSC`. The configured
+  `source/BuildAgents/Prod/LcmProd.yml` derives its node name from that project
+  name, producing `LcmDSCProd`. Development VM naming likewise uses
+  `Lcm<ProjectName><Environment>`. The deployment template demands only the
+  matching `buildEnvironment`, not a machine-name match. Therefore those
+  demands do not exclude an environment-matching `DSC79` worker from this job.
+  The screenshot does not establish whether the old worker was intentionally
+  reused, whether correctly named workers exist, or why that registration is
+  in the selected pool.
+- **Original transport validation:** **110 focused and dependent regression tests passed**,
+  including 13 new
+  transport/adapter cases. Coverage includes machine-name and localhost targets,
+  explicit DCOM/session selection, unchanged artifacts, remote/missing/multiple/
+  metadata-only rejection, deployment/session failures, session cleanup,
+  LF/CRLF and adapter idempotence, custom transport rejection, local-Git
+  publication idempotence, contract boundaries and existing pinned-module hooks.
+  Shared-pipeline and workload-runtime regression suites also passed; their
+  preview API responses are mocked, not hosted YAML compilation evidence.
+  CIM and deployment calls are mocked; no local LCM or tenant was changed.
+  Windows PowerShell 5.1 accepts the helper syntax and exposes the required
+  `Start-DscConfiguration -Path -CimSession` parameter set and DCOM session
+  options. PowerShell parser and whitespace checks pass.
+- **Publication evidence:** Published commit
+  `dfdc5ff4eaf1f259f78cc8fdd4da2a8b8aded2bb` to
+  `https://dev.azure.com/LibreDynamics/DSC/_git/DSC`, branch
+  `ahmed/deltareport-2x`. Only `.build/DscConfigurationTasks.ps1` and
+  `pipelines/scripts/Start-LocalDscConfiguration.ps1` changed. The development
+  publisher performed the commit/push; unrelated runtime assets were checked
+  for equality beforehand and the existing owner delta-report entrypoint was
+  preserved. Azure DevOps Git API verified both hosted blob identities, and
+  the remote branch tip and clean configured checkout were confirmed.
+  Upstream GitHub, pipeline YAML, tenant policy and project configuration were
+  not changed by this repair.
+- **Operational guidance before the alias update:** Inspect the configured Azure
+  DevOps pool `DSC` and its agent machine names/capabilities. Under the current
+  naming model, the expected machines are `LcmDSCDev`, `LcmDSCTest` and
+  `LcmDSCProd`. Ensure the intended environment jobs can select the corresponding
+  correctly named worker, rather than the old `DSC79` machines. If these workers
+  do not exist, the development bootstrapper's Create Agent VMs and Agent Setup
+  operations provision/register workers for the current project; these are
+  infrastructure-changing operations and were not run automatically.
+  Do not disable shared workers indiscriminately, change `ProjectName` back
+  merely to alter MOF names, rename a MOF, or bypass the identity guard.
+  Intentional reuse of the `DSC79` workers requires a deliberate target mapping
+  and verification of their environment/tenant binding before changing source.
+- **Updated retry guidance:** Once the development alias helper is explicitly
+  published, the authorized two-digit naming difference no longer requires
+  renaming or recreating a worker. Verify the selected worker's environment/
+  tenant binding, select Test only, and queue a new push run containing that
+  publication. All other identity mismatches still require correction.
+- **Live verification still required:** The assistant queued neither run.
+  Correct the worker/target alignment or publish the authorized alias helper
+  first, then run an isolated
+  Test push from the published branch. A same-worker MOF should log its verified
+  identity and explicit DCOM transport, then pass deployment and validation.
+  If the new diagnostic reports a mismatch outside the allowed two-digit alias,
+  correct stale node naming or Test agent capabilities and rebuild the MOF;
+  do not bypass the guard.
+  Intentionally remote targets need owner-managed authenticated transport.
+  Neither the screenshot nor mocked tests establish that DCOM works on the
+  actual worker or that the original failure is resolved end-to-end.
+- **Permanent owner-side change:** Make the deployment target and supported
+  transport explicit, with identity checks rather than implicit workgroup
+  hostname authentication. Own an equivalent tested local transport helper
+  when the compiled node is the deployment worker.
+- **Removal condition:** The owner implements equivalent target/transport
+  safeguards, and a new isolated Test deployment and validation pass. Then
+  retire the compatibility call-site adaptation and helper publication.
+
 ## Further dependency findings
 
 See [the upstream change register](upstream-changes.md) for DSC engine, composite,

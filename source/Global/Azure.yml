@@ -1,20 +1,20 @@
 Environments:
   Prod:
-    HasExchangeOnline: false
     AzTenantName: M365x26405335.onmicrosoft.com
+    HasExchangeOnline: false
     HasSharePointOnline: false
     Identities:
     - Name: M365DscSetupApplication
     - Name: M365DscLcmApplication
     - Name: M365DscExportApplication
   Test:
-    HasExchangeOnline: false
     AzTenantName: M365CPI39455860.onmicrosoft.com
-    HasSharePointOnline: false
+    HasExchangeOnline: false
     Identities:
     - Name: M365DscSetupApplication
     - Name: M365DscLcmApplication
     - Name: M365DscExportApplication
+    HasSharePointOnline: false
   Dev:
     AzTenantName: M365CPI11201633.onmicrosoft.com
     HasSharePointOnline: false

@@ -115,6 +115,33 @@ patch the restored, workload-pinned module before copying, then compare the
 installed pinned class file with that patched source. A mismatch fails
 initialization rather than accepting a failed copy. Contract-aware workloads
 own their dependency fixes and do not receive these legacy assets or hooks.
+For legacy workloads with `Resolve-Dependency.ps1`, the runtime publisher also
+supplies `.build\PSResourceRetry.ps1` and narrowly adapts the two recognized
+PSResourceGet restore calls. Each call retries transient failures up to five
+attempts with fixed 30-second intervals, preserving its package parameters.
+Unsupported owner restore options or customized warning handlers stop
+adaptation before files are changed. Reconfiguration is idempotent; the complete
+resolver is not replaced with the development version. Contract-aware workloads
+remain responsible for their own restore resilience. No pipeline or tenant
+operation is retried by this download-level mitigation.
+For recognized legacy `StartDscConfiguration` tasks, the publisher narrowly
+adapts the initial and retry push calls to a development-owned
+`pipelines\scripts\Start-LocalDscConfiguration.ps1` helper. It requires exactly
+one configuration MOF whose filename matches the current machine or `localhost`.
+It also accepts a narrow legacy alias: the same `Lcm` project stem (letters and
+hyphens) and Dev/Test/Prod suffix, differing only by an optional exactly two-digit
+project suffix, such as `LcmDSCProd` and `LcmDSC79Prod`. Alias deployment additionally
+requires `BUILDENVIRONMENT` to match that suffix and requires `-Wait`. It logs a
+warning, stages a byte-identical MOF copy under the actual local machine's name,
+and supplies an explicit DCOM CIM session to that local machine, never the alias.
+The original artifact is unchanged. The temporary file/directory and session are
+cleaned up after success or failure; cleanup failures are reported.
+This avoids implicit WinRM workgroup authentication without changing TrustedHosts.
+Other mismatches stop with an actionable diagnostic; intentional remote deployment
+requires owner-managed authentication.
+Custom deployment call shapes are rejected before publication. Owner imports,
+retry timing, reapply and validation tasks remain unchanged. Contract-aware
+workloads own their transport and do not receive this adaptation.
 It does not copy an operator database, provision from the imported checkout,
 or require matching provisioning/workload dependency manifests.
 This compatibility path is intentionally distinct from the contract-aware path:

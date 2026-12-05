@@ -261,8 +261,29 @@ Describe 'Workload integration contract and legacy layout' {
             New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
             Copy-Item -LiteralPath (Join-Path $development $path) -Destination $destination
         }
-        'owner task script' | Set-Content -LiteralPath "$root\.build\DscConfigurationTasks.ps1"
-        $ownerHash = (Get-FileHash "$root\.build\DscConfigurationTasks.ps1").Hash
+        $ownerTasks = @'
+task StartDscConfiguration {
+    # owner setup remains
+    try {
+        Start-DscConfiguration -Path "$mofOutputDirectory\$environment" -Wait -Force -Verbose -ErrorAction Stop
+    }
+    catch {
+        Start-DscConfiguration -Path "$mofOutputDirectory\$environment" -Wait -Force -Verbose -ErrorAction Stop
+    }
+}
+task OwnerTask {}
+'@
+        $ownerTasks | Set-Content -LiteralPath "$root\.build\DscConfigurationTasks.ps1"
+        @'
+param()
+Save-PSResource @savePowerShellGetParameters
+Save-PSResource @savePSResourceParameters -ErrorVariable 'savePSResourceError'
+if ($savePSResourceError)
+{
+    Write-Warning -Message 'Save-PSResource could not save (replace) one or more dependencies. This can be due to the module is loaded into the session (and referencing assemblies). Close the current session and open a new session and try again.'
+}
+'@ | Set-Content -LiteralPath "$root\Resolve-Dependency.ps1"
+        $expectedTasks = ConvertTo-M365DscLocalDeploymentTasks -Content (Get-Content "$root\.build\DscConfigurationTasks.ps1" -Raw)
         $origin = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).git"
         Invoke-TestWorkloadGit -Arguments @('init', '--bare', '--initial-branch=main', $origin) | Out-Null
         Invoke-TestWorkloadGit -Arguments @('init', '--initial-branch=main', $root) | Out-Null
@@ -276,14 +297,51 @@ Describe 'Workload integration contract and legacy layout' {
         Sync-M365DscPipelineCredentialAssets -SourceRoot $development -TargetRoot $root -Branch main
         $commit = Invoke-TestWorkloadGit -Arguments @('-C', $root, 'rev-parse', 'HEAD')
         @(Invoke-TestWorkloadGit -Arguments @('-C', $root, 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD')) |
-            Should -Be @('.build/LegacyDscModuleTasks.ps1', 'pipelines/scripts/PatchMicrosoft365DscAADGroupsSettings.ps1')
+            Should -Be @('.build/DscConfigurationTasks.ps1', '.build/LegacyDscModuleTasks.ps1', '.build/PSResourceRetry.ps1', 'Resolve-Dependency.ps1', 'pipelines/scripts/PatchMicrosoft365DscAADGroupsSettings.ps1', 'pipelines/scripts/Start-LocalDscConfiguration.ps1')
         (Get-FileHash "$root\.build\LegacyDscModuleTasks.ps1").Hash |
             Should -Be (Get-FileHash "$development\pipelines\scripts\LegacyDscModuleTasks.ps1").Hash
-        (Get-FileHash "$root\.build\DscConfigurationTasks.ps1").Hash | Should -Be $ownerHash
+        (Get-Content "$root\.build\DscConfigurationTasks.ps1" -Raw) | Should -BeExactly $expectedTasks
         Sync-M365DscPipelineCredentialAssets -SourceRoot $development -TargetRoot $root -Branch main
         Invoke-TestWorkloadGit -Arguments @('-C', $root, 'rev-parse', 'HEAD') | Should -Be $commit
         Invoke-TestWorkloadGit -Arguments @("--git-dir=$origin", 'rev-parse', 'main') | Should -Be $commit
         Invoke-TestWorkloadGit -Arguments @('-C', $root, 'status', '--porcelain') | Should -BeNullOrEmpty
+    }
+
+    Describe 'Legacy dependency resolver retry adaptation' {
+        BeforeAll {
+            $original = @'
+param([string]$OwnerOption)
+# owner behavior stays
+Save-PSResource @savePowerShellGetParameters
+Save-PSResource @savePSResourceParameters -ErrorVariable 'savePSResourceError'
+if ($savePSResourceError)
+{
+    Write-Warning -Message 'Save-PSResource could not save (replace) one or more dependencies. This can be due to the module is loaded into the session (and referencing assemblies). Close the current session and open a new session and try again.'
+}
+Write-Output $OwnerOption
+'@
+        }
+        It 'Preserves owner behavior, injects both wrappers, and is byte-idempotent for <Ending> files' -ForEach @(
+            @{ Ending = 'LF'; Newline = "`n" }, @{ Ending = 'CRLF'; Newline = "`r`n" }
+        ) {
+            $inputText = $original.Replace("`r`n", "`n").Replace("`n", $Newline)
+            $result = ConvertTo-M365DscRetryingDependencyResolver -Content $inputText
+            $result | Should -Match '# owner behavior stays'
+            $result | Should -Match 'Write-Output \$OwnerOption'
+            $result | Should -Not -Match 'savePSResourceError'
+            ([regex]::Matches($result, '-RetryCount 4 -RetryIntervalSeconds 30')).Count | Should -Be 2
+            ([regex]::Matches($result, [regex]::Escape('.build\PSResourceRetry.ps1'))).Count | Should -Be 1
+            $result.IndexOf('.build\PSResourceRetry.ps1') | Should -BeLessThan $result.IndexOf('Invoke-SavePSResourceWithRetry')
+            (ConvertTo-M365DscRetryingDependencyResolver -Content $result) | Should -BeExactly $result
+            if ($Ending -eq 'CRLF') { $result.Replace("`r`n", '') | Should -Not -Match "`n" }
+        }
+        It 'Refuses customized restore calls, warning handlers, and missing restore sites' -ForEach @(
+            @{ Old = 'Save-PSResource @savePowerShellGetParameters'; New = 'Save-PSResource @savePowerShellGetParameters -Repository Custom' }
+            @{ Old = 'Write-Warning -Message'; New = 'Write-Error -Message' }
+            @{ Old = 'Save-PSResource @savePowerShellGetParameters'; New = '' }
+        ) {
+            { ConvertTo-M365DscRetryingDependencyResolver -Content $original.Replace($Old,$New) } | Should -Throw
+        }
     }
 
     It 'Reads the selected Git revision contract rather than trusting a different working-copy manifest' {

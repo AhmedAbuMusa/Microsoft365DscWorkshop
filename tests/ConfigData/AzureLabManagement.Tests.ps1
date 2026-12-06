@@ -594,13 +594,28 @@ Describe 'Azure lab menu and dispatch' {
         $invocation.ScriptPath | Should -Be (Join-Path $fixtureRoot 'lab\Azure\88 Start Workers.ps1')
     }
 
-    It 'Prompts for mandatory YAML preview inputs and preserves a singleton environment array' {
-        foreach ($answer in '', '1', 'Test', 'feature/lab') { $answers.Enqueue($answer) }
+    It 'Preserves a singleton YAML environment array and defers branch selection to the isolated preview script' {
+        $answers.Enqueue('Test')
         Invoke-M365DscAzureLabOperation -Id yaml
         $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json
         @($invocation.Arguments.EnvironmentName).Count | Should -Be 1
         $invocation.Arguments.EnvironmentName[0] | Should -Be Test
-        $invocation.Arguments.PipelineBranch | Should -Be 'feature/lab'
+        $invocation.Arguments.PSObject.Properties.Name | Should -Not -Contain PipelineBranch
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Accepts Enter for all YAML environments without retrying or prompting for a branch name' {
+        $answers.Enqueue('')
+        Invoke-M365DscAzureLabOperation -Id yaml
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json
+        $invocation.Arguments.PSObject.Properties.Name | Should -Not -Contain EnvironmentName
+        $invocation.Arguments.PSObject.Properties.Name | Should -Not -Contain PipelineBranch
+        Should -Invoke Write-Host -ModuleName AzureLabManagement -Times 1 -Exactly -ParameterFilter {
+            $Object -eq 'Environment scope: ALL configured environments'
+        }
+        Should -Invoke Read-Host -ModuleName AzureLabManagement -Times 1 -Exactly -ParameterFilter { $Prompt -eq 'Environments' }
+        Should -Invoke Read-Host -ModuleName AzureLabManagement -Times 0 -Exactly -ParameterFilter { $Prompt -like 'Input retry:*' }
+        $answers.Count | Should -Be 0
     }
 
     It 'Validates pipeline names instead of silently defaulting an invalid selection' {

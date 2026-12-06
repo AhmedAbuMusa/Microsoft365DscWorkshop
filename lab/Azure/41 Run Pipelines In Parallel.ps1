@@ -61,6 +61,7 @@ if (-not $PSCmdlet.ShouldProcess("$organizationName/$projectName/$($datum.Global
 }
 Write-Host "Using selected pipeline branch '$branchRef'. Azure DevOps runs the branch's pushed version; uncommitted local changes are not included."
 $projectPath = [System.Uri]::EscapeDataString($projectName)
+$apiRoot = "https://dev.azure.com/$organizationName/$projectPath/_apis"
 $pipelineRuns = [System.Collections.Generic.List[object]]::new()
 $dependencies = @{
     deltaReport = @('export')
@@ -84,6 +85,8 @@ foreach ($pipelineName in $PipelineNames)
         MonitorFailures = 0
         MonitorError    = $null
         LastKnownState  = $null
+        Progress        = $null
+        ProgressError   = $null
         DependsOn  = @($dependencies[$pipelineName] | Where-Object { $_ -in $PipelineNames } |
             ForEach-Object { "M365DSC $_" })
     })
@@ -127,6 +130,13 @@ while (@($pipelineRuns | Where-Object { $_.State -notin $terminalStates }).Count
             $pipelineRun.Result = $run.result
             $pipelineRun.MonitorFailures = 0
             $pipelineRun.MonitorError = $null
+            if ($run.state -ne 'completed')
+            {
+                $progress = Get-M365DscPipelineRunProgress -ApiRoot $apiRoot -RunId $pipelineRun.RunId `
+                    -PreviousError $pipelineRun.ProgressError
+                $pipelineRun.Progress = $progress.Summary
+                $pipelineRun.ProgressError = $progress.Error
+            }
         }
         catch
         {
@@ -237,7 +247,12 @@ while (@($pipelineRuns | Where-Object { $_.State -notin $terminalStates }).Count
             {
                 $pipelineStatus = "$pipelineStatus (poll retry $($pipelineRun.MonitorFailures))"
             }
-            "$($pipelineRun.Name -replace '^M365DSC ', ''):$pipelineStatus"
+            $progressLine = "$($pipelineRun.Name -replace '^M365DSC ', ''):$pipelineStatus"
+            if ($pipelineRun.State -notin $terminalStates -and $pipelineRun.Progress)
+            {
+                $progressLine += "`n    $($pipelineRun.Progress)"
+            }
+            $progressLine
         }
         $progressSnapshot = "$completedRuns/$totalRuns`n" + ($progressLines -join "`n")
 

@@ -324,6 +324,11 @@ Check the configured Azure DevOps agent pool to confirm that the new agents appe
 
 ## 1.5. Running the Pipeline
 
+See the [consolidated pipeline and workflow guide](PipelineWorkflows.md) for
+all six pipelines, constituent files/configuration, input/output consumers,
+dependency graphs, and safe environment selection. The details below describe
+the linked local templates; workload-owned definitions can differ.
+
 The [20 Configure AzDo Project.ps1](../lab/AutomatedLab/20%20Configure%20AzDo%20Project.ps1) script creates these six runnable pipelines:
 
 - `M365DSC build`
@@ -338,6 +343,10 @@ The [pipelines folder](../pipelines/) also contains YAML templates used by these
 The `M365DSC test` pipeline builds and applies the configuration for the selected
 environment(s) before validating deployment. It changes tenant configuration;
 run it only for environments where you intend to apply the current DSC definition.
+This describes the local template. The configured workload baseline reviewed in
+the [pipeline and workflow guide](PipelineWorkflows.md) instead initializes
+modules and tests the existing LCM configuration without applying tenant changes.
+Inspect the selected hosted YAML before assuming either behavior.
 
 ### `M365DSC deltaReport`
 
@@ -347,30 +356,29 @@ resource configurations, compares the selected source tenant with every other
 exported tenant, and publishes the resulting HTML reports as the `DeltaReport`
 pipeline artifact.
 
-The **Source tenant of the delta report** parameter defaults to the configured
-Dev tenant, `MngEnvMCAP289781.onmicrosoft.com`. The value must exactly match a
-tenant folder name in the export, and the export must contain that source tenant
-and at least one destination tenant. Change the parameter when using a different
-source tenant or after updating the Dev tenant in `source/Global/Azure.yml`.
+The **Source tenant of the delta report** parameter's default is defined by the
+selected workload branch. Its value must exactly match a tenant folder name in
+the export, and the export must contain that source tenant and at least one
+destination tenant. Select the intended source snapshot explicitly when its
+tenant differs from the branch's default.
 
 When **Replace tenant identifiers with environment names** is enabled, the
-report's HTML content and filenames replace configured tenant domains and
-tenant GUIDs with their environment keys. The build agent must have
-`BuildEnvironment` set and managed-identity access to that environment's Key
-Vault. The task fails closed when it cannot map an exported tenant to the
-authorized environment; configure a separate tenant-authorized report run for
-each environment. This option is disabled by default.
+report's HTML content and filenames replace configured tenant identifiers with
+their environment keys using the public mapping in `source/Global/Azure.yml`.
+The task fails closed when it cannot map an exported tenant to a configured
+environment. It does not access Key Vault. This option is disabled by default
+and is available in the local template, not the reviewed configured workload
+entry point.
 
 To test the comparison workflow when only one real tenant is available, enable
 **Create a synthetic destination tenant (test only)** when queuing the run.
 This copies the selected source tenant's exported configuration files to a
 temporary `delta-report-test.onmicrosoft.com` folder on the pipeline agent. It
-then changes one quoted string property in the copied configuration, preferring
-`DisplayName`, then `Description`, and then another non-secret literal property.
-It appends `[synthetic delta test]` to that property's value. The source export
-remains unchanged, and the resulting HTML report should show this intentional
-configuration difference. The pipeline fails with a clear error if it cannot
-find a suitable string property to change.
+then changes copied properties to introduce differences for the resources listed
+in the export configuration. The source export remains unchanged, and the
+resulting HTML reports should show the intentional differences. The pipeline
+fails if it cannot create the required synthetic differences. This option is
+also specific to the local template rather than the reviewed workload entry point.
 
 This option does not create a real tenant, Azure subscription, or worker VM, and
 the synthetic configuration is for report testing only; do not use it to apply

@@ -1,19 +1,35 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$PipelineBranch,
-    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z][A-Za-z0-9_]*$')][string[]]$EnvironmentName
+    [Parameter()][string]$PipelineBranch,
+    [Parameter()][ValidatePattern('^[A-Za-z][A-Za-z0-9_]*$')][string[]]$EnvironmentName
 )
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\..\InteractiveInput.ps1"
+. "$PSScriptRoot\PipelineRuns.ps1"
 Import-Module VSTeam -RequiredVersion '7.15.2' -ErrorAction Stop
 Import-Module "$PSScriptRoot\AzHelpers.psm1" -Force -ErrorAction Stop
 $datum = New-DatumStructure -DefinitionFile "$PSScriptRoot\..\..\source\Datum.yml"
+$configuredEnvironments = @($datum.Global.Azure.Environments.Keys | ForEach-Object { [string]$_ })
+if ($configuredEnvironments.Count -eq 0)
+{
+    throw 'Configure at least one environment in Azure.yml before validating pipeline YAML.'
+}
+if (-not $EnvironmentName) { $EnvironmentName = $configuredEnvironments }
+$unknownEnvironments = @($EnvironmentName | Where-Object { $_ -notin $configuredEnvironments })
+if ($unknownEnvironments.Count)
+{
+    throw "Unknown environments: $($unknownEnvironments -join ', '). Available configured environments: $($configuredEnvironments -join ', '). No YAML previews were requested."
+}
 $datum = Get-M365DscProjectSecrets -Datum $datum -CredentialType personal-access-token
 $settings = $datum.Global.ProjectSettings
 Set-VSTeamAccount -Account "https://dev.azure.com/$($settings.OrganizationName)" `
     -PersonalAccessToken $settings.PersonalAccessToken -ErrorAction Stop
-$pipelines = @((Invoke-VSTeamRequest -Area pipelines -Version 7.1 -Method Get -ProjectName $settings.ProjectName).value)
-foreach ($name in 'build', 'export', 'push', 'reapply', 'test', 'deltaReport')
+$pipelineNames = @('build', 'export', 'push', 'reapply', 'test', 'deltaReport')
+$pipelines = @(Get-M365DscPipelineRunDefinition -Settings $settings -PipelineNames $pipelineNames)
+$PipelineBranch = Select-M365DscPipelineRunBranch -Settings $settings `
+    -RepositoryId $pipelines[0].repository.id -RequestedBranch $PipelineBranch
+foreach ($name in $pipelineNames)
 {
     $pipeline = @($pipelines | Where-Object name -EQ "M365DSC $name")
     if ($pipeline.Count -ne 1) { throw "Exactly one pipeline 'M365DSC $name' is required for YAML validation." }

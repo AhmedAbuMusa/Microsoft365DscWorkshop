@@ -286,19 +286,40 @@ Describe 'Azure DevOps pipeline YAML preview' {
         function New-DatumStructure { param($DefinitionFile) }
         function Get-M365DscProjectSecrets { param($Datum, $CredentialType) }
         function Set-VSTeamAccount { param($Account, $PersonalAccessToken) }
-        function Invoke-VSTeamRequest { param($Area, $Id, $Version, $ProjectName, $Method, $ContentType, $Body) }
+        function Get-VSTeamGitRepository { param($Name, $ProjectName) }
+        function Invoke-VSTeamRequest { param($Url, $Area, $Id, $Version, $ProjectName, $Method, $ContentType, $Body) }
         $previewScript = "$PSScriptRoot\..\..\lab\Azure\21 Test Pipeline YAML.ps1"
     }
     BeforeEach {
         $global:M365DscTestPreviews = [System.Collections.Generic.List[object]]::new()
         Mock Import-Module {}
-        Mock New-DatumStructure { @{ Global = @{ ProjectSettings = @{ OrganizationName='Synthetic'; ProjectName='Workshop'; PersonalAccessToken='synthetic-pat' } } } }
-        Mock Get-M365DscProjectSecrets {}
+        $configuredEnvironments = [ordered]@{ Dev=@{}; Test=@{}; Prod=@{} }
+        $pipelineNames = @('build','export','push','reapply','test','deltaReport')
+        $pipelineDefinitions = @(for ($index = 0; $index -lt $pipelineNames.Count; $index++) {
+            @{ id=($index + 1); name="M365DSC $($pipelineNames[$index])"; process=@{ type=2 }
+                repository=@{ id='synthetic-repository-id'; type='TfsGit' } }
+        })
+        Mock New-DatumStructure { @{ Global = @{
+            ProjectSettings = @{ OrganizationName='Synthetic'; ProjectName='Workshop'; RepositoryName='Workload'; PersonalAccessToken='synthetic-pat' }
+            Azure = @{ Environments = $configuredEnvironments }
+        } } }
+        Mock Get-M365DscProjectSecrets { $Datum }
         Mock Set-VSTeamAccount {}
+        Mock Get-VSTeamGitRepository { @{ id='synthetic-repository-id'; name='Workload' } }
+        Mock Read-Host { throw "Unexpected prompt: $Prompt" }
+        Mock Write-Host {}
         Mock Invoke-VSTeamRequest {
             if ($Method -eq 'Get')
             {
-                @{ value = @(foreach ($name in 'build','export','push','reapply','test','deltaReport') { @{ id=($name.Length + 1); name="M365DSC $name" } }) }
+                if ($Url -match '/build/definitions/(\d+)\?')
+                {
+                    return $pipelineDefinitions | Where-Object id -EQ ([int]$Matches[1])
+                }
+                if ($Url -match '/stats/branches\?')
+                {
+                    return @{ value = @(@{ name='main' }, @{ name='feature/unified' }, @{ name='archive/old' }) }
+                }
+                @{ value = $pipelineDefinitions }
             }
             else
             {
@@ -340,6 +361,51 @@ Describe 'Azure DevOps pipeline YAML preview' {
         { & $previewScript -PipelineBranch main -EnvironmentName Dev } | Should -Throw '*compiled YAML*'
         Mock Invoke-VSTeamRequest { throw 'Synthetic YAML compile failure' } -ParameterFilter { $Method -eq 'Post' }
         { & $previewScript -PipelineBranch main -EnvironmentName Dev } | Should -Throw '*Synthetic YAML compile failure*'
+    }
+
+    It 'Defaults omitted environments to every configured environment without requesting input' {
+        & $previewScript -PipelineBranch feature/unified
+        $global:M365DscTestPreviews | Should -HaveCount 21
+        @($global:M365DscTestPreviews | Where-Object { $_.templateParameters.environments -ceq '["Dev","Test","Prod"]' }) | Should -HaveCount 5
+        foreach ($environment in $configuredEnvironments.Keys)
+        {
+            $selection = ConvertTo-Json -InputObject @($environment) -Compress
+            @($global:M365DscTestPreviews | Where-Object { $_.templateParameters.environments -ceq $selection }) | Should -HaveCount 5
+        }
+        Should -Invoke Read-Host -Times 0 -Exactly
+    }
+
+    It 'Lists all hosted branches and previews the numbered selection' {
+        Mock Read-Host { '2' } -ParameterFilter { $Prompt -like 'Select pipeline branch*' }
+        & $previewScript -EnvironmentName Test
+        foreach ($preview in $global:M365DscTestPreviews)
+        {
+            $preview.resources.repositories.self.refName | Should -Be refs/heads/feature/unified
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { $Object -eq '[1] archive/old' }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { $Object -eq '[2] feature/unified' }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { $Object -eq '[3] main' }
+        Should -Invoke Read-Host -Times 1 -Exactly -ParameterFilter { $Prompt -like 'Select pipeline branch*' }
+    }
+
+    It 'Cancels hosted branch selection before requesting any YAML previews' {
+        Mock Read-Host { 'q' } -ParameterFilter { $Prompt -like 'Select pipeline branch*' }
+        { & $previewScript } | Should -Throw '*Input cancelled*'
+        $global:M365DscTestPreviews | Should -HaveCount 0
+        Should -Invoke Invoke-VSTeamRequest -Times 0 -Exactly -ParameterFilter { $Method -eq 'Post' }
+    }
+
+    It 'Rejects an unknown environment before authenticating or requesting previews' {
+        { & $previewScript -EnvironmentName Unknown -PipelineBranch main } | Should -Throw '*Unknown environments: Unknown*'
+        Should -Invoke Set-VSTeamAccount -Times 0 -Exactly
+        Should -Invoke Invoke-VSTeamRequest -Times 0 -Exactly
+    }
+
+    It 'Rejects an empty configured environment list instead of validating an empty selection' {
+        $configuredEnvironments.Clear()
+        { & $previewScript -PipelineBranch main } | Should -Throw '*Configure at least one environment*'
+        Should -Invoke Set-VSTeamAccount -Times 0 -Exactly
+        Should -Invoke Invoke-VSTeamRequest -Times 0 -Exactly
     }
 }
 

@@ -14,27 +14,55 @@ Describe 'Identity-checked local DSC deployment' {
         $localName = [Environment]::MachineName
         Mock New-CimSessionOption { 'dcom-options' }
         Mock New-CimSession { [pscustomobject]@{ Id = 'local-session' } }
-        Mock Start-DscConfiguration {}
+        $observation = @{}
+        Mock Start-DscConfiguration {
+            $observation.Path = $Path
+            $observation.Mofs = @(Get-ChildItem -LiteralPath $Path -Filter '*.mof')
+            $observation.Content = [IO.File]::ReadAllBytes($observation.Mofs[0].FullName)
+        }
         Mock Remove-CimSession {}
         Mock Write-Host {}
     }
 
-    It 'Uses an explicit DCOM session for a verified <TargetKind> MOF and preserves its content' -ForEach @(
-        @{ TargetKind = 'machine-name' }, @{ TargetKind = 'localhost' }
+    It 'Uses hostname-free local CIM for a verified <TargetKind> <Encoding> MOF without rewriting it' -ForEach @(
+        @{ TargetKind = 'machine-name'; Encoding = 'utf-8' }
+        @{ TargetKind = 'localhost'; Encoding = 'utf-8' }
+        @{ TargetKind = 'machine-name'; Encoding = 'utf-16' }
+        @{ TargetKind = 'localhost'; Encoding = 'utf-16' }
     ) {
         $target = if ($TargetKind -eq 'localhost') { 'localhost' } else { $localName.ToLowerInvariant() }
         $mofPath = Join-Path $directory "$target.mof"
-        'compiled configuration' | Set-Content -LiteralPath $mofPath
+        $textEncoding = [Text.Encoding]::GetEncoding($Encoding)
+        $bytes = $textEncoding.GetBytes('compiled configuration')
+        if ($Encoding -eq 'utf-16') { $bytes = [byte[]]($textEncoding.GetPreamble() + $bytes) }
+        [IO.File]::WriteAllBytes($mofPath, $bytes)
         $hash = (Get-FileHash $mofPath).Hash
         & $scriptPath -Path $directory -Wait -Force
 
-        Should -Invoke New-CimSessionOption -Times 1 -Exactly -ParameterFilter { $Protocol -eq 'Dcom' }
-        Should -Invoke New-CimSession -Times 1 -Exactly -ParameterFilter { $ComputerName -ceq $target -and $SessionOption -eq 'dcom-options' }
+        Should -Invoke New-CimSessionOption -Times 0
+        Should -Invoke New-CimSession -Times 1 -Exactly -ParameterFilter { -not $ComputerName -and -not $SessionOption }
         Should -Invoke Start-DscConfiguration -Times 1 -Exactly -ParameterFilter {
-            $Path -eq $directory -and $CimSession.Id -eq 'local-session' -and $Wait -and $Force
+            $CimSession.Id -eq 'local-session' -and $Wait -and $Force
+        }
+        $observation.Mofs.Count | Should -Be 1
+        $observation.Mofs[0].Name | Should -BeExactly 'localhost.mof'
+        $observation.Content | Should -Be $bytes
+        if ($TargetKind -eq 'localhost') {
+            $observation.Path | Should -Be $directory
+        }
+        else {
+            $observation.Path | Should -Not -Be $directory
+            Test-Path -LiteralPath $observation.Path | Should -BeFalse
         }
         Should -Invoke Remove-CimSession -Times 1 -Exactly -ParameterFilter { $CimSession.Id -eq 'local-session' }
         (Get-FileHash $mofPath).Hash | Should -Be $hash
+    }
+
+    It 'Requires synchronous deployment before staging a machine-named MOF' {
+        'configuration' | Set-Content -LiteralPath (Join-Path $directory "$localName.mof")
+        { & $scriptPath -Path $directory } | Should -Throw '*requires -Wait*'
+        Should -Invoke New-CimSession -Times 0
+        Should -Invoke Start-DscConfiguration -Times 0
     }
 
     It 'Refuses a remote or stale MOF target before opening a session' {
@@ -65,8 +93,8 @@ Describe 'Identity-checked local DSC deployment' {
 
     It 'Does not apply configuration when session creation fails' {
         'configuration' | Set-Content -LiteralPath (Join-Path $directory 'localhost.mof')
-        Mock New-CimSession { throw 'Synthetic DCOM failure' }
-        { & $scriptPath -Path $directory } | Should -Throw '*Synthetic DCOM failure*'
+        Mock New-CimSession { throw 'Synthetic local CIM failure' }
+        { & $scriptPath -Path $directory } | Should -Throw '*Synthetic local CIM failure*'
         Should -Invoke Start-DscConfiguration -Times 0
         Should -Invoke Remove-CimSession -Times 0
     }
@@ -117,7 +145,7 @@ Describe 'Two-digit local worker aliases' {
         $env:BUILDENVIRONMENT = $previousEnvironment
     }
 
-    It 'Accepts <Target> on <Worker> only through a temporary local-named copy' -ForEach @(
+    It 'Accepts <Target> on <Worker> only through a temporary localhost copy' -ForEach @(
         @{ Target = 'LcmDSCProd'; Worker = 'LcmDSC79Prod'; Environment = 'Prod' }
         @{ Target = 'LcmDSC79Prod'; Worker = 'LcmDSCProd'; Environment = 'Prod' }
         @{ Target = 'LcmDSC79Prod'; Worker = 'LcmDSC80Prod'; Environment = 'Prod' }
@@ -132,13 +160,13 @@ Describe 'Two-digit local worker aliases' {
         $hash = (Get-FileHash $mofPath).Hash
         & $testScript -Path $artifactDirectory -Wait -Force
 
-        Should -Invoke New-CimSessionOption -Times 1 -Exactly -ParameterFilter { $Protocol -eq 'Dcom' }
-        Should -Invoke New-CimSession -Times 1 -Exactly -ParameterFilter { $ComputerName -ceq $Worker }
+        Should -Invoke New-CimSessionOption -Times 0
+        Should -Invoke New-CimSession -Times 1 -Exactly -ParameterFilter { -not $ComputerName -and -not $SessionOption }
         Should -Invoke Start-DscConfiguration -Times 1 -Exactly -ParameterFilter {
             $Path -ne $artifactDirectory -and $CimSession.Id -eq 'local-session' -and $Wait -and $Force
         }
         $observation.Mofs.Count | Should -Be 1
-        $observation.Mofs[0].Name | Should -BeExactly "$Worker.mof"
+        $observation.Mofs[0].Name | Should -BeExactly 'localhost.mof'
         $observation.Content | Should -Be $bytes
         (Get-FileHash $mofPath).Hash | Should -Be $hash
         @(Get-ChildItem -LiteralPath $temporaryRoot -Force).Count | Should -Be 0

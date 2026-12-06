@@ -1,3 +1,76 @@
+function Get-M365DscPipelineRunProgress
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ApiRoot,
+        [Parameter(Mandatory)][int]$RunId,
+        [string]$PreviousError
+    )
+
+    try
+    {
+        $timeline = Invoke-VSTeamRequest -Url "$ApiRoot/build/builds/$RunId/timeline?api-version=7.1" `
+            -Method Get -ErrorAction Stop
+    }
+    catch
+    {
+        $message = $_.Exception.Message
+        if ($message -ne $PreviousError)
+        {
+            Write-Warning "Could not retrieve stage/task details for run ${RunId}; run status is still being monitored: $message"
+        }
+        return [pscustomobject]@{
+            Summary = 'timeline unavailable (run status still monitored)'
+            Error = $message
+        }
+    }
+
+    $records = @($timeline.records)
+    $byId = @{}
+    foreach ($record in $records)
+    {
+        if ($record.id) { $byId[[string]$record.id] = $record }
+    }
+    $stages = @($records | Where-Object type -EQ 'Stage')
+    $finishedStages = @($stages | Where-Object state -EQ 'completed').Count
+    $active = @($records | Where-Object {
+        $_.state -eq 'inProgress' -and $_.type -in 'Stage', 'Phase', 'Job', 'Task'
+    })
+    $paths = foreach ($record in $active)
+    {
+        if (@($active | Where-Object parentId -EQ $record.id).Count -gt 0) { continue }
+
+        $names = [Collections.Generic.List[string]]::new()
+        $visited = @{}
+        $current = $record
+        $workerName = $null
+        while ($current -and -not $visited.ContainsKey([string]$current.id))
+        {
+            $visited[[string]$current.id] = $true
+            if ($current.type -in 'Stage', 'Job', 'Task') { $names.Insert(0, [string]$current.name) }
+            if (-not $workerName -and $current.workerName) { $workerName = $current.workerName }
+            $current = $byId[[string]$current.parentId]
+        }
+        $path = $names -join ' > '
+        if ($workerName) { $path += " [agent: $workerName]" }
+        $path
+    }
+    $paths = @($paths | Sort-Object -Unique)
+    $summary = if ($paths.Count)
+    {
+        $paths -join "`n    "
+    }
+    else
+    {
+        'waiting for stage/job/agent details'
+    }
+    if ($stages.Count)
+    {
+        $summary = "stages finished: $finishedStages/$($stages.Count)`n    $summary"
+    }
+    [pscustomobject]@{ Summary = $summary; Error = $null }
+}
+
 function Get-M365DscPipelineRunDefinition
 {
     [CmdletBinding()]

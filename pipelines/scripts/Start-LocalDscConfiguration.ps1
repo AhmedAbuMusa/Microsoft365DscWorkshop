@@ -36,6 +36,10 @@ if ($target -ine $localName -and $target -ine 'localhost')
         throw 'Two-digit worker alias deployment requires -Wait so its temporary MOF remains available until deployment finishes.'
     }
 }
+if ($target -ine 'localhost' -and -not $Wait)
+{
+    throw 'Local CIM deployment of a machine-named MOF requires -Wait so its temporary localhost.mof remains available until deployment finishes.'
+}
 
 $session = $null
 $stagingDirectory = $null
@@ -44,17 +48,19 @@ try
 {
     if ($useWorkerAlias)
     {
-        Write-Warning "Accepting two-digit worker alias '$target' for local worker '$localName' in '$env:BUILDENVIRONMENT'. Only a temporary MOF copy will be named for the local worker."
+        Write-Warning "Accepting two-digit worker alias '$target' for local worker '$localName' in '$env:BUILDENVIRONMENT'. Only a temporary MOF copy will be named localhost for the local CIM session."
+    }
+    if ($target -ine 'localhost')
+    {
         $temporaryPath = Join-Path ([IO.Path]::GetTempPath()) ('M365DscLocal-' + [guid]::NewGuid().ToString('N'))
         $stagingDirectory = (New-Item -Path $temporaryPath -ItemType Directory -ErrorAction Stop).FullName
-        $stagedMof = Join-Path $stagingDirectory "$localName.mof"
+        $stagedMof = Join-Path $stagingDirectory 'localhost.mof'
         Copy-Item -LiteralPath $mofs[0].FullName -Destination $stagedMof -ErrorAction Stop
         $mofDirectory = $stagingDirectory
-        $target = $localName
     }
-    Write-Host "[Deployment] Verified local MOF target '$target' on worker '$localName'; using DCOM without changing WinRM trust."
-    $options = New-CimSessionOption -Protocol Dcom -ErrorAction Stop
-    $session = New-CimSession -ComputerName $target -SessionOption $options -ErrorAction Stop
+    Write-Host "[Deployment] Verified local MOF target '$target' on worker '$localName'; using a hostname-free local CIM session without changing WinRM trust."
+    # Naming even localhost selects the addressed DCOM route, which fails to marshal DSC configuration bytes.
+    $session = New-CimSession -ErrorAction Stop
     Start-DscConfiguration -Path $mofDirectory -CimSession $session -Wait:$Wait -Force:$Force -ErrorAction Stop
 }
 finally

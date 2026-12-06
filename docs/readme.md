@@ -21,6 +21,11 @@ This concept allows multiple tenants to be set up identically or, if necessary, 
 
 ## 1.1. Technical Summary
 
+See the [pipeline and workflow guide](PipelineWorkflows.md) for each pipeline's
+components, configuration, inputs, outputs, consumers, and dependency graphs.
+It distinguishes the configured workload from local templates and explains
+artifact dependencies, persistent LCM state, and environment promotion.
+
 ## 1.2. Technologies / Products Used
 
 These are the top project that M365DscWorkshop is based on:

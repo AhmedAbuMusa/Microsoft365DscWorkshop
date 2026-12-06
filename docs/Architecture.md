@@ -139,9 +139,13 @@ one configuration MOF whose filename matches the current machine or `localhost`.
 It also accepts a narrow legacy alias: the same `Lcm` project stem (letters and
 hyphens) and Dev/Test/Prod suffix, differing only by an optional exactly two-digit
 project suffix, such as `LcmDSCProd` and `LcmDSC79Prod`. Alias deployment additionally
-requires `BUILDENVIRONMENT` to match that suffix and requires `-Wait`. It logs a
-warning, stages a byte-identical MOF copy under the actual local machine's name,
-and supplies an explicit DCOM CIM session to that local machine, never the alias.
+requires `BUILDENVIRONMENT` to match that suffix and logs a warning.
+For every accepted machine-named MOF, deployment requires `-Wait` and stages a
+byte-identical temporary `localhost.mof`. An existing `localhost.mof` needs no
+staging. DSC receives a hostname-free local CIM session (`New-CimSession` without
+`-ComputerName` or explicit transport options), never an addressed DCOM session,
+even to `localhost`. The addressed DCOM route fails to marshal DSC configuration
+bytes; the hostname-free route accepts the same MOF without encoding conversion.
 The original artifact is unchanged. The temporary file/directory and session are
 cleaned up after success or failure; cleanup failures are reported.
 This avoids implicit WinRM workgroup authentication without changing TrustedHosts.

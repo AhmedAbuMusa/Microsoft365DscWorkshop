@@ -43,6 +43,7 @@ Describe '<Runner> pipeline branch selection' -ForEach @(
             @{ id = 'configured-repository-id'; name = 'configured-workload' }
         }
         Mock Write-Host {}
+        Mock Write-Warning {}
         Mock Start-Sleep {}
         Mock Read-Host { throw "Unexpected prompt: $Prompt" }
         Mock Invoke-VSTeamRequest {
@@ -202,6 +203,107 @@ Describe '<Runner> pipeline branch selection' -ForEach @(
         Should -Invoke Set-VSTeamAccount -Times 0 -Exactly
         Should -Invoke Invoke-VSTeamRequest -Times 0 -Exactly
     }
+
+    It 'Shows changing stages and tasks without repeating unchanged progress' {
+        $runPolls = @{ Count = 0 }
+        Mock Invoke-VSTeamRequest { @{ id = 101; state = 'inProgress' } } -ParameterFilter {
+            $Method -eq 'Post'
+        }
+        Mock Invoke-VSTeamRequest {
+            $runPolls.Count++
+            if ($runPolls.Count -ge 4) { return @{ state = 'completed'; result = 'succeeded' } }
+            @{ state = 'inProgress' }
+        } -ParameterFilter { $Method -eq 'Get' -and $Url -match '/pipelines/1/runs/101\?' }
+        Mock Invoke-VSTeamRequest {
+            $taskName = if ($runPolls.Count -le 2) { 'Initialize modules' } else { 'Compile configuration' }
+            @{ records = @(
+                @{ id = 'previous'; type = 'Stage'; name = 'Previous stage'; state = 'completed' }
+                @{ id = 'stage'; type = 'Stage'; name = 'Build Test'; state = 'inProgress' }
+                @{ id = 'phase'; parentId = 'stage'; type = 'Phase'; name = 'Phase'; state = 'inProgress' }
+                @{ id = 'job'; parentId = 'phase'; type = 'Job'; name = 'Test job'; state = 'inProgress'; workerName = 'Test-agent' }
+                @{ id = 'task'; parentId = 'job'; type = 'Task'; name = $taskName; state = 'inProgress' }
+            ) }
+        } -ParameterFilter { $Url -match '/build/builds/101/timeline\?' }
+
+        & $scriptPath -PipelineNames export -PipelineBranch feature/workload -PollIntervalSeconds 1 -Confirm:$false
+
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            [string]$Object -like '*Build Test > Test job > Initialize modules [agent: Test-agent]*'.Replace('[','`[').Replace(']','`]')
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            [string]$Object -like '*Build Test > Test job > Compile configuration*'
+        }
+        Should -Invoke Write-Host -Times 2 -Exactly -ParameterFilter {
+            [string]$Object -like '*stages finished: 1/2*'
+        }
+        Should -Invoke Invoke-VSTeamRequest -Times 3 -Exactly -ParameterFilter {
+            $Method -eq 'Get' -and $Url -eq 'https://dev.azure.com/synthetic-org/synthetic-project/_apis/build/builds/101/timeline?api-version=7.1'
+        }
+        Should -Invoke Invoke-VSTeamRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'Post' }
+    }
+
+    It 'Warns once for repeated timeline errors while still confirming run success' {
+        $runPolls = @{ Count = 0 }
+        Mock Invoke-VSTeamRequest { @{ id = 101; state = 'inProgress' } } -ParameterFilter {
+            $Method -eq 'Post'
+        }
+        Mock Invoke-VSTeamRequest {
+            $runPolls.Count++
+            if ($runPolls.Count -ge 3) { return @{ state = 'completed'; result = 'succeeded' } }
+            @{ state = 'inProgress' }
+        } -ParameterFilter { $Method -eq 'Get' -and $Url -match '/pipelines/1/runs/101\?' }
+        Mock Invoke-VSTeamRequest { throw 'HTTP 403: synthetic timeline access denied.' } -ParameterFilter {
+            $Url -match '/build/builds/101/timeline\?'
+        }
+
+        & $scriptPath -PipelineNames export -PipelineBranch feature/workload -PollIntervalSeconds 1 -Confirm:$false
+
+        Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter {
+            $Message -like '*Could not retrieve stage/task details for run 101*'
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            [string]$Object -like '*timeline unavailable (run status still monitored)*'
+        }
+        Should -Invoke Invoke-VSTeamRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'Post' }
+    }
+}
+
+Describe 'Pipeline timeline progress' {
+    BeforeAll {
+        . (Join-Path $fixtureAzure 'PipelineRuns.ps1')
+    }
+
+    It 'Shows all concurrent environment tasks without duplicating their parent stages' {
+        Mock Invoke-VSTeamRequest {
+            @{ records = @(
+                @{ id = 'done'; type = 'Stage'; name = 'Done'; state = 'completed' }
+                foreach ($environment in 'Dev', 'Test')
+                {
+                    @{ id = "$environment-stage"; type = 'Stage'; name = "Initialize $environment"; state = 'inProgress' }
+                    @{ id = "$environment-phase"; parentId = "$environment-stage"; type = 'Phase'; state = 'inProgress' }
+                    @{ id = "$environment-job"; parentId = "$environment-phase"; type = 'Job'; name = "$environment job"; state = 'inProgress'; workerName = "$environment-agent" }
+                    @{ id = "$environment-task"; parentId = "$environment-job"; type = 'Task'; name = 'Copy modules'; state = 'inProgress' }
+                }
+            ) }
+        }
+
+        $progress = Get-M365DscPipelineRunProgress -ApiRoot 'https://dev.azure.com/org/project/_apis' -RunId 464
+
+        $progress.Error | Should -BeNullOrEmpty
+        ($progress.Summary -split "`n").Count | Should -Be 3
+        $progress.Summary | Should -Match 'stages finished: 1/3'
+        $progress.Summary | Should -Match 'Initialize Dev > Dev job > Copy modules \[agent: Dev-agent\]'
+        $progress.Summary | Should -Match 'Initialize Test > Test job > Copy modules \[agent: Test-agent\]'
+    }
+
+    It 'Explicitly reports waiting when no timeline records are available yet' {
+        Mock Invoke-VSTeamRequest { @{ records = @() } }
+
+        $progress = Get-M365DscPipelineRunProgress -ApiRoot 'https://dev.azure.com/org/project/_apis' -RunId 464
+
+        $progress.Summary | Should -Be 'waiting for stage/job/agent details'
+        $progress.Error | Should -BeNullOrEmpty
+    }
 }
 
 Describe 'Parallel pipeline dependency scheduling' {
@@ -228,6 +330,10 @@ Describe 'Parallel pipeline dependency scheduling' {
         Mock Start-Sleep {}
         Mock Read-Host { throw "Unexpected prompt: $Prompt" }
         Mock Invoke-VSTeamRequest {
+            if ($Url -match '/build/builds/\d+/timeline\?')
+            {
+                return @{ records = @() }
+            }
             if ($Url -match '/_apis/pipelines\?api-version=')
             {
                 return @{ value = @(for ($index = 0; $index -lt $names.Count; $index++) {

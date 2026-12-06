@@ -42,6 +42,9 @@ Most automation systems are supported. Azure DevOps is preferred for easy integr
 
 To get started, please refer to the [technical guide](./docs/readme.md).
 
+See the [pipeline and workflow guide](./docs/PipelineWorkflows.md) for the six
+pipelines, their files/configuration, input/output consumers, and dependency graphs.
+
 For Azure lab management, run `.\Start-Azure-Lab-Bootstrapper.ps1` from the [Orchestrator/Bootstrapper](docs/Glossary.md#orchestrator-bootstrapper).
 The [Azure management menu guide](./docs/GettingStarted%20Azure.md#azure-lab-management-menu)
 covers setup, validation, pipelines, worker lifecycle, and cleanup operations.

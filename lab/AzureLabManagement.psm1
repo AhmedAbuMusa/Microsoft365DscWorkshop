@@ -207,10 +207,8 @@ function Read-M365DscAzureLabArgument
     $arguments = @{}
     if ($Operation.Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove')
     {
-        $required = $Operation.Id -eq 'yaml'
-        $rules = 'Enter configured environment names separated by commas (for example Test,Dev).'
-        if (-not $required) { $rules += ' Enter selects all configured environments.' }
-        $value = Read-M365DscValidatedInput -Prompt 'Environments' -Rules $rules -AllowEmpty:(-not $required) -Validate {
+        $rules = 'Enter configured environment names separated by commas (for example Test,Dev). Enter selects all configured environments.'
+        $value = Read-M365DscValidatedInput -Prompt 'Environments' -Rules $rules -AllowEmpty -Validate {
             param($Value)
             if ($Value -and $Value -notmatch '^[A-Za-z][A-Za-z0-9_]*(\s*,\s*[A-Za-z][A-Za-z0-9_]*)*$')
             {
@@ -218,10 +216,6 @@ function Read-M365DscAzureLabArgument
             }
         }
         if ($value) { $arguments.EnvironmentName = @($value -split '\s*,\s*' | Select-Object -Unique) }
-    }
-    if ($Operation.Id -eq 'yaml')
-    {
-        $arguments.PipelineBranch = Read-M365DscPipelineBranch
     }
     if ($Operation.Id -in 'parallel', 'sequential', 'cancel')
     {

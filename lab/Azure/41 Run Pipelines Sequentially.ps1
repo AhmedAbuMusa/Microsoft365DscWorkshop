@@ -61,6 +61,7 @@ if (-not $PSCmdlet.ShouldProcess("$organizationName/$projectName/$($datum.Global
 }
 Write-Host "Using selected pipeline branch '$branchRef'. Azure DevOps runs the branch's pushed version; uncommitted local changes are not included."
 $projectPath = [System.Uri]::EscapeDataString($projectName)
+$apiRoot = "https://dev.azure.com/$organizationName/$projectPath/_apis"
 
 foreach ($pipelineName in $PipelineNames)
 {
@@ -86,25 +87,39 @@ foreach ($pipelineName in $PipelineNames)
     }
 
     Write-Host "Queued '$displayName' as run $($run.id) (state: $($run.state))."
-    $runUri = "https://dev.azure.com/$organizationName/$projectPath/_apis/pipelines/$pipelineId/runs/$($run.id)?api-version=7.1"
+    $runId = $run.id
+    $runUri = "$apiRoot/pipelines/$pipelineId/runs/${runId}?api-version=7.1"
     $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    $lastProgressSnapshot = $null
+    $progressError = $null
 
     do
     {
         if ((Get-Date) -ge $deadline)
         {
-            throw "Timed out after $TimeoutMinutes minutes waiting for '$displayName' run $($run.id). The run may still be active in Azure DevOps."
+            throw "Timed out after $TimeoutMinutes minutes waiting for '$displayName' run $runId. The run may still be active in Azure DevOps."
         }
 
         Start-Sleep -Seconds $PollIntervalSeconds
         $run = Invoke-VSTeamRequest -Url $runUri -Method Get -ErrorAction Stop
-        Write-Host "'$displayName' run $($run.id): $($run.state) $($run.result)"
+        $progressSnapshot = "'$displayName' run ${runId}: $($run.state) $($run.result)"
+        if ($run.state -ne 'completed')
+        {
+            $progress = Get-M365DscPipelineRunProgress -ApiRoot $apiRoot -RunId $runId -PreviousError $progressError
+            $progressError = $progress.Error
+            $progressSnapshot += "`n  $($progress.Summary)"
+        }
+        if ($progressSnapshot -ne $lastProgressSnapshot)
+        {
+            Write-Host $progressSnapshot
+            $lastProgressSnapshot = $progressSnapshot
+        }
     }
     until ($run.state -eq 'completed')
 
     if ($run.result -ne 'succeeded')
     {
-        throw "'$displayName' run $($run.id) completed with result '$($run.result)'. Stopping the sequence."
+        throw "'$displayName' run $runId completed with result '$($run.result)'. Stopping the sequence."
     }
 
     Write-Host "'$displayName' succeeded."

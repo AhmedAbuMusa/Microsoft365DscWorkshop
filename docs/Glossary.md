@@ -51,6 +51,9 @@ first being published to [Microsoft365Dsc](#microsoft365dsc).
 | **Legacy adapter** | The compatibility path for a workload repository without a workload contract. It adapts recognized workload assets while preserving ownership boundaries; it is not permission to provision from the workload checkout. |
 | **Pipeline definition** | The Azure DevOps configuration that binds a pipeline name to workload YAML, a repository, a branch, and an agent pool. It is not an execution of that pipeline. |
 | **Pipeline run** | One execution of a pipeline definition at a selected workload revision. Queueing it does not mean it completed successfully. |
+| **Pipeline template** | A reusable Azure DevOps YAML stage, job, or step definition. It is a constituent of a pipeline, not another runnable pipeline. |
+| **Build workflow** | A named suite of Invoke-Build tasks declared under `BuildWorkflow` in `build.yaml`. A pipeline can invoke several workflows, and several pipelines can reuse one workflow. |
+| **Build task** | One named PowerShell unit of build/runtime work, declared in `.build` or imported task libraries. A pipeline may call a task directly without a workflow alias. |
 
 See [Architecture](Architecture.md) for the full component and compatibility rules.
 

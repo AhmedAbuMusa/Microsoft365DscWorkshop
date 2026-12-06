@@ -647,6 +647,41 @@ separately from WL-001; it does not by itself mean the checkout repair failed.
   transport explicit, with identity checks rather than implicit workgroup
   hostname authentication. Own an equivalent tested local transport helper
   when the compiled node is the deployment worker.
+- **Run 456 transport correction:** Authenticated inspection of push run **456**
+  (`20261205.1`) confirms that `LcmDSCTest` is both the MOF target and worker.
+  Both addressed DCOM attempts fail during the CIM invocation with
+  `Literal string declaration is not complete`, showing buffer `"0^`.
+  The Test artifact is UTF-8 without BOM, contains no NUL bytes, and declares
+  the pinned `xPSDesiredStateConfiguration` **9.2.1** and Microsoft365DSC
+  **2.26.1028.1** versions. This does not establish an encoding defect.
+  A harmless local Windows PowerShell 5.1 `Test-DscConfiguration
+  -ReferenceConfiguration` probe reproduces native syntax failures with
+  an explicitly addressed DCOM session for both UTF-8 and UTF-16 LE BOM.
+  The same UTF-8 registry reference MOF completes its read-only test using
+  `New-CimSession` without `-ComputerName` or transport options. Although that
+  session reports protocol DCOM and computer name `localhost`, it uses the
+  working hostname-free local route, not the addressed DCOM route.
+  The [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper)-owned
+  helper now uses that route. After the existing identity checks, machine-named
+  and authorized alias artifacts require `-Wait` and are copied byte-for-byte
+  to a temporary `localhost.mof`, matching the local session. Existing
+  `localhost.mof` artifacts need no copy. No encoding conversion, WinRM trust
+  change, identity override, or retry change is introduced.
+  The existing legacy runtime publisher delivers the updated helper on the
+  next explicit publication; this correction was not pushed or queued.
+  Direct worker diagnostics were denied the Azure VM run-command permission,
+  so live run success is not claimed. The local probe only tested an existing
+  registry value; it applied no DSC configuration. Republish the helper and
+  rerun an isolated Test deployment and validation before treating run 456 as
+  resolved end-to-end. Earlier DCOM implementation and validation notes above
+  describe the superseded addressed transport.
+  **Validation:** All **63** focused deployment and legacy publisher regression
+  tests pass, including UTF-8/UTF-16 byte preservation, localhost staging,
+  synchronous staging, identity/alias rejection, cleanup and publication
+  boundaries. A Windows PowerShell 5.1 probe also exercises the changed helper
+  with real local CIM, intercepting only the final deployment call with the
+  read-only registry reference test. The native reference returns **0**,
+  original/staged hashes match, and the temporary directory is removed.
 - **Removal condition:** The owner implements equivalent target/transport
   safeguards, and a new isolated Test deployment and validation pass. Then
   retire the compatibility call-site adaptation and helper publication.

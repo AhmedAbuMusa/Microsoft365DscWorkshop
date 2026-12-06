@@ -1,6 +1,7 @@
 BeforeAll {
     . "$PSScriptRoot\..\..\lab\InteractiveInput.ps1"
     . "$PSScriptRoot\..\..\lab\BootstrapCheckpointStore.ps1"
+    . "$PSScriptRoot\..\..\lab\Azure\PipelineConfiguration.ps1"
     Import-Module "$PSScriptRoot\..\..\lab\BootstrapLogging.psm1" -Force
     $bootstrapPath = Join-Path -Path $PSScriptRoot -ChildPath '..\..\lab\Start Azure Lab.ps1'
     $tokens = $null
@@ -29,6 +30,7 @@ BeforeAll {
                 'Update-BootstrapPipelineCredentialCheckpoint',
                 'Get-BootstrapIdentityHash',
                 'Get-RequiredConfigurationValue',
+                'Sync-PipelineRepositoryConfiguration',
                 'Update-BootstrapProjectRecoveryCheckpoint',
                 'Invoke-LabScript',
                 'Invoke-BootstrapChildScript'
@@ -46,6 +48,13 @@ BeforeAll {
     }, $true)
     $script:ImportStageAction = ($importStage.CommandElements |
         Where-Object { $_ -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }).ScriptBlock.GetScriptBlock()
+    $configurationStage = $bootstrapAst.Find({
+        param($Node)
+        $Node -is [System.Management.Automation.Language.CommandAst] -and
+        $Node.GetCommandName() -eq 'Invoke-BootstrapStage' -and
+        $Node.Extent.Text -match "-Index 7 -Name 'restore-target-dependencies'"
+    }, $true)
+    $script:ConfigurationStage = [scriptblock]::Create($configurationStage.Extent.Text)
     $script:InitialPhaseActions = @{}
     $statements = $bootstrapAst.EndBlock.Statements
     for ($index = 0; $index -lt $statements.Count - 2; $index++)
@@ -376,6 +385,24 @@ Describe 'Azure lab bootstrap checkpoint' {
         $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'configure-devops'
     }
 
+    It 'Refreshes protected pipeline delivery when the selected database changes without resetting successful provisioning' {
+        $storePath = Join-Path $TestDrive 'operator.kdbx'
+        'synthetic-encrypted-store-v1' | Set-Content -LiteralPath $storePath
+        Update-BootstrapPipelineCredentialCheckpoint -Revision 'unchanged-assets' -SecretStorePath $storePath
+        $script:BootstrapCheckpoint.CompletedStages = @('configure-devops','register-applications','create-vms','configure-agents')
+        $script:BootstrapCheckpoint.StageStates = @{ 'configure-devops' = @{ Status = 'Completed' } }
+        Update-BootstrapPipelineCredentialCheckpoint -Revision 'unchanged-assets' -SecretStorePath $storePath
+        $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'configure-devops'
+
+        'synthetic-encrypted-store-v2' | Set-Content -LiteralPath $storePath
+        Update-BootstrapPipelineCredentialCheckpoint -Revision 'unchanged-assets' -SecretStorePath $storePath
+
+        $script:BootstrapCheckpoint.CompletedStages | Should -Be @('register-applications','create-vms','configure-agents')
+        $script:BootstrapCheckpoint.StageStates.ContainsKey('configure-devops') | Should -BeFalse
+        $script:BootstrapCheckpoint.PipelineCredentialAssetRevision | Should -Match '^[a-f0-9]{64}$'
+        (Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw) | Should -Not -Match 'synthetic-encrypted-store'
+    }
+
     It 'Migrates workload checkout setup to provisioning in the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper) without repeating tenant work' -ForEach @(
         @{ Schema = 2 }
         @{ Schema = 3 }
@@ -417,6 +444,51 @@ Describe 'Azure lab bootstrap checkpoint' {
         $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'test-stage'
         (Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json).CompletedStages |
             Should -Contain 'test-stage'
+    }
+
+    It 'Always synchronizes public configuration on resume and refreshes publication only for pending changes: <Pending>' -ForEach @(
+        @{ Pending = $true }
+        @{ Pending = $false }
+    ) {
+        $repositoryRoot = Join-Path $TestDrive 'source'
+        $resolvedLocalPath = Join-Path $TestDrive 'workload'
+        $script:GitCommand = @{ Source = 'git' }
+        $script:BootstrapCheckpoint.CompletedStages = @('restore-target-dependencies', 'configure-devops', 'create-vms', 'configure-agents')
+        $script:BootstrapCheckpoint.StageStates = @{ 'configure-devops' = @{ Status = 'Completed' } }
+        Mock Sync-M365DscPipelinePublicConfiguration {}
+        Mock git {
+            $global:LASTEXITCODE = 0
+            if ($Pending) { ' M source/Global/Azure.yml' }
+        }
+
+        & $script:ConfigurationStage
+
+        Should -Invoke Sync-M365DscPipelinePublicConfiguration -Times 1 -Exactly -ParameterFilter {
+            $SourceRoot -eq $repositoryRoot -and $TargetRoot -eq $resolvedLocalPath
+        }
+        Should -Invoke git -Times 1 -Exactly
+        $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'restore-target-dependencies'
+        $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'create-vms'
+        $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'configure-agents'
+        ($script:BootstrapCheckpoint.CompletedStages -contains 'configure-devops') | Should -Be (-not $Pending)
+        $script:BootstrapCheckpoint.StageStates.ContainsKey('configure-devops') | Should -Be (-not $Pending)
+        $saved = Get-Content -LiteralPath $script:BootstrapCheckpointPath -Raw | ConvertFrom-Json
+        ($saved.CompletedStages -contains 'configure-devops') | Should -Be (-not $Pending)
+    }
+
+    It 'Stops a resumed configuration stage when pending changes cannot be inspected' {
+        $repositoryRoot = Join-Path $TestDrive 'source'
+        $resolvedLocalPath = Join-Path $TestDrive 'workload'
+        $script:GitCommand = @{ Source = 'git' }
+        $script:BootstrapCheckpoint.CompletedStages = @('restore-target-dependencies', 'create-vms')
+        Mock Sync-M365DscPipelinePublicConfiguration {}
+        Mock git { $global:LASTEXITCODE = 1 }
+
+        { & $script:ConfigurationStage } | Should -Throw '*Could not inspect synchronized workload configuration*'
+
+        $script:BootstrapCheckpoint.CompletedStages | Should -Not -Contain 'restore-target-dependencies'
+        $script:BootstrapCheckpoint.CompletedStages | Should -Contain 'create-vms'
+        $script:BootstrapCheckpoint.StageStates['restore-target-dependencies'].Status | Should -Be Failed
     }
 
     It 'Persists Running with UTC process identity before invoking the action' {

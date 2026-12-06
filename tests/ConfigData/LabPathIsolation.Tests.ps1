@@ -48,6 +48,7 @@ BeforeAll {
                 $astNode -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
                 $astNode.Name -in @(
                     'Invoke-RepositoryGit', 'Get-GitHubRepositoryHead', 'Select-GitHubRepositoryBranch', 'Sync-GitHubRepository',
+                    'Test-GitRemoteMatches', 'Assert-GitHubSourceCheckoutPath', 'Sync-GitHubSourceCheckout',
                     'Invoke-AzureDevOpsRestMethod', 'Get-AzureDevOpsHttpStatusCode', 'Wait-AzureDevOpsOperation',
                     'Get-AzureDevOpsProject', 'Ensure-AzureDevOpsProject', 'Ensure-AzureDevOpsRepository',
                     'Set-AzureDevOpsRecoveryConfiguration', 'Resolve-AzureDevOpsImportConflict'
@@ -361,6 +362,9 @@ Describe 'Azure app registration environment selection' {
 }
 
 Describe 'GitHub to Azure DevOps synchronization' {
+    BeforeAll {
+        Import-Module powershell-yaml -ErrorAction Stop
+    }
     BeforeEach {
         $script:GitCommand = Get-Command git
         $syncRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
@@ -393,6 +397,134 @@ Describe 'GitHub to Azure DevOps synchronization' {
         Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'commit', '-m', 'GitHub update') | Out-Null
         Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'main') | Out-Null
         $sourceCommit = Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'rev-parse', 'HEAD')
+    }
+
+    It 'Clones and refreshes the separate GitHub checkout with current public settings without publishing them: <WorkloadRoot>' -ForEach @(
+        @{ WorkloadRoot = '.' }, @{ WorkloadRoot = 'workload' }
+    ) {
+        $operatorPath = Join-Path $syncRoot 'operator'
+        $githubCheckout = Join-Path $syncRoot 'github-checkout'
+        $configurationPrefix = if ($WorkloadRoot -eq '.') { 'source/Global' } else { "$WorkloadRoot/source/Global" }
+        $configurationDirectory = $configurationPrefix.Replace('/', '\')
+        if ($WorkloadRoot -ne '.')
+        {
+            New-Item -ItemType Directory -Path (Join-Path $seedPath $configurationDirectory) -Force | Out-Null
+            @{ contractVersion = 1; workloadRoot = $WorkloadRoot; credentialDelivery = @('AzureDevOps') } |
+                ConvertTo-Json | Set-Content -LiteralPath "$seedPath\M365Dsc.Workload.json"
+            Copy-Item -LiteralPath "$seedPath\source\Global\ProjectSettings.yml", "$seedPath\source\Global\Azure.yml" `
+                -Destination (Join-Path $seedPath $configurationDirectory)
+            Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'add', '--all') | Out-Null
+            Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'commit', '-m', 'Nested workload fixture',
+                '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
+            Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'main') | Out-Null
+            $sourceCommit = Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'rev-parse', 'HEAD')
+        }
+        New-Item -ItemType Directory -Path "$operatorPath\source\Global", "$operatorPath\.local" -Force | Out-Null
+        'synthetic-encrypted-store' | Set-Content -LiteralPath "$operatorPath\.local\operator.kdbx"
+        @{ ProjectName = 'CurrentProject'; GithubLocalPath = $githubCheckout; LocalPath = $checkoutPath } | ConvertTo-Yaml |
+            Set-Content -LiteralPath "$operatorPath\source\Global\ProjectSettings.yml"
+        @{ Environments = @{ Dev = @{
+            AzTenantName = 'current.onmicrosoft.com'
+            HasSharePointOnline = $false
+            HasExchangeOnline = $false
+            Identities = @(@{ Name = 'CurrentIdentity' })
+        } } } | ConvertTo-Yaml | Set-Content -LiteralPath "$operatorPath\source\Global\Azure.yml"
+        $arguments = @{
+            Path = $githubCheckout; SourceRoot = $operatorPath
+            PipelineRepositoryPath = $checkoutPath; RepositoryUrl = $githubPath; Branch = 'main'
+        }
+
+        Sync-GitHubSourceCheckout @arguments
+
+        Invoke-RepositoryGit -Arguments @('-C', $githubCheckout, 'remote', 'get-url', 'origin') | Should -Be $githubPath
+        Invoke-RepositoryGit -Arguments @('-C', $githubCheckout, 'rev-parse', 'HEAD') | Should -Be $sourceCommit
+        $copiedSettings = Get-Content "$githubCheckout\$configurationDirectory\ProjectSettings.yml" -Raw | ConvertFrom-Yaml
+        $copiedSettings.ProjectName | Should -Be 'CurrentProject'
+        if ($WorkloadRoot -ne '.') { @($copiedSettings.Keys) | Should -Be @('ProjectName') }
+        else { $copiedSettings.GithubLocalPath | Should -Be $githubCheckout }
+        (Get-Content "$githubCheckout\$configurationDirectory\Azure.yml" -Raw | ConvertFrom-Yaml).Environments.Dev.AzTenantName | Should -Be 'current.onmicrosoft.com'
+        @(Get-ChildItem $githubCheckout -Recurse -Filter '*.kdbx' -File).Count | Should -Be 0
+        @(Invoke-RepositoryGit -Arguments @('-C', $githubCheckout, 'diff', '--cached', '--name-only')).Count | Should -Be 0
+        @(Invoke-RepositoryGit -Arguments @('-C', $githubCheckout, 'diff', '--name-only')) |
+            Should -Be @("$configurationPrefix/Azure.yml", "$configurationPrefix/ProjectSettings.yml")
+
+        Set-Content -LiteralPath (Join-Path $seedPath 'README.md') -Value 'version-three'
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'commit', '-am', 'Another source update',
+            '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'main') | Out-Null
+        $latestCommit = Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'rev-parse', 'HEAD')
+        @{ ProjectName = 'UpdatedProject' } | ConvertTo-Yaml |
+            Set-Content -LiteralPath "$operatorPath\source\Global\ProjectSettings.yml"
+
+        Sync-GitHubSourceCheckout @arguments
+        Sync-GitHubSourceCheckout @arguments
+
+        Get-Content "$githubCheckout\README.md" | Should -Be 'version-three'
+        (Get-Content "$githubCheckout\$configurationDirectory\ProjectSettings.yml" -Raw | ConvertFrom-Yaml).ProjectName | Should -Be 'UpdatedProject'
+        Invoke-RepositoryGit -Arguments @('-C', $githubCheckout, 'rev-parse', 'HEAD') | Should -Be $latestCommit
+        Invoke-RepositoryGit -Arguments @("--git-dir=$githubPath", 'rev-parse', 'main') | Should -Be $latestCommit
+        Invoke-RepositoryGit -Arguments @("--git-dir=$devopsPath", 'rev-parse', 'main') | Should -Be $initialCommit
+    }
+
+    It 'Rejects GitHub checkout paths overlapping either existing repository: <Case>' -ForEach @(
+        @{ Case = 'operator root' }, @{ Case = 'operator child' }, @{ Case = 'operator parent' }
+        @{ Case = 'Azure DevOps root' }, @{ Case = 'Azure DevOps child' }
+    ) {
+        $operatorPath = Join-Path $syncRoot 'operator'
+        $path = switch ($Case) {
+            'operator root' { $operatorPath }
+            'operator child' { Join-Path $operatorPath 'nested' }
+            'operator parent' { $syncRoot }
+            'Azure DevOps root' { $checkoutPath }
+            'Azure DevOps child' { Join-Path $checkoutPath 'nested' }
+        }
+        { Assert-GitHubSourceCheckoutPath -Path $path -SourceRoot $operatorPath `
+            -PipelineRepositoryPath $checkoutPath -RepositoryUrl $githubPath } |
+            Should -Throw '*must be separate*'
+    }
+
+    It 'Rejects a GitHub checkout whose origin points at the Azure DevOps repository' {
+        { Assert-GitHubSourceCheckoutPath -Path $checkoutPath -SourceRoot (Join-Path $syncRoot 'operator') `
+            -PipelineRepositoryPath (Join-Path $syncRoot 'other-devops') -RepositoryUrl $githubPath } |
+            Should -Throw '*configured GitHub repository*'
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD') | Should -Be $initialCommit
+    }
+
+    It 'Rejects a checkout whose remote uses a different protocol' {
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'remote', 'set-url', 'origin', 'http://github.com/example/workload.git') | Out-Null
+        { Assert-GitHubSourceCheckoutPath -Path $checkoutPath -SourceRoot (Join-Path $syncRoot 'operator') `
+            -PipelineRepositoryPath (Join-Path $syncRoot 'other-devops') -RepositoryUrl 'https://github.com/example/workload.git' } |
+            Should -Throw '*configured GitHub repository*'
+    }
+
+    It 'Rejects GitHub checkout junctions instead of modifying their targets' {
+        $junction = Join-Path $syncRoot 'github-link'
+        New-Item -ItemType Junction -Path $junction -Target $seedPath | Out-Null
+        { Assert-GitHubSourceCheckoutPath -Path $junction -SourceRoot (Join-Path $syncRoot 'operator') `
+            -PipelineRepositoryPath $checkoutPath -RepositoryUrl $githubPath } |
+            Should -Throw '*symbolic links or junctions*'
+        Get-Content "$seedPath\source\Global\ProjectSettings.yml" | Should -Be 'remote-project'
+    }
+
+    It 'Keeps local commits private and rejects divergent GitHub updates without merging them' {
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'remote', 'set-url', 'origin', $githubPath) | Out-Null
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'main' -LocalOnly
+        Set-Content -LiteralPath (Join-Path $checkoutPath 'private.txt') -Value 'local-only'
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'add', 'private.txt') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'commit', '-m', 'Private local change',
+            '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
+        $privateCommit = Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD')
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'main' -LocalOnly
+        Invoke-RepositoryGit -Arguments @("--git-dir=$githubPath", 'rev-parse', 'main') | Should -Be $sourceCommit
+
+        Set-Content -LiteralPath (Join-Path $seedPath 'README.md') -Value 'divergent-source-update'
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'commit', '-am', 'Divergent source update',
+            '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'main') | Out-Null
+        { Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch 'main' -LocalOnly } |
+            Should -Throw '*failed*'
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD') | Should -Be $privateCommit
+        Get-Content (Join-Path $checkoutPath 'private.txt') | Should -Be 'local-only'
     }
 
     It 'Synchronizes repeated GitHub pushes and preserves local configuration' {
@@ -1269,18 +1401,38 @@ param($ProjectName, $Tasks, $EnvironmentName, $BuildAgentPassword, $PipelineRepo
     }
 
     It 'Refreshes pipeline configuration from development without copying dependencies or tools' {
+        Import-Module powershell-yaml -ErrorAction Stop
         $sourceConfiguration = Join-Path $repositoryRoot 'source\Global'
         New-Item -ItemType Directory -Path $sourceConfiguration -Force | Out-Null
-        'development-settings' | Set-Content -LiteralPath (Join-Path $sourceConfiguration 'ProjectSettings.yml')
-        'development-tenants' | Set-Content -LiteralPath (Join-Path $sourceConfiguration 'Azure.yml')
+        $settings = @{ ProjectName = 'current-project'; RepositoryName = 'current-repository'; AgentPoolName = 'current-pool' }
+        $azure = @{ Environments = @{ Test = @{
+            AzTenantName = 'synthetic.onmicrosoft.com'; HasSharePointOnline = $true; HasExchangeOnline = $false
+            Identities = @(@{ Name = 'CurrentExportIdentity' })
+        } } }
+        $settings | ConvertTo-Yaml | Set-Content -LiteralPath (Join-Path $sourceConfiguration 'ProjectSettings.yml')
+        $azure | ConvertTo-Yaml | Set-Content -LiteralPath (Join-Path $sourceConfiguration 'Azure.yml')
+        $storeDirectory = Join-Path $repositoryRoot '.local\Secrets'
+        New-Item -ItemType Directory -Path $storeDirectory -Force | Out-Null
+        'synthetic-operator-database' | Set-Content (Join-Path $storeDirectory 'operator.kdbx')
 
         Sync-PipelineRepositoryConfiguration -SourceRoot $repositoryRoot -TargetRoot $resolvedLocalPath
 
-        (Get-Content -LiteralPath (Join-Path $resolvedLocalPath 'source\Global\ProjectSettings.yml') -Raw).Trim() |
-            Should -Be 'development-settings'
-        (Get-Content -LiteralPath (Join-Path $resolvedLocalPath 'source\Global\Azure.yml') -Raw).Trim() |
-            Should -Be 'development-tenants'
+        $settings.ProjectName = 'updated-project'
+        $azure.Environments.Test.HasExchangeOnline = $true
+        $azure.Environments.Test.Identities[0].Name = 'UpdatedExportIdentity'
+        $settings | ConvertTo-Yaml | Set-Content -LiteralPath (Join-Path $sourceConfiguration 'ProjectSettings.yml')
+        $azure | ConvertTo-Yaml | Set-Content -LiteralPath (Join-Path $sourceConfiguration 'Azure.yml')
+        Sync-PipelineRepositoryConfiguration -SourceRoot $repositoryRoot -TargetRoot $resolvedLocalPath
+
+        $copiedSettings = Get-Content -LiteralPath (Join-Path $resolvedLocalPath 'source\Global\ProjectSettings.yml') -Raw | ConvertFrom-Yaml
+        $copiedSettings.ProjectName | Should -Be 'updated-project'
+        $copiedSettings.RepositoryName | Should -Be 'current-repository'
+        $copiedSettings.AgentPoolName | Should -Be 'current-pool'
+        $copiedAzure = Get-Content -LiteralPath (Join-Path $resolvedLocalPath 'source\Global\Azure.yml') -Raw | ConvertFrom-Yaml
+        $copiedAzure.Environments.Test.HasExchangeOnline | Should -BeTrue
+        $copiedAzure.Environments.Test.Identities[0].Name | Should -Be 'UpdatedExportIdentity'
         Test-Path -LiteralPath (Join-Path $resolvedLocalPath 'output') | Should -BeFalse
+        @(Get-ChildItem $resolvedLocalPath -Recurse -Filter '*.kdbx' -File).Count | Should -Be 0
     }
 }
 

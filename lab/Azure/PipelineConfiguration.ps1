@@ -11,6 +11,11 @@ function Sync-M365DscPipelinePublicConfiguration
     $settingsPath = Join-Path $SourceRoot 'source\Global\ProjectSettings.yml'
     $azurePath = Join-Path $SourceRoot 'source\Global\Azure.yml'
     $settings = Get-Content -LiteralPath $settingsPath -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
+    if ($settings -isnot [Collections.IDictionary] -or
+        ($null -ne $settings.BuildAgents -and $settings.BuildAgents -isnot [Collections.IDictionary]))
+    {
+        throw 'Public ProjectSettings.yml and its BuildAgents entry must contain settings mappings.'
+    }
     foreach ($value in $settings.PersonalAccessToken, $settings.BuildAgents.Password)
     {
         if ($value -and [string]$value -notmatch '^<.+>$')
@@ -19,6 +24,11 @@ function Sync-M365DscPipelinePublicConfiguration
         }
     }
     $azure = Get-Content -LiteralPath $azurePath -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
+    if ($azure -isnot [Collections.IDictionary] -or
+        $azure.Environments -isnot [Collections.IDictionary] -or -not $azure.Environments.Count)
+    {
+        throw 'Public Azure.yml must contain a non-empty Environments mapping.'
+    }
     foreach ($environment in $azure.Environments.Values)
     {
         if ($environment -isnot [System.Collections.IDictionary] -or $environment.Count -ne 4 -or
@@ -39,20 +49,20 @@ function Sync-M365DscPipelinePublicConfiguration
         }
     }
     $contract = Get-M365DscWorkloadContract -RepositoryRoot $TargetRoot
+    foreach ($relativePath in 'source', 'source\Global', 'source\Global\ProjectSettings.yml', 'source\Global\Azure.yml')
+    {
+        $destination = Join-Path $contract.Root $relativePath
+        if ((Test-Path -LiteralPath $destination) -and
+            ((Get-Item -LiteralPath $destination -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint))
+        {
+            throw "Workload configuration destination '$destination' cannot traverse symbolic links or junctions."
+        }
+    }
     if (-not $contract.IsLegacy)
     {
         if ([string]::IsNullOrWhiteSpace([string]$settings.ProjectName) -or [string]$settings.ProjectName -match '^<.+>$')
         {
             throw 'A configured ProjectName is required for workload contract v1.'
-        }
-        foreach ($relativePath in 'source', 'source\Global', 'source\Global\ProjectSettings.yml', 'source\Global\Azure.yml')
-        {
-            $destination = Join-Path $contract.Root $relativePath
-            if ((Test-Path -LiteralPath $destination) -and
-                ((Get-Item -LiteralPath $destination -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint))
-            {
-                throw "Workload configuration destination '$destination' cannot traverse symbolic links or junctions."
-            }
         }
         $globalPath = Join-Path $contract.Root 'source\Global'
         New-Item -ItemType Directory -Path $globalPath -Force -ErrorAction Stop | Out-Null

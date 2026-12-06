@@ -451,6 +451,19 @@ Describe 'Public pipeline configuration synchronization' {
         { Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target } | Should -Throw '*only tenant names*'
         Test-Path $target | Should -BeFalse
     }
+    It 'Rejects malformed public mappings before creating target files: <Field>' -ForEach @(
+        @{ Field = 'ProjectSettings' }
+        @{ Field = 'Azure' }
+    ) {
+        $settings | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'ProjectSettings.yml')
+        $azure | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'Azure.yml')
+        if ($Field -eq 'ProjectSettings') { 'not-a-mapping' | Set-Content (Join-Path $configurationDirectory 'ProjectSettings.yml') }
+        else { @{ Environments = @{} } | ConvertTo-Yaml | Set-Content (Join-Path $configurationDirectory 'Azure.yml') }
+
+        { Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target } | Should -Throw '*mapping*'
+
+        Test-Path $target | Should -BeFalse
+    }
 }
 
 Describe 'Pipeline preview HTTP transport' {

@@ -5,6 +5,7 @@ ProjectName: 'DSC'
 RepositoryName: DSC
 GitHubRepositoryUrl: https://github.com/AhmedMahmoudMS/Microsoft365DscWorkshop.git
 LocalPath: 'C:\Code\DSC\DevOps\DSC'
+GithubLocalPath: 'C:\Code\DSC\DevOps\GithubDSC'
 GitUserName: Ahmed Mahmoud
 GitUserEmail: ahmedabumusa@outlook.com
 AgentPoolName: DSC

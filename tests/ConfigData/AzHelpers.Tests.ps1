@@ -682,6 +682,66 @@ Describe 'Transient PowerShell Gallery restore failures' -Tag Integration {
         $script:retryDelays | Should -BeNullOrEmpty
     }
 
+    It 'Retries the Gallery SSL establishment error without changing the pinned package' {
+        Mock Save-PSResource {
+            $script:saveResourceAttempts++
+            if ($script:saveResourceAttempts -lt 3)
+            {
+                $inner = [System.Security.Authentication.AuthenticationException]::new('Authentication failed, see inner exception.')
+                throw [System.Net.Http.HttpRequestException]::new('The SSL connection could not be established, see inner exception.', $inner)
+            }
+        }
+        Mock Start-Sleep { $script:retryDelays += $Seconds }
+        Mock Write-Warning {}
+
+        Invoke-SavePSResourceWithRetry -Parameters @{
+            Name = 'Microsoft.Graph.Applications'; Version = '2.41.1'; Path = $TestDrive
+        } -ModuleName 'Microsoft.Graph.Applications' -RetryIntervalSeconds 30
+
+        $script:saveResourceAttempts | Should -Be 3
+        $script:retryDelays | Should -Be @(30,30)
+        Should -Invoke Save-PSResource -Times 3 -Exactly -ParameterFilter {
+            $Name -eq 'Microsoft.Graph.Applications' -and $Version -eq '2.41.1' -and $Path -eq $TestDrive
+        }
+        Should -Invoke Write-Warning -Times 2 -Exactly -ParameterFilter {
+            $Message -like '*Transient PowerShell Gallery failure*SSL connection could not be established*'
+        }
+    }
+
+    It 'Still fails after five persistent SSL failures' {
+        Mock Save-PSResource {
+            $script:saveResourceAttempts++
+            throw [System.Net.Http.HttpRequestException]::new('The SSL connection could not be established, see inner exception.')
+        }
+        Mock Start-Sleep { $script:retryDelays += $Seconds }
+        Mock Write-Warning {}
+
+        { Invoke-SavePSResourceWithRetry -Parameters @{ Name = 'TestModule' } -ModuleName TestModule -RetryIntervalSeconds 30 } |
+            Should -Throw '*after 5 attempts*SSL connection could not be established*'
+
+        $script:saveResourceAttempts | Should -Be 5
+        $script:retryDelays | Should -Be @(30,30,30,30)
+    }
+
+    It 'Does not retry explicit certificate failures nested inside SSL errors: <Reason>' -ForEach @(
+        @{ Reason = 'The remote certificate is invalid according to the validation procedure: RemoteCertificateChainErrors.' }
+        @{ Reason = 'The remote certificate is invalid according to the validation procedure: RemoteCertificateNameMismatch.' }
+        @{ Reason = 'The server certificate has expired.' }
+    ) {
+        Mock Save-PSResource {
+            $script:saveResourceAttempts++
+            $inner = [System.Security.Authentication.AuthenticationException]::new($Reason)
+            throw [System.Net.Http.HttpRequestException]::new('The SSL connection could not be established, see inner exception.', $inner)
+        }
+        Mock Start-Sleep { throw 'Certificate validation failures must not sleep.' }
+
+        { Invoke-SavePSResourceWithRetry -Parameters @{ Name = 'TestModule' } -ModuleName TestModule -RetryIntervalSeconds 30 } |
+            Should -Throw '*SSL connection could not be established*'
+
+        $script:saveResourceAttempts | Should -Be 1
+        Should -Invoke Start-Sleep -Times 0 -Exactly
+    }
+
     It 'Fails with a clear error after transient retries are exhausted' {
         Mock Save-PSResource {
             $script:saveResourceAttempts++

@@ -458,8 +458,10 @@ separately from WL-001; it does not by itself mean the checkout repair failed.
   permanent failure now propagates explicitly instead of continuing.
 - **Scope and safety:** Retries target actual worker downloads, not bootstrap
   URL probes or entire pipeline runs. Transient status codes include 408, 429
-  and 5xx, along with recognized transient connectivity errors. Authentication
-  and missing-package failures are not retried. There are at most four waits
+  and 5xx, along with recognized transient connectivity errors, including
+  generic SSL/TLS connection-establishment failures. Explicit certificate
+  validation failures, HTTP authentication failures, and missing-package failures
+  are not retried. Certificate validation is never disabled. There are at most four waits
   (120 seconds total sleeping), excluding time spent in download attempts.
   The adapter preserves surrounding resolver behavior and line endings, is
   idempotent, and rejects unsupported call options, changed warning handlers
@@ -494,6 +496,27 @@ separately from WL-001; it does not by itself mean the checkout repair failed.
   show attempt counts and 30-second wait messages; persistent failure must still
   fail the task clearly. A successful restore without a transient failure
   verifies progress through restore, not actual retry recovery.
+- **SSL follow-up (run 469, 2026-12-06):** The configured workload at revision
+  `8a7dbb449c9f77ee9f529bb22f41e7cd17a77fff` failed in Prod's
+  `Initialize patched worker modules` step while downloading
+  `Microsoft.Graph.Applications` version `2.41.1`. The log shows attempt **1/5**
+  followed immediately by `The SSL connection could not be established` and
+  nested `Authentication failed`; the existing classifier did not recognize
+  that transport error, so it never retried. A read-only one-byte request to
+  the exact CDN package URL returned HTTP **206**, confirming package availability
+  at the time of investigation. The browser screenshot's trailing quote changes
+  the URL and produces HTTP **404**, a separate issue.
+  The retry classifier now handles generic SSL establishment failures while
+  refusing explicit certificate-chain, hostname, and expiry errors. Focused
+  tests reproduce first-attempt failure without the change and cover recovery,
+  five-attempt exhaustion, fixed delays, unchanged package pins, and certificate
+  failures. This is a bounded resilience fix, not proof that a persistent worker
+  TLS/network problem has been repaired.
+  Publish the updated helper through the **devops** operation before starting a
+  new run on the updated branch; rerunning a job at the old revision does not
+  load the new helper. Because Test and Dev already completed their reapply
+  deployment steps, select only Prod for the new reapply run rather than
+  repeating the entire six-pipeline sequence.
 - **Permanent owner-side change:** Own bounded transient retry handling around
   the workload's actual PSResourceGet restore calls, retaining exact package
   pins and terminal failure propagation. Prefer the upstream resolver's native

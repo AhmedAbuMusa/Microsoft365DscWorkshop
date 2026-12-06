@@ -346,14 +346,16 @@ function Invoke-BootstrapStage
         [string]$Description,
 
         [Parameter(Mandatory)]
-        [scriptblock]$Action
+        [scriptblock]$Action,
+
+        [switch]$AlwaysRun
     )
 
     Write-BootstrapPhase -Index $Index -Description $Description
     $phaseStatus = 'Failed'
     try
     {
-        if ($Name -in $script:BootstrapCheckpoint.CompletedStages)
+        if (-not $AlwaysRun -and $Name -in $script:BootstrapCheckpoint.CompletedStages)
         {
             $phaseLabel = '{0:D2}/{1:D2}' -f $Index, $script:BootstrapPhaseCount
             Write-Host "Skipping completed phase $phaseLabel`: $Description" -ForegroundColor DarkGray
@@ -441,12 +443,24 @@ function Update-BootstrapPipelineBranchCheckpoint
 
 function Update-BootstrapPipelineCredentialCheckpoint
 {
-    param([Parameter(Mandatory)][string]$Revision)
+    param(
+        [Parameter(Mandatory)][string]$Revision,
+        [string]$SecretStorePath
+    )
+    if ($SecretStorePath)
+    {
+        $storeHash = (Get-FileHash -LiteralPath $SecretStorePath -Algorithm SHA256 -ErrorAction Stop).Hash
+        $Revision = Get-M365DscBootstrapStoreHash @{ Assets = $Revision; SecretStore = $storeHash }
+    }
     if ($script:BootstrapCheckpoint['PipelineCredentialAssetRevision'] -eq $Revision) { return }
     $script:BootstrapCheckpoint.CompletedStages = @($script:BootstrapCheckpoint.CompletedStages | Where-Object { $_ -ne 'configure-devops' })
+    if ($script:BootstrapCheckpoint.StageStates)
+    {
+        $script:BootstrapCheckpoint.StageStates.Remove('configure-devops')
+    }
     $script:BootstrapCheckpoint['PipelineCredentialAssetRevision'] = $Revision
     Save-BootstrapCheckpoint
-    Write-Host '[Credentials] Shared pipeline credential assets changed. Pipeline configuration and YAML previews will be rechecked; completed tenant, VM, and agent work is retained.' -ForegroundColor Cyan
+    Write-Host '[Credentials] Shared pipeline credential assets or the operator credential database changed. Pipeline configuration and YAML previews will be rechecked; completed tenant, VM, and agent work is retained.' -ForegroundColor Cyan
 }
 
 function Get-BootstrapIdentityHash
@@ -1186,18 +1200,7 @@ function Sync-PipelineRepositoryConfiguration
         [Parameter(Mandatory)][string]$SourceRoot,
         [Parameter(Mandatory)][string]$TargetRoot
     )
-    $contract = Get-M365DscWorkloadContract -RepositoryRoot $TargetRoot
-    if (-not $contract.IsLegacy)
-    {
-        Sync-M365DscPipelinePublicConfiguration -SourceRoot $SourceRoot -TargetRoot $TargetRoot
-        return
-    }
-    foreach ($relativePath in @('source\Global\ProjectSettings.yml', 'source\Global\Azure.yml'))
-    {
-        $targetPath = Join-Path $TargetRoot $relativePath
-        $null = New-Item -ItemType Directory -Path (Split-Path $targetPath -Parent) -Force
-        Copy-Item -LiteralPath (Join-Path $SourceRoot $relativePath) -Destination $targetPath -Force
-    }
+    Sync-M365DscPipelinePublicConfiguration -SourceRoot $SourceRoot -TargetRoot $TargetRoot
 }
 
 if ($PSVersionTable.PSVersion -lt [version]'7.6.10')
@@ -1499,7 +1502,7 @@ try
         })
     Save-BootstrapCheckpoint
     Invoke-BootstrapStage -Index 4 -Name 'import-repository' `
-        -Description 'Select and synchronize the GitHub pipeline branch' `
+        -Description 'Select the GitHub pipeline branch and synchronize the configured local checkouts' `
         -Action {
             $repositoryImportScript = Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\05 Import GitHub Repository.ps1'
             Invoke-LabScript -Path $repositoryImportScript -Arguments @{}
@@ -1568,7 +1571,6 @@ try
         $artifactRevision = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
                 [Text.Encoding]::UTF8.GetBytes($artifactHashes -join "`n")
             )).ToLowerInvariant()
-        Update-BootstrapPipelineCredentialCheckpoint -Revision $artifactRevision
 
 
         Invoke-BootstrapStage -Index 6 -Name 'prepare-machine' `
@@ -1583,10 +1585,30 @@ try
                 }
             }
 
-        Invoke-BootstrapStage -Index 7 -Name 'restore-target-dependencies' `
+        Invoke-BootstrapStage -Index 7 -Name 'restore-target-dependencies' -AlwaysRun `
             -Description 'Synchronize public configuration from the [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) into the workload checkout' `
             -Action {
                 Sync-PipelineRepositoryConfiguration -SourceRoot $repositoryRoot -TargetRoot $resolvedLocalPath
+                $configurationPaths = @(Get-M365DscWorkloadConfigurationPaths -Contract (
+                    Get-M365DscWorkloadContract -RepositoryRoot $resolvedLocalPath
+                ))
+                $configurationChanges = @(& $script:GitCommand.Source -C $resolvedLocalPath status `
+                    --porcelain --untracked-files=all -- $configurationPaths)
+                if ($LASTEXITCODE -ne 0)
+                {
+                    throw 'Could not inspect synchronized workload configuration changes.'
+                }
+                if ($configurationChanges.Count)
+                {
+                    $script:BootstrapCheckpoint.CompletedStages = @(
+                        $script:BootstrapCheckpoint.CompletedStages | Where-Object { $_ -ne 'configure-devops' }
+                    )
+                    if ($script:BootstrapCheckpoint.StageStates)
+                    {
+                        $script:BootstrapCheckpoint.StageStates.Remove('configure-devops')
+                    }
+                    Write-Host 'Public workload configuration has pending changes. Azure DevOps configuration and protected pipeline-secret delivery will be refreshed.' -ForegroundColor Cyan
+                }
             }
 
         Invoke-BootstrapStage -Index 8 -Name 'initialize-target-build' `
@@ -1660,6 +1682,9 @@ try
                 $connectionTestScript = Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\11 Test Connection.ps1'
                 Invoke-LabScript -Path $connectionTestScript -Arguments @{ EnvironmentName = $script:targetEnvironmentNames }
             }
+
+        Update-BootstrapPipelineCredentialCheckpoint -Revision $artifactRevision `
+            -SecretStorePath (Resolve-M365DscKdbxPath)
 
         Invoke-BootstrapStage -Index 11 -Name 'configure-devops' `
             -Description 'Configure Azure DevOps environments, agent pool, and pipelines' `

@@ -42,7 +42,11 @@ function Test-TransientPSResourceFailure
     }
 
     $failureText = "$($ErrorRecord.FullyQualifiedErrorId) $($ErrorRecord.ToString()) $($messages -join ' ')"
-    return $failureText -match '(?i)(?:\b408\b|\b429\b|\b5\d{2}\b|too many requests|service unavailable|temporarily unavailable|timed?\s*out|unable to connect|connection.*(?:reset|closed|refused|aborted)|(?:host|name) could not be resolved|no such host|name resolution|network is unreachable)'
+    if ($failureText -match '(?i)(?:RemoteCertificate(?:NotAvailable|NameMismatch|ChainErrors)|certificate.*(?:invalid|expired|revoked|untrusted|not trusted)|self[- ]signed certificate)')
+    {
+        return $false
+    }
+    return $failureText -match '(?i)(?:\b408\b|\b429\b|\b5\d{2}\b|too many requests|service unavailable|temporarily unavailable|timed?\s*out|unable to connect|connection.*(?:reset|closed|refused|aborted)|(?:host|name) could not be resolved|no such host|name resolution|network is unreachable|(?:SSL|TLS) connection could not be established)'
 }
 
 function Invoke-SavePSResourceWithRetry

@@ -50,8 +50,8 @@ function Get-M365DscAzureLabOperation
             FollowUp = 'Initial setup: apps -> connections -> devops -> yaml -> create -> agents. After a branch/content change: devops -> yaml; Kdbx secrets must be published before yaml.'
             DependsOn = @('prep', 'kdbx-credentials'); DependsOnAny = @()
             PrerequisiteNotes = 'Initialize or unlock the operator KDBX database first.'
-            Description = 'Import or synchronize [Microsoft365Dsc](../docs/Glossary.md#microsoft365dsc) into the Azure DevOps workload repository and workload checkout.'
-            Impact = 'Creates or updates the Azure DevOps project, Azure DevOps workload repository, workload branch, and workload checkout.'
+            Description = 'Import or synchronize [Microsoft365Dsc](../docs/Glossary.md#microsoft365dsc) into the Azure DevOps workload repository and workload checkout. When GithubLocalPath is configured, also synchronize a separate GitHub source checkout and its public YAML.'
+            Impact = 'Creates or updates the Azure DevOps project, Azure DevOps workload repository, workload branch, and configured local checkouts. GitHub source checkout edits remain uncommitted and are not pushed to GitHub.'
         }
         @{
             Id = 'apps'; Category = 'Setup'; Script = 'lab\Azure\10 Setup App Registrations.ps1'

@@ -9,6 +9,10 @@
     merges that branch into the local checkout and pushes it to
     Azure DevOps without force. Local commits, ProjectSettings.yml, and Azure.yml
     are preserved. Conflicting merges are aborted without changing Azure DevOps.
+    When GithubLocalPath is configured, also prepares a separate GitHub source checkout
+    on the selected branch and synchronizes validated public configuration there.
+    GitHub source updates are fast-forward only; local configuration remains uncommitted
+    and is never pushed to GitHub automatically.
 
 .EXAMPLE
     & '.\lab\Azure\05 Import GitHub Repository.ps1'
@@ -485,7 +489,8 @@ function Test-GitRemoteMatches
 
     $actualPath = [Uri]::UnescapeDataString($actualUri.AbsolutePath).TrimEnd('/')
     $expectedPath = [Uri]::UnescapeDataString($expectedUri.AbsolutePath).TrimEnd('/')
-    return $actualUri.Host -eq $expectedUri.Host -and $actualPath -eq $expectedPath
+    return $actualUri.Scheme -eq $expectedUri.Scheme -and
+        $actualUri.Host -eq $expectedUri.Host -and $actualPath -eq $expectedPath
 }
 
 function Copy-WorkshopConfiguration
@@ -618,7 +623,9 @@ function Sync-GitHubRepository
         [string]$RepositoryUrl,
 
         [Parameter(Mandatory)]
-        [string]$Branch
+        [string]$Branch,
+
+        [switch]$LocalOnly
     )
 
     $gitPrefix = @('-C', $RepositoryPath)
@@ -693,7 +700,8 @@ function Sync-GitHubRepository
         {
             try
             {
-                Invoke-RepositoryGit -Arguments ($gitPrefix + @('merge', '--ff', '--no-edit', $sourceCommit)) | Out-Null
+                $mergeMode = if ($LocalOnly) { '--ff-only' } else { '--ff' }
+                Invoke-RepositoryGit -Arguments ($gitPrefix + @('merge', $mergeMode, '--no-edit', $sourceCommit)) | Out-Null
             }
             catch
             {
@@ -718,6 +726,13 @@ function Sync-GitHubRepository
     }
 
     $updatedCommit = Invoke-RepositoryGit -Arguments ($gitPrefix + @('rev-parse', 'HEAD'))
+    if ($LocalOnly)
+    {
+        Invoke-RepositoryGit -Arguments ($gitPrefix + @('fetch', '--no-tags', 'origin', "+refs/heads/${Branch}:refs/remotes/origin/$Branch")) | Out-Null
+        Invoke-RepositoryGit -Arguments ($gitPrefix + @('branch', "--set-upstream-to=origin/$Branch", $Branch)) | Out-Null
+        Write-Host "GitHub source checkout is synchronized on '$Branch' at '$updatedCommit'. No commits were created or pushed." -ForegroundColor Green
+        return
+    }
     Invoke-RepositoryGit -Arguments ($gitPrefix + @('push', '--no-force', '--no-mirror', '--no-follow-tags', 'origin', "${updatedCommit}:refs/heads/$Branch")) | Out-Null
     Invoke-RepositoryGit -Arguments ($gitPrefix + @('fetch', '--no-tags', 'origin', "+refs/heads/${Branch}:refs/remotes/origin/$Branch")) | Out-Null
     Invoke-RepositoryGit -Arguments ($gitPrefix + @('branch', "--set-upstream-to=origin/$Branch", $Branch)) | Out-Null
@@ -728,6 +743,81 @@ function Sync-GitHubRepository
     }
 
     Write-Host "Synchronized GitHub branch '$Branch' at '$sourceCommit' into Azure DevOps and the local checkout at '$updatedCommit', preserving local commits." -ForegroundColor Green
+}
+
+function Assert-GitHubSourceCheckoutPath
+{
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$SourceRoot,
+        [Parameter(Mandatory)][string]$PipelineRepositoryPath,
+        [Parameter(Mandatory)][string]$RepositoryUrl
+    )
+    $resolvedPath = [IO.Path]::GetFullPath($Path, $SourceRoot).TrimEnd('\')
+    foreach ($otherPath in $SourceRoot, $PipelineRepositoryPath)
+    {
+        $otherRoot = [IO.Path]::GetFullPath($otherPath).TrimEnd('\')
+        if ($resolvedPath.Equals($otherRoot, [StringComparison]::OrdinalIgnoreCase) -or
+            $resolvedPath.StartsWith("$otherRoot\", [StringComparison]::OrdinalIgnoreCase) -or
+            $otherRoot.StartsWith("$resolvedPath\", [StringComparison]::OrdinalIgnoreCase))
+        {
+            throw 'GithubLocalPath must be separate from, and not contain, the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper) or the Azure DevOps checkout at LocalPath.'
+        }
+    }
+    $ancestor = $resolvedPath
+    while ($ancestor)
+    {
+        if ((Test-Path -LiteralPath $ancestor) -and
+            ((Get-Item -LiteralPath $ancestor -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint))
+        {
+            throw 'GithubLocalPath cannot traverse symbolic links or junctions.'
+        }
+        $ancestor = Split-Path -Path $ancestor -Parent
+    }
+    if (Test-Path -LiteralPath $resolvedPath)
+    {
+        if (-not (Test-Path -LiteralPath $resolvedPath -PathType Container))
+        {
+            throw 'GithubLocalPath must identify a directory.'
+        }
+        if (@(Get-ChildItem -LiteralPath $resolvedPath -Force -ErrorAction Stop).Count)
+        {
+            if (-not (Test-GitRemoteMatches -RepositoryPath $resolvedPath -ExpectedRemote $RepositoryUrl))
+            {
+                throw 'GithubLocalPath is not empty or a clone of the configured GitHub repository.'
+            }
+            $gitRoot = Invoke-RepositoryGit -Arguments @('-C', $resolvedPath, 'rev-parse', '--show-toplevel')
+            if (-not [IO.Path]::GetFullPath([string]$gitRoot).TrimEnd('\').Equals($resolvedPath, [StringComparison]::OrdinalIgnoreCase))
+            {
+                throw 'GithubLocalPath must identify the root of the GitHub checkout.'
+            }
+        }
+    }
+    return $resolvedPath
+}
+
+function Sync-GitHubSourceCheckout
+{
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$SourceRoot,
+        [Parameter(Mandatory)][string]$PipelineRepositoryPath,
+        [Parameter(Mandatory)][string]$RepositoryUrl,
+        [Parameter(Mandatory)][string]$Branch
+    )
+    $checkoutPath = Assert-GitHubSourceCheckoutPath -Path $Path -SourceRoot $SourceRoot `
+        -PipelineRepositoryPath $PipelineRepositoryPath -RepositoryUrl $RepositoryUrl
+    if (-not (Test-Path -LiteralPath $checkoutPath))
+    {
+        New-Item -ItemType Directory -Path $checkoutPath -Force -ErrorAction Stop | Out-Null
+    }
+    if (-not @(Get-ChildItem -LiteralPath $checkoutPath -Force -ErrorAction Stop).Count)
+    {
+        Invoke-RepositoryGit -Arguments @('clone', '--branch', $Branch, '--', $RepositoryUrl, $checkoutPath) | Out-Null
+    }
+    Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $RepositoryUrl -Branch $Branch -LocalOnly
+    Sync-M365DscPipelinePublicConfiguration -SourceRoot $SourceRoot -TargetRoot $checkoutPath
+    Write-Host "Public configuration synchronized into GitHub source checkout '$checkoutPath'. Review the local YAML changes before committing or pushing them yourself." -ForegroundColor Green
 }
 
 $sourceSettingsPath = Join-Path -Path $repositoryRoot -ChildPath 'source\Global\ProjectSettings.yml'
@@ -746,6 +836,7 @@ $script:ProjectName = [string](Get-RequiredConfigurationValue -Configuration $pr
 $script:RepositoryName = [string](Get-RequiredConfigurationValue -Configuration $projectSettings -Name 'RepositoryName' -Path 'source/Global/ProjectSettings.yml: RepositoryName')
 $script:GitHubRepositoryUrl = [string](Get-RequiredConfigurationValue -Configuration $projectSettings -Name 'GitHubRepositoryUrl' -Path 'source/Global/ProjectSettings.yml: GitHubRepositoryUrl')
 $localPathValue = [string](Get-RequiredConfigurationValue -Configuration $projectSettings -Name 'LocalPath' -Path 'source/Global/ProjectSettings.yml: LocalPath')
+$githubLocalPath = [string]$projectSettings.GithubLocalPath
 $gitUserName = [string](Get-RequiredConfigurationValue -Configuration $projectSettings -Name 'GitUserName' -Path 'source/Global/ProjectSettings.yml: GitUserName')
 $gitUserEmail = [string](Get-RequiredConfigurationValue -Configuration $projectSettings -Name 'GitUserEmail' -Path 'source/Global/ProjectSettings.yml: GitUserEmail')
 $plainPat = [string]$projectSettings.PersonalAccessToken
@@ -773,6 +864,11 @@ if ($resolvedLocalPath.Equals($repositoryRoot, [StringComparison]::OrdinalIgnore
     $resolvedLocalPath.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase))
 {
     throw 'LocalPath must place the workload checkout outside the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper).'
+}
+if (-not [string]::IsNullOrWhiteSpace($githubLocalPath))
+{
+    $githubLocalPath = Assert-GitHubSourceCheckoutPath -Path $githubLocalPath -SourceRoot $repositoryRoot `
+        -PipelineRepositoryPath $resolvedLocalPath -RepositoryUrl $script:GitHubRepositoryUrl
 }
 
 $encodedProjectName = [Uri]::EscapeDataString($script:ProjectName)
@@ -866,6 +962,12 @@ try
     finally
     {
         Restore-GitAuthorizationHeader
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($githubLocalPath))
+    {
+        Sync-GitHubSourceCheckout -Path $githubLocalPath -SourceRoot $repositoryRoot `
+            -PipelineRepositoryPath $resolvedLocalPath -RepositoryUrl $script:GitHubRepositoryUrl -Branch $githubBranch
     }
 
     Write-Host "Azure DevOps repository '$script:RepositoryName' is ready at '$resolvedLocalPath'." -ForegroundColor Green

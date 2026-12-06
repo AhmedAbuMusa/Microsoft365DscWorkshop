@@ -204,6 +204,20 @@ Describe 'Workload integration contract and legacy layout' {
         @(Get-ChildItem "$root\workloads\source\Global" -File) | Should -HaveCount 2
     }
 
+    It 'Rejects plaintext credentials during bootstrap synchronization of a legacy workload' {
+        @{ ProjectName = 'Workshop'; PersonalAccessToken = 'synthetic-plaintext' } |
+            ConvertTo-Yaml | Set-Content -LiteralPath "$source\source\Global\ProjectSettings.yml"
+        @{ Environments = @{ Dev = @{
+            AzTenantName = 'synthetic.onmicrosoft.com'; HasSharePointOnline = $false; HasExchangeOnline = $false
+            Identities = @(@{ Name = 'M365DscExportApplication' })
+        } } } | ConvertTo-Yaml | Set-Content -LiteralPath "$source\source\Global\Azure.yml"
+
+        { Sync-PipelineRepositoryConfiguration -SourceRoot $source -TargetRoot $root } |
+            Should -Throw '*credential placeholders*'
+
+        Test-Path "$root\source" | Should -BeFalse
+    }
+
     It 'Commits only contract configuration and entry points in a nested workload checkout' {
         Set-TestWorkloadContract -Root $root -WorkloadRoot workloads
         Initialize-TestWorkload -Root "$root\workloads"

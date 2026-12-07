@@ -64,12 +64,12 @@ function Get-M365DscAzureLabOperation
         }
         @{
             Id = 'apps'; Category = 'Setup'; Script = 'lab\Azure\10 Setup App Registrations.ps1'
-            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Set up tenant applications'
-            FollowUp = 'connections -> devops -> yaml; then create -> agents if workers are missing, or agents if certificates changed. Kdbx: publish pipeline secrets before yaml.'
+            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Set up / rotate app certificates'
+            FollowUp = 'Setup: connections -> devops -> pipeline-creds -> yaml. Replacement: connections -> devops -> agents -> pipeline-creds -> yaml, then validate dependent workflows before retiring old credentials.'
             DependsOn = @('prep', 'kdbx-credentials'); DependsOnAny = @()
             PrerequisiteNotes = 'Initialize or unlock the operator KDBX database first.'
-            Description = 'Create or reuse tenant app registrations using KDBX credential storage.'
-            Impact = 'Registers applications, grants permissions, and stores credentials. Does not request credential rotation.'
+            Description = 'Choose normal application setup (default) or planned certificate replacement for all three application roles in the selected environments.'
+            Impact = 'Setup registers applications and grants permissions. Explicit replacement changes active KDBX certificates after token validation, retaining old Entra credentials and encrypted history; dependent updates remain required.'
         }
         @{
             Id = 'connections'; Category = 'Validation'; Script = 'lab\Azure\11 Test Connection.ps1'
@@ -88,6 +88,15 @@ function Get-M365DscAzureLabOperation
             PrerequisiteNotes = 'Run connections first to verify tenant authentication.'
             Description = 'Configure Azure DevOps environments, agents, pipelines, and pipeline credentials.'
             Impact = 'Updates Azure DevOps configuration and the configured pipeline repository.'
+        }
+        @{
+            Id = 'pipeline-creds'; Category = 'Setup'; Script = 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1'
+            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Guide / publish pipeline credentials'
+            FollowUp = 'Run yaml, verify agents Online, then validate dependent authentication. Native delivery must be completed manually; publishing alone does not validate pipelines or retire old credentials.'
+            DependsOn = @('devops', 'apps'); DependsOnAny = @()
+            PrerequisiteNotes = 'Guidance is read-only. Protected publication requires CustomizeWorkload=true and the existing adapted Azure DevOps credential-delivery contract.'
+            Description = 'Choose native-workload credential guidance (default), or explicitly publish protected KDBX pipeline credentials with optional LCM certificate delivery.'
+            Impact = 'Publication updates Azure DevOps secret variables and Secure Files, not Git files. Native guidance changes nothing. Never enable customization solely to bypass an unchanged workload''s native credential-delivery requirements.'
         }
         @{
             Id = 'yaml'; Category = 'Validation'; Script = 'lab\Azure\21 Test Pipeline YAML.ps1'
@@ -128,10 +137,10 @@ function Get-M365DscAzureLabOperation
         @{
             Id = 'worker-security'; Category = 'Workers'; Script = 'lab\Azure\32 Configure Worker Security.ps1'
             MenuGroup = 'Workers'; MenuLabel = 'Configure worker security'
-            FollowUp = 'Run 32 Configure Worker Security.ps1 -ValidateOnly after policy evaluation and log ingestion. Maintenance requiring deallocation must be explicitly requested from the terminal.'
+            FollowUp = 'Select worker-security again: preview -> apply (or approved maintenance) -> validate. Keep agents disabled during changes; after validation, verify they are Online and re-enable them. Reinstallation is normally unnecessary.'
             DependsOn = @('apps', 'kdbx-credentials'); DependsOnAny = @()
-            PrerequisiteNotes = 'Requires an existing running worker, Bicep, policy/RBAC permissions and Log Analytics access. Does not automatically deallocate a VM.'
-            Description = 'Configure host encryption, system identity, Guest Configuration policy, AMA and security event collection for existing workers.'
+            PrerequisiteNotes = 'Requires an existing worker, Bicep, policy/RBAC permissions and Log Analytics access. Drain all selected VM agents first. Deallocation requires the explicit maintenance choice and confirmation.'
+            Description = 'Choose preview (default), apply without downtime permission, approved deallocation maintenance, or read-only validation of worker security controls.'
             Impact = 'Creates or updates VM security, policy assignments, remediation tasks and a dedicated Log Analytics workspace/DCR per resource group. Ingestion charges apply; no credentials are retired.'
         }
         @{
@@ -223,7 +232,7 @@ function Read-M365DscAzureLabArgument
     param ([Parameter(Mandatory)]$Operation)
 
     $arguments = @{}
-    if ($Operation.Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'worker-security', 'start', 'stop', 'remove')
+    if ($Operation.Id -in 'apps', 'connections', 'pipeline-creds', 'yaml', 'create', 'agents', 'worker-security', 'start', 'stop', 'remove')
     {
         $rules = 'Enter configured environment names separated by commas (for example Test,Dev). Enter selects all configured environments.'
         $value = Read-M365DscValidatedInput -Prompt 'Environments' -Rules $rules -AllowEmpty -Validate {
@@ -234,6 +243,50 @@ function Read-M365DscAzureLabArgument
             }
         }
         if ($value) { $arguments.EnvironmentName = @($value -split '\s*,\s*' | Select-Object -Unique) }
+    }
+    if ($Operation.Id -eq 'worker-security')
+    {
+        Write-Host '  preview: target selection only; not a compliance scan (default).' -ForegroundColor Cyan
+        Write-Host '  apply: deploy controls; refuses required deallocation without permission.' -ForegroundColor Yellow
+        Write-Host '  maintenance: allow deallocation to enable host encryption; downtime.' -ForegroundColor Red
+        Write-Host '  validate: check extensions, policy, DCR and actual log ingestion; read-only.' -ForegroundColor Cyan
+        $mode = Read-M365DscValidatedInput -Prompt 'Worker security mode' `
+            -Rules 'Choose preview, apply, maintenance, or validate. Enter defaults to preview.' -DefaultValue preview -Validate {
+                param($Value) if ($Value -notin 'preview','apply','maintenance','validate') { 'Choose preview, apply, maintenance, or validate.' }
+            }
+        switch ($mode)
+        {
+            preview { $arguments.WhatIf = $true }
+            maintenance { $arguments.AllowDeallocate = $true }
+            validate { $arguments.ValidateOnly = $true }
+        }
+    }
+    if ($Operation.Id -eq 'apps')
+    {
+        $mode = Read-M365DscValidatedInput -Prompt 'Application mode' `
+            -Rules 'Choose setup (Enter) or rotate. Rotate replaces all three role certificates in each selected environment; old Entra credentials are retained.' `
+            -DefaultValue setup -Validate {
+                param($Value) if ($Value -notin 'setup','rotate') { 'Choose setup or rotate.' }
+            }
+        if ($mode -eq 'rotate') { $arguments.RotateCredentials = $true }
+    }
+    if ($Operation.Id -eq 'pipeline-creds')
+    {
+        $mode = Read-M365DscValidatedInput -Prompt 'Pipeline credential mode' `
+            -Rules 'Choose guide (Enter) for native delivery instructions, or publish for protected adapted delivery (requires CustomizeWorkload=true).' `
+            -DefaultValue guide -Validate {
+                param($Value) if ($Value -notin 'guide','publish') { 'Choose guide or publish.' }
+            }
+        if ($mode -eq 'guide') { $arguments.GuidanceOnly = $true }
+        else
+        {
+            $includeLcm = Read-M365DscValidatedInput -Prompt 'Include LCM certificate in protected pipeline delivery' `
+                -Rules 'Choose yes or no. Enter defaults to no; choose yes only if the selected workload requires the LCM certificate in pipelines.' `
+                -DefaultValue no -Validate {
+                    param($Value) if ($Value -notin 'yes','no') { 'Choose yes or no.' }
+                }
+            if ($includeLcm -eq 'yes') { $arguments.IncludeLcmCertificate = $true }
+        }
     }
     if ($Operation.Id -in 'parallel', 'sequential', 'cancel')
     {
@@ -332,6 +385,7 @@ function Show-M365DscAzureLabMenuHelp
     Write-Host '  Number or ID       Run one operation (existing confirmations still apply).'
     Write-Host '  details <number/ID> Inspect prerequisites, status, follow-up, and script.'
     Write-Host '  status             Full checkpoint report; no cloud changes.'
+    Write-Host '  maintenance        Guided rollout steps for existing VMs and certificates.'
     Write-Host '  0 / q / quit / exit Leave the menu.'
     Write-Host "`n  Colors and status"
     foreach ($entry in @(
@@ -350,6 +404,26 @@ function Show-M365DscAzureLabMenuHelp
     Write-Host '  have their own dependencies. Follow-ups are guidance, not automatic runs.'
     Write-Host '  Standalone actions do not set full-bootstrap completion markers.'
     Write-Host ''
+}
+
+function Show-M365DscAzureLabMaintenanceGuide
+{
+    Write-Host "`n  Existing deployment maintenance (guidance only)`n" -ForegroundColor Cyan
+    foreach ($step in @(
+        '1. Confirm ProjectSettings.yml, Azure.yml and the bound KDBX identify the intended deployment. DSC and DSC79 need their own matching settings/database; do not switch by renaming ProjectName alone.',
+        '2. In Azure DevOps agent pools, disable ALL agents on each selected VM and wait for active jobs to finish. This is manual: the menu does not drain agents or cancel jobs.',
+        '3. Select worker-security, choose environments, and use preview first. Then apply without downtime permission, or maintenance with explicit DEALLOCATE WORKERS confirmation during an approved window.',
+        '4. Select worker-security again and choose validate. Wait/retry for policy evaluation and log ingestion. Deployment success is not compliance evidence. No VM recreation is required.',
+        '5. Only if the flagged applications match this deployment, select apps -> rotate. Confirm ROTATE CERTIFICATES after reviewing scope and draining agents. This replaces three role certificates per environment; it does not retire old Entra credentials.',
+        '6. After certificate replacement, select connections -> devops -> agents -> pipeline-creds -> yaml. Keep agents drained while updating credentials; agents can restart services. pipeline-creds offers native guidance by default or protected publication only when customization is enabled.',
+        '7. Verify agents Online and manually re-enable them. Run appropriate low-impact workflow/authentication checks using sequential or parallel. Avoid push/reapply unless tenant changes are intended. For VM-only maintenance, agent setup is normally unnecessary.',
+        '8. After all dependent authentication passes, retire only the exact superseded Entra credential through the approved change process. Record evidence/owners/ETAs in S360 and request an AzTS rescan; closure can take up to 72 hours. Retirement and S360 updates are manual.'
+    ))
+    {
+        Write-M365DscAzureLabDetail -Label Step -Text $step
+        Write-Host ''
+    }
+    Write-Host '  Run one operation at a time; follow-ups are not executed automatically.' -ForegroundColor Yellow
 }
 
 function Invoke-M365DscAzureLabOperation
@@ -383,16 +457,40 @@ function Invoke-M365DscAzureLabOperation
     {
         Write-Host "Pipeline branch: refs/heads/$($arguments.PipelineBranch)" -ForegroundColor Cyan
     }
-    if ($Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'worker-security', 'start', 'stop', 'remove')
+    if ($Id -in 'apps', 'connections', 'pipeline-creds', 'yaml', 'create', 'agents', 'worker-security', 'start', 'stop', 'remove')
     {
         $scope = if ($arguments.EnvironmentName) { $arguments.EnvironmentName -join ', ' } else { 'ALL configured environments' }
         Write-Host "Environment scope: $scope" -ForegroundColor Yellow
     }
     $isPreview = $arguments.ContainsKey('WhatIf') -and $arguments.WhatIf
-    if ($operation.Impact -and -not $isPreview)
+    $isReadOnly = $isPreview -or $arguments.ValidateOnly -or $arguments.GuidanceOnly
+    $followUp = $operation.FollowUp
+    if ($Id -eq 'worker-security')
+    {
+        $modeText = if ($isPreview) { 'Preview: no security deployment; not a compliance scan.' }
+            elseif ($arguments.ValidateOnly) { 'Validation: read-only policy, extension and log-ingestion checks.' }
+            elseif ($arguments.AllowDeallocate) { 'Maintenance: deallocation allowed; selected VMs may restart.' }
+            else { 'Apply: no deallocation permission; blocks if maintenance is required.' }
+        Write-Host $modeText -ForegroundColor $(if ($isReadOnly) { 'Cyan' } else { 'Yellow' })
+        $followUp = if ($isPreview) { 'Confirm deployment scope, manually drain agents, then select worker-security -> apply or approved maintenance. Preview is not compliance evidence.' }
+            elseif ($arguments.ValidateOnly) { 'Security validation passed. If no certificate work remains, verify agents Online and manually re-enable them. If replacing certificates, keep agents drained and follow maintenance guidance before returning to service.' }
+            else { 'Select worker-security -> validate after policy evaluation and log ingestion. Keep agents disabled until validation and any planned certificate work finish; installation is normally unnecessary for VM-only changes.' }
+        if (-not $isReadOnly)
+        {
+            Write-Warning 'Before confirming, manually disable every agent on the selected VMs and wait for active jobs to finish. Confirm the deployment settings/KDBX and maintenance approval. The menu does not drain agents.'
+        }
+    }
+    if ($arguments.RotateCredentials)
+    {
+        Write-Warning 'Match the flagged application IDs to this deployment first. Disable affected agents and wait for jobs to finish before confirming. Replacement affects all three application roles per selected environment; do not retire old credentials until dependents are updated and validated.'
+    }
+    if ($operation.Impact -and -not $isReadOnly)
     {
         Write-Warning $operation.Impact
-        $phrase = if ($Id -eq 'remove') { 'REMOVE WORKERS' } else { 'RUN' }
+        $phrase = if ($Id -eq 'remove') { 'REMOVE WORKERS' }
+            elseif ($arguments.AllowDeallocate) { 'DEALLOCATE WORKERS' }
+            elseif ($arguments.RotateCredentials) { 'ROTATE CERTIFICATES' }
+            else { 'RUN' }
         $confirmation = Read-M365DscValidatedInput -Prompt 'Confirm operation' `
             -Rules "Type $phrase to proceed; Enter or CANCEL returns to the menu." -DefaultValue CANCEL -Validate {
                 param($Value) if ($Value -cnotin $phrase, 'CANCEL') { "Type $phrase or CANCEL." }
@@ -420,7 +518,7 @@ function Invoke-M365DscAzureLabOperation
     $timer = [Diagnostics.Stopwatch]::StartNew()
     & "$PSScriptRoot\Invoke Isolated Script.ps1" @runnerArguments -ErrorAction Stop
     Write-Host "Operation '$Id' completed in $([math]::Round($timer.Elapsed.TotalSeconds, 1)) seconds." -ForegroundColor Green
-    Write-Host "Follow-up: $($operation.FollowUp)" -ForegroundColor Yellow
+    Write-Host "Follow-up: $followUp" -ForegroundColor Yellow
 }
 
 function Start-M365DscAzureLabMenu
@@ -460,14 +558,14 @@ function Start-M365DscAzureLabMenu
             $color = if ($operation.Id -eq 'remove') { 'Red' } else { Get-M365DscAzureLabStatusColor -Status $status.Status }
             Write-Host ('  [{0,2}] {1,-16} {2,-16} {3}' -f ($index + 1), $operation.Id, "[$($status.Status)]", $operation.MenuLabel) -ForegroundColor $color
         }
-        Write-Host "`n  [ 0] Exit     details <number/ID>     help (colors and safety notes)"
+        Write-Host "`n  [ 0] Exit     details <number/ID>     help     maintenance (rollout guide)"
         Write-Host '  Details are shown before execution; existing confirmations still apply.' -ForegroundColor DarkGray
         try
         {
             $selection = Read-M365DscValidatedInput -Prompt 'Operation' `
-                -Rules 'ID/number; details; help' -Validate {
+                -Rules 'ID/number or command' -Validate {
                     param($Value)
-                    if ($Value -in 'help', '?') { return }
+                    if ($Value -in 'help', '?', 'maintenance') { return }
                     $isDetails = $Value -match '^(?:details|d)\s+(.+)$'
                     $target = if ($isDetails) { $Matches[1] } else { $Value }
                     $number = 0
@@ -475,7 +573,7 @@ function Start-M365DscAzureLabMenu
                     if ($target -notin $operations.Id -and
                         (-not [int]::TryParse($target, [ref]$number) -or $number -lt $minimum -or $number -gt $operations.Count))
                     {
-                        'Choose a displayed number/ID, details <number/ID>, help, or 0.'
+                        'Choose a displayed number/ID, details <number/ID>, help, maintenance, or 0.'
                     }
                 }
         }
@@ -487,6 +585,7 @@ function Start-M365DscAzureLabMenu
         try
         {
             $isHelp = $selection -in 'help', '?'
+            $isMaintenance = $selection -eq 'maintenance'
             $detailsOnly = $selection -match '^(?:details|d)\s+(.+)$'
             if ($detailsOnly) { $selection = $Matches[1] }
             $number = 0
@@ -496,6 +595,7 @@ function Start-M365DscAzureLabMenu
                 $selection = $operations[$number - 1].Id
             }
             if ($isHelp) { Show-M365DscAzureLabMenuHelp }
+            elseif ($isMaintenance) { Show-M365DscAzureLabMaintenanceGuide }
             elseif ($detailsOnly)
             {
                 $operation = $operations | Where-Object Id -EQ $selection

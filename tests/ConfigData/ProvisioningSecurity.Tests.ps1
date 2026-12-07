@@ -1,7 +1,11 @@
-BeforeAll {
+BeforeDiscovery {
     Import-Module "$PSScriptRoot\..\..\lab\Azure\WorkerSecurity.psm1" -Force
+}
+
+BeforeAll {
     & (Get-Module WorkerSecurity) {
         function script:Get-AzContext { [CmdletBinding()]param() }
+        function script:Initialize-M365DscProviderFeature { [CmdletBinding()]param($SubscriptionId,$ProviderNamespace,$FeatureName) }
         function script:Get-AzComputeResourceSku { [CmdletBinding()]param($Location) }
         function script:Stop-AzVM { [CmdletBinding()]param($ResourceGroupName,$Name,[switch]$Force) }
         function script:Start-AzVM { [CmdletBinding()]param($ResourceGroupName,$Name) }
@@ -24,6 +28,7 @@ Describe 'Worker security maintenance and validation' {
             $script:policyState = 'Compliant'
             $script:auditQueries = @('Security!*[System[band(Keywords,13510798882111488)]]')
             Mock Get-AzContext { @{ Subscription = @{ Id = 'sub' } } }
+            Mock Initialize-M365DscProviderFeature { $script:events.Add('feature') }
             Mock Get-Command { @{Name='bicep'} } -ParameterFilter { $Name -eq 'bicep' }
             Mock Get-AzComputeResourceSku {
                 @{ Name = 'supported'; ResourceType = 'virtualMachines'; Capabilities = @(@{Name='EncryptionAtHostSupported';Value='True'}) }
@@ -101,13 +106,17 @@ Describe 'Worker security maintenance and validation' {
             $script:encrypted = $false
             { Set-M365DscWorkerSecurity -VmResourceId $script:resourceId } | Should -Throw '*approved maintenance window*'
             Should -Invoke Stop-AzVM -Times 0
+            Should -Invoke Initialize-M365DscProviderFeature -Times 0
             $script:patches.Count | Should -Be 0
         }
 
         It 'Preserves identities and security settings while performing approved encryption maintenance' {
             $script:encrypted = $false
             Set-M365DscWorkerSecurity -VmResourceId $script:resourceId -AllowDeallocate
-            @($script:events) | Should -Be @('stop','patch','start','deploy')
+            @($script:events) | Should -Be @('feature','stop','patch','start','deploy')
+            Should -Invoke Initialize-M365DscProviderFeature -Times 1 -Exactly -ParameterFilter {
+                $SubscriptionId -eq 'sub' -and $ProviderNamespace -eq 'Microsoft.Compute' -and $FeatureName -eq 'EncryptionAtHost'
+            }
             $script:patches[0].identity.userAssignedIdentities.Keys | Should -Contain '/identities/keep'
             $script:patches[0].properties.securityProfile.securityType | Should -Be TrustedLaunch
             $script:patches[0].properties.securityProfile.encryptionAtHost | Should -BeTrue
@@ -119,6 +128,23 @@ Describe 'Worker security maintenance and validation' {
             { Set-M365DscWorkerSecurity -VmResourceId $script:resourceId -AllowDeallocate } | Should -Throw '*Deallocation denied*'
             Should -Invoke Start-AzVM -Times 0
             $script:patches.Count | Should -Be 0
+        }
+
+        It 'Stops before downtime or VM updates when feature registration fails' {
+            $script:encrypted = $false
+            Mock Initialize-M365DscProviderFeature { throw 'EncryptionAtHost registration is Pending' }
+            { Set-M365DscWorkerSecurity -VmResourceId $script:resourceId -AllowDeallocate } |
+                Should -Throw '*EncryptionAtHost registration is Pending*'
+            Should -Invoke Stop-AzVM -Times 0
+            Should -Invoke Start-AzVM -Times 0
+            Should -Invoke New-AzResourceGroupDeployment -Times 0
+            $script:patches.Count | Should -Be 0
+        }
+
+        It 'Does not change feature registrations when encryption is already enabled' {
+            Set-M365DscWorkerSecurity -VmResourceId $script:resourceId
+            Should -Invoke Initialize-M365DscProviderFeature -Times 0
+            @($script:events) | Should -Be @('patch','deploy')
         }
 
         It 'Rejects invalid templates before interrupting a running VM' {
@@ -148,6 +174,7 @@ Describe 'Worker security maintenance and validation' {
         It 'Supports a no-change preview even with maintenance permission' {
             $script:encrypted = $false
             Set-M365DscWorkerSecurity -VmResourceId $script:resourceId -AllowDeallocate -WhatIf
+            Should -Invoke Initialize-M365DscProviderFeature -Times 0
             Should -Invoke Stop-AzVM -Times 0
             $script:patches.Count | Should -Be 0
             Should -Invoke New-AzResourceGroupDeployment -Times 0
@@ -158,6 +185,7 @@ Describe 'Worker security maintenance and validation' {
             $evidence.SecurityEventsLastHour | Should -Be 2
             $evidence.GuestConfigurationPolicy | Should -Be Compliant
             $evidence.ValidatedAtUtc | Should -Not -BeNullOrEmpty
+            Should -Invoke Initialize-M365DscProviderFeature -Times 0
         }
 
         It 'Does not mistake extension existence for healthy provisioning' {

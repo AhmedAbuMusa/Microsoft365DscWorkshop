@@ -84,6 +84,7 @@ Describe 'Azure lab operation catalog' {
             'lab\Start Azure Lab.ps1'
             'lab\Get Azure Lab Status.ps1'
             'lab\Secrets\Kdbx\Show Operator Secrets.ps1'
+            'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1'
             Get-ChildItem "$repositoryRoot\lab\Azure" -Filter '*.ps1' |
                 Where-Object Name -Match '^\d+ ' |
                 ForEach-Object { "lab\Azure\$($_.Name)" }
@@ -156,6 +157,115 @@ Describe 'Azure lab menu and dispatch' {
         $invocation.Arguments.Count | Should -Be 0
         $invocation.WorkingDirectory | Should -Be $fixtureRoot
         $invocation.RequiredModulesPath | Should -Be (Join-Path $fixtureRoot 'output\RequiredModules')
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Opens maintenance guidance without dispatching a script or changing resources' {
+        foreach ($answer in 'maintenance', '', '0') { $answers.Enqueue($answer) }
+        Start-M365DscAzureLabMenu
+        Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
+        Should -Invoke Write-Host -ModuleName AzureLabManagement -Times 1 -ParameterFilter {
+            $Object -like '*Existing deployment maintenance (guidance only)*'
+        }
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Dispatches read-only security <Mode> without a change confirmation' -ForEach @(
+        @{ Mode = ''; Switch = 'WhatIf' }
+        @{ Mode = 'preview'; Switch = 'WhatIf' }
+        @{ Mode = 'validate'; Switch = 'ValidateOnly' }
+    ) {
+        foreach ($answer in 'Dev', $Mode) { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id worker-security
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json -AsHashtable
+        $invocation.ScriptPath | Should -Be (Join-Path $fixtureRoot 'lab\Azure\32 Configure Worker Security.ps1')
+        $invocation.Arguments.EnvironmentName | Should -Be @('Dev')
+        $invocation.Arguments[$Switch] | Should -BeTrue
+        $invocation.Arguments.Count | Should -Be 2
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Requests downtime permission only for confirmed <Mode> mode' -ForEach @(
+        @{ Mode = 'apply'; Phrase = 'RUN'; AllowDeallocate = $false }
+        @{ Mode = 'maintenance'; Phrase = 'DEALLOCATE WORKERS'; AllowDeallocate = $true }
+    ) {
+        foreach ($answer in 'Dev,Test', $Mode, $Phrase) { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id worker-security
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json -AsHashtable
+        $invocation.Arguments.EnvironmentName | Should -Be @('Dev', 'Test')
+        $invocation.Arguments.ContainsKey('AllowDeallocate') | Should -Be $AllowDeallocate
+        $invocation.Arguments.ContainsKey('WhatIf') | Should -BeFalse
+        $invocation.Arguments.ContainsKey('ValidateOnly') | Should -BeFalse
+        Should -Invoke Write-Warning -ModuleName AzureLabManagement -Times 1 -ParameterFilter {
+            $Message -like '*manually disable every agent*'
+        }
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Retries an invalid security mode and permits cancellation before any dispatch' {
+        foreach ($answer in 'Dev', 'invalid', '1', 'q') { $answers.Enqueue($answer) }
+        { Invoke-M365DscAzureLabOperation -Id worker-security } | Should -Throw '*cancelled*'
+        Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Rejects RUN as authorization for deallocation and allows cancellation' {
+        foreach ($answer in 'Dev', 'maintenance', 'RUN', '1', 'CANCEL') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id worker-security
+        Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Preserves ordinary application setup as the default without rotation' {
+        foreach ($answer in 'Dev', '', 'RUN') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id apps
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json -AsHashtable
+        $invocation.Arguments.Keys | Should -Be @('EnvironmentName')
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Dispatches certificate replacement only after its dedicated confirmation' {
+        foreach ($answer in 'Dev', 'rotate', 'RUN', '1', 'ROTATE CERTIFICATES') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id apps
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json -AsHashtable
+        $invocation.ScriptPath | Should -Be (Join-Path $fixtureRoot 'lab\Azure\10 Setup App Registrations.ps1')
+        $invocation.Arguments.RotateCredentials | Should -BeTrue
+        $invocation.Arguments.EnvironmentName | Should -Be @('Dev')
+        $invocation.Arguments.Count | Should -Be 2
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Cancels <Operation> changes when the confirmation is empty' -ForEach @(
+        @{ Operation = 'worker-security'; Mode = 'apply' }
+        @{ Operation = 'worker-security'; Mode = 'maintenance' }
+        @{ Operation = 'apps'; Mode = 'rotate' }
+    ) {
+        foreach ($answer in 'Dev', $Mode, '') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id $Operation
+        Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Defaults pipeline credentials to read-only native guidance for all environments' {
+        foreach ($answer in '', '') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id pipeline-creds
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json -AsHashtable
+        $invocation.ScriptPath | Should -Be (Join-Path $fixtureRoot 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1')
+        $invocation.Arguments.GuidanceOnly | Should -BeTrue
+        $invocation.Arguments.Count | Should -Be 1
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Confirms protected publication with LCM selection <IncludeLcm>' -ForEach @(
+        @{ IncludeLcm = ''; Expected = $false }
+        @{ IncludeLcm = 'yes'; Expected = $true }
+    ) {
+        foreach ($answer in 'Dev', 'publish', $IncludeLcm, 'RUN') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id pipeline-creds
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json -AsHashtable
+        $invocation.Arguments.EnvironmentName | Should -Be @('Dev')
+        $invocation.Arguments.ContainsKey('IncludeLcmCertificate') | Should -Be $Expected
+        $invocation.Arguments.ContainsKey('GuidanceOnly') | Should -BeFalse
         $answers.Count | Should -Be 0
     }
 
@@ -462,7 +572,7 @@ Describe 'Azure lab menu and dispatch' {
         $invocation.WorkingDirectory | Should -Be $fixtureRoot
         $invocation.RequiredModulesPath | Should -Be (Join-Path $fixtureRoot 'output\RequiredModules')
         Should -Invoke Write-Warning -ModuleName AzureLabManagement -Times 1 -ParameterFilter {
-            $Message -eq 'Choose a displayed number/ID, details <number/ID>, help, or 0.'
+            $Message -eq 'Choose a displayed number/ID, details <number/ID>, help, maintenance, or 0.'
         }
         $answers.Count | Should -Be 0
     }
@@ -522,7 +632,7 @@ Describe 'Azure lab menu and dispatch' {
         Start-M365DscAzureLabMenu
 
         Should -Invoke Write-Warning -ModuleName AzureLabManagement -Times 1 -ParameterFilter {
-            $Message -eq 'Choose a displayed number/ID, details <number/ID>, help, or 0.'
+            $Message -eq 'Choose a displayed number/ID, details <number/ID>, help, maintenance, or 0.'
         }
         $answers.Count | Should -Be 0
         Test-Path "$fixtureLab\invocation.json" | Should -BeFalse

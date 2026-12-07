@@ -66,6 +66,12 @@ function Set-M365DscWorkerSecurity
     }
     if (-not $PSCmdlet.ShouldProcess($VmResourceId, 'Configure host encryption, system identity, Guest Configuration policy, AMA and security logging')) { return }
 
+    if ($needsEncryption)
+    {
+        Initialize-M365DscProviderFeature -SubscriptionId $context.Subscription.Id `
+            -ProviderNamespace 'Microsoft.Compute' -FeatureName 'EncryptionAtHost' -ErrorAction Stop
+    }
+
     if (-not (Get-Command bicep -ErrorAction SilentlyContinue))
     {
         $bicepDirectory = Join-Path $env:LOCALAPPDATA 'Programs\Bicep CLI'

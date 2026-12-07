@@ -229,6 +229,40 @@ Describe 'Subscription resource provider readiness' {
         Should -Invoke Get-AzResourceProvider -Times 3 -Exactly
         Should -Invoke Start-Sleep -Times 1 -Exactly -ParameterFilter { $Seconds -eq 5 }
     }
+    It 'Summarizes per-resource-type provider entries without repeating identical states' {
+        Mock Get-AzResourceProvider {
+            @{ RegistrationState = 'Registered' }
+            @{ RegistrationState = 'Registered' }
+        }
+        Initialize-M365DscResourceProvider -ProviderNamespace 'Microsoft.Compute' -ForceRegistration
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            $Object -like "*Registering required provider*state: 'Registered'*"
+        }
+        Should -Invoke Write-Host -Times 0 -ParameterFilter { $Object -like '*Registered Registered*' }
+        Should -Invoke Register-AzResourceProvider -Times 1 -Exactly
+    }
+    It 'Waits for every provider entry rather than accepting one Registered state' {
+        $probes = [Collections.Generic.List[int]]::new()
+        Mock Get-AzResourceProvider {
+            $probes.Add(1)
+            @{ RegistrationState = 'Registered' }
+            @{ RegistrationState = if ($probes.Count -lt 3) { 'Registering' } else { 'Registered' } }
+        }
+        Initialize-M365DscResourceProvider -ProviderNamespace 'Microsoft.Compute'
+        Should -Invoke Register-AzResourceProvider -Times 0
+        Should -Invoke Get-AzResourceProvider -Times 3 -Exactly
+        Should -Invoke Start-Sleep -Times 1 -Exactly
+    }
+    It 'Rejects missing provider states during polling instead of reporting readiness' {
+        $probes = [Collections.Generic.List[int]]::new()
+        Mock Get-AzResourceProvider {
+            $probes.Add(1)
+            if ($probes.Count -eq 1) { @{ RegistrationState = 'Registering' } }
+        }
+        { Initialize-M365DscResourceProvider -ProviderNamespace 'Microsoft.Compute' } |
+            Should -Throw '*did not return a registration state*'
+        Should -Invoke Write-Host -Times 0 -ParameterFilter { $Object -like '*Required provider*is registered*' }
+    }
     It 'Waits for an in-progress registration without submitting a duplicate request' {
         $states = [Collections.Generic.Queue[string]]::new()
         foreach ($state in 'Registering', 'Registered') { $states.Enqueue($state) }
@@ -274,9 +308,10 @@ Describe 'Deployment registration exception recovery' {
     BeforeAll {
         $ast = Read-ProvisioningAst "$PSScriptRoot\..\..\lab\Azure\AzHelpers.psm1"
         $function = $ast.EndBlock.Statements | Where-Object {
-            $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Invoke-M365DscResourceGroupDeployment'
+            $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                $_.Name -in 'Initialize-M365DscProviderFeature', 'Invoke-M365DscResourceGroupDeployment'
         }
-        . ([scriptblock]::Create($function.Extent.Text))
+        foreach ($definition in $function) { . ([scriptblock]::Create($definition.Extent.Text)) }
         function Get-AzContext { [CmdletBinding()]param() }
         function Get-AzProviderFeature { [CmdletBinding()]param($ProviderNamespace, $FeatureName) }
         function Register-AzProviderFeature { [CmdletBinding()]param($ProviderNamespace, $FeatureName) }
@@ -419,6 +454,21 @@ Describe 'Deployment registration exception recovery' {
             Should -Throw '*does not match*'
         Should -Invoke New-AzResourceGroupDeployment -Times 0
         Should -Invoke Get-AzProviderFeature -Times 0
+    }
+
+    It 'Rejects a different active subscription before feature preflight' {
+        { Initialize-M365DscProviderFeature -SubscriptionId 'other-subscription' -ProviderNamespace 'Microsoft.Compute' -FeatureName 'EncryptionAtHost' } |
+            Should -Throw '*does not match*'
+        Should -Invoke Get-AzProviderFeature -Times 0
+        Should -Invoke Register-AzProviderFeature -Times 0
+    }
+
+    It 'Stops feature preflight when Azure returns no registration state' {
+        Mock Get-AzProviderFeature { $null }
+        { Initialize-M365DscProviderFeature -SubscriptionId 'synthetic-subscription' -ProviderNamespace 'Microsoft.Compute' -FeatureName 'EncryptionAtHost' } |
+            Should -Throw '*did not return a registration state*'
+        Should -Invoke Register-AzProviderFeature -Times 0
+        Should -Invoke Initialize-M365DscResourceProvider -Times 0
     }
 }
 

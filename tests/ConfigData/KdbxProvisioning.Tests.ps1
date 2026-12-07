@@ -438,8 +438,6 @@ Describe 'Worker VM provisioning backend isolation' {
         function Get-M365DscAgentIdentityName { param($ProjectName, $EnvironmentName) 'synthetic-identity' }
         function Get-M365DscAgentResourceGroupName { param($ProjectName, $EnvironmentName) 'synthetic-rg' }
         function Get-M365DscAgentVm { param($ProjectName, $EnvironmentName) }
-        function Assert-M365DscHostEncryptionSupport { param($VmSize, $Location) }
-        function Set-M365DscWorkerSecurity { [CmdletBinding()]param($VmResourceId) }
         function Get-M365DscSecretBackend { param($Datum) $Datum.Global.ProjectSettings.SecretStorage }
         function Get-AzVM { [CmdletBinding()]param($ResourceGroupName, $Name, [switch]$Status) }
         function Start-AzVM { [CmdletBinding()]param($ResourceGroupName, $Name) }
@@ -490,7 +488,7 @@ Describe 'Worker VM provisioning backend isolation' {
         $environments = @('Dev', 'Test')
         $checked = [Collections.Generic.List[string]]::new()
         Mock Initialize-M365DscResourceProvider {
-            $ProviderNamespace | Should -Be @('Microsoft.Compute', 'Microsoft.Network', 'Microsoft.ManagedIdentity', 'Microsoft.Insights', 'Microsoft.OperationalInsights', 'Microsoft.PolicyInsights', 'Microsoft.GuestConfiguration')
+            $ProviderNamespace | Should -Be @('Microsoft.Compute', 'Microsoft.Network', 'Microsoft.ManagedIdentity')
             $checked.Add($SubscriptionId)
         }
         Mock Get-M365DscAgentVm {

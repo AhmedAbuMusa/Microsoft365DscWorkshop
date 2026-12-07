@@ -104,8 +104,8 @@ function Get-M365DscAzureLabOperation
             FollowUp = 'agents is required for new/recreated workers; run devops -> yaml first if not configured. VM creation alone does not make workers pipeline-ready.'
             DependsOn = @('apps', 'kdbx-credentials'); DependsOnAny = @()
             PrerequisiteNotes = 'Bicep must be installed; bootstrap installs it when needed.'
-            Description = 'Create or reuse Azure worker VMs and configure security monitoring. Existing VMs missing host encryption require explicit maintenance first.'
-            Impact = 'Creates Azure compute, networking, policy and Log Analytics resources. Azure compute and log-ingestion charges apply.'
+            Description = 'Create or reuse Azure worker VMs.'
+            Impact = 'Creates Azure compute and networking resources. Azure charges apply.'
         }
         @{
             Id = 'start'; Category = 'Workers'; Script = 'lab\Azure\88 Start Workers.ps1'
@@ -124,15 +124,6 @@ function Get-M365DscAzureLabOperation
             PrerequisiteNotes = 'Workers must be running; use start if stopped.'
             Description = 'Install certificates and configure worker build agents.'
             Impact = 'Updates worker software, certificates, and Azure DevOps agent registration.'
-        }
-        @{
-            Id = 'worker-security'; Category = 'Workers'; Script = 'lab\Azure\32 Configure Worker Security.ps1'
-            MenuGroup = 'Workers'; MenuLabel = 'Configure worker security'
-            FollowUp = 'Run 32 Configure Worker Security.ps1 -ValidateOnly after policy evaluation and log ingestion. Maintenance requiring deallocation must be explicitly requested from the terminal.'
-            DependsOn = @('apps', 'kdbx-credentials'); DependsOnAny = @()
-            PrerequisiteNotes = 'Requires an existing running worker, Bicep, policy/RBAC permissions and Log Analytics access. Does not automatically deallocate a VM.'
-            Description = 'Configure host encryption, system identity, Guest Configuration policy, AMA and security event collection for existing workers.'
-            Impact = 'Creates or updates VM security, policy assignments, remediation tasks and a dedicated Log Analytics workspace/DCR per resource group. Ingestion charges apply; no credentials are retired.'
         }
         @{
             Id = 'sequential'; Category = 'Pipelines'; Script = 'lab\Azure\41 Run Pipelines Sequentially.ps1'
@@ -223,7 +214,7 @@ function Read-M365DscAzureLabArgument
     param ([Parameter(Mandatory)]$Operation)
 
     $arguments = @{}
-    if ($Operation.Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'worker-security', 'start', 'stop', 'remove')
+    if ($Operation.Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove')
     {
         $rules = 'Enter configured environment names separated by commas (for example Test,Dev). Enter selects all configured environments.'
         $value = Read-M365DscValidatedInput -Prompt 'Environments' -Rules $rules -AllowEmpty -Validate {
@@ -383,7 +374,7 @@ function Invoke-M365DscAzureLabOperation
     {
         Write-Host "Pipeline branch: refs/heads/$($arguments.PipelineBranch)" -ForegroundColor Cyan
     }
-    if ($Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'worker-security', 'start', 'stop', 'remove')
+    if ($Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove')
     {
         $scope = if ($arguments.EnvironmentName) { $arguments.EnvironmentName -join ', ' } else { 'ALL configured environments' }
         Write-Host "Environment scope: $scope" -ForegroundColor Yellow

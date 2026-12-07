@@ -101,6 +101,10 @@ Describe 'Azure lab operation catalog' {
         { Invoke-M365DscAzureLabOperation -Id '..\other.ps1' } | Should -Throw '*Unknown Azure lab operation*'
     }
 
+    It 'Rejects the removed worker-security operation' {
+        { Invoke-M365DscAzureLabOperation -Id worker-security } | Should -Throw '*Unknown Azure lab operation*'
+    }
+
     It 'Places local disclosure beside KDBX setup without requiring provisioning checkpoints' {
         $operations = @(Get-M365DscAzureLabOperation)
         $index = [array]::IndexOf($operations.Id, 'show-secrets')

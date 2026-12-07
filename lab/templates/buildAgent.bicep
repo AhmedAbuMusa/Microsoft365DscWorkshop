@@ -140,15 +140,12 @@ resource virtualMachine 'Microsoft.Compute/virtualMachines@2023-09-01' = {
   location: location
   tags: tags
   identity: {
-    type: 'SystemAssigned, UserAssigned'
+    type: 'UserAssigned'
     userAssignedIdentities: {
       '${userAssignedIdentity.id}': {}
     }
   }
   properties: {
-    securityProfile: {
-      encryptionAtHost: true
-    }
     hardwareProfile: {
       vmSize: vmSize
     }

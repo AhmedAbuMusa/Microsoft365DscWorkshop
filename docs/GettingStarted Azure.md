@@ -46,52 +46,11 @@ The KDBX initializer saves the database path. Unlocking the database in this ope
 - Operations run **one at a time**, in new profile-free PowerShell processes, with interactive secret-store and authentication prompts. The read-only **status** operation instead runs locally in the menu process and needs no restored dependencies or sign-in. No terminal restart is needed before or afterward. Child operations do not transfer in-memory credentials back to the parent.
 - Execution uses only the explicit catalog of provisioning scripts in the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper), never arbitrary command text or provisioning scripts from the workload checkout. Child working directories and restored dependency search paths are set to the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper).
 - Environment-aware operations accept comma-separated environment names. Enter selects all configured environments, including YAML previews. Pipeline operations accept selected pipeline names. For **yaml**, **parallel**, and **sequential**, authenticate when prompted (and confirm a run operation first): the isolated script lists all available branches from the configured Azure DevOps workload repository. Choose a displayed number or an exact case-sensitive branch name; invalid input offers Retry/Cancel. They never infer a branch from the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper) or silently use `main`. Choose the branch configured by bootstrap (for example `ahmed/deltareport-2x`). The selected branch is displayed and used for every preview or queued run, including a deferred delta report. Cancelling branch selection requests no previews and queues nothing. Direct YAML-script calls can omit `EnvironmentName` to select all configured environments and omit `PipelineBranch` to use the same numbered branch selector; explicit arguments remain supported.
-- Operations that change state display their impact and require `RUN`; worker removal requires `REMOVE WORKERS`, security maintenance requires `DEALLOCATE WORKERS`, and certificate replacement requires `ROTATE CERTIFICATES`. Enter at a confirmation cancels. Existing script confirmations remain in place. Drift exercises default to `WhatIf` previews and also offer explicit apply/restore modes with rollback-file selection.
+- Operations that change state display their impact and require `RUN`; worker removal requires `REMOVE WORKERS`. Enter defaults to cancellation. Existing script confirmations remain in place. Drift exercises default to `WhatIf` previews and also offer explicit apply/restore modes with rollback-file selection.
 - Errors are reported and return you to the menu without an automatic retry or rollback. Partial changes may remain. Select an operation again only after reviewing its error; the full bootstrap retains its existing checkpoint behavior. Ctrl+C interrupts execution; it does not undo changes.
-- Preparation and full bootstrap can restore/install their own prerequisites. Other operations require restored dependencies and their normal prerequisite stages. The launcher does not automatically provision missing resources. Standalone operations use the saved secret backend. Advanced script-specific options (for example bootstrap `-Restart` or pipeline timeouts) remain available by invoking the underlying scripts directly.
+- Preparation and full bootstrap can restore/install their own prerequisites. Other operations require restored dependencies and their normal prerequisite stages. The launcher does not automatically provision missing resources. Standalone operations use the saved secret backend. Advanced script-specific options (for example credential rotation, bootstrap `-Restart`, or pipeline timeouts) remain available by invoking the underlying scripts directly.
 
 The full bootstrap retains its existing private logs. The menu does not create transcripts or persist entered credentials.
-
-### Guided maintenance from the menu
-
-Launch `.\Start-Azure-Lab-Bootstrapper.ps1` and enter **maintenance** for the
-rollout guide. It explains deployment selection, manually draining agents,
-security changes, optional certificate replacement, dependent updates and
-returning to service. Each operation is selected separately; the guide runs
-nothing automatically.
-
-1. Verify the deployment's project/Azure settings and bound KDBX. Different
-   deployments such as DSC and DSC79 require their own matching settings and
-   database; changing only `ProjectName` is not a deployment switch.
-2. In Azure DevOps agent pools, manually disable **all** agents on the selected
-   VMs and wait for active jobs to finish. The menu does not drain or cancel jobs.
-3. Select **worker-security**, choose environments (Enter means all configured),
-   then **preview** (the default). Review the targets before making changes.
-4. Select **worker-security** again: **apply** grants no downtime permission;
-   **maintenance** allows required deallocation and requires
-   `DEALLOCATE WORKERS` during an approved maintenance window.
-5. Select **worker-security -> validate** after policy evaluation and log
-   ingestion. This is read-only and requires no write confirmation. A successful
-   deployment or preview is not a compliance result.
-6. If certificate replacement is needed for these specific applications, select
-   **apps -> rotate**, then confirm `ROTATE CERTIFICATES`. Enter in the
-   application-mode prompt defaults to ordinary **setup**, not replacement.
-   Replacement affects all three application roles in each selected environment.
-7. After replacement, select **connections -> devops -> agents ->
-   pipeline-creds -> yaml**. Agent setup can update software/restart services.
-   **pipeline-creds -> guide** (default) explains native delivery without reading
-   secrets. **publish** updates protected adapted delivery only with
-   `CustomizeWorkload: true`, requires `RUN`, and asks whether to include the LCM
-   certificate (default no). Do not enable customization merely to run it.
-8. Once changes and validation finish, verify agents Online, manually re-enable
-   them, and validate dependent authentication/workflows. VM-only maintenance
-   normally needs no agent reinstallation. Keep agents drained through any
-   planned certificate updates. Retire only exact superseded Entra credentials
-   after dependent checks pass, through the approved change process.
-
-Credential retirement, native credential delivery, agent availability toggles,
-and S360/AzTS actions remain manual and are identified in the guide. Never use
-push/reapply as a harmless authentication test; those pipelines can change tenants.
 
 ### Worker security baseline and existing-VM remediation
 
@@ -114,22 +73,15 @@ of `CustomizeWorkload`, without changing the workload repository:
   The operator needs policy-assignment and role-assignment permissions in addition
   to VM/deployment permissions.
 
-The **worker-security** menu operation under **Workers** offers preview (default),
-apply, maintenance and validate modes for existing configured workers.
-It preserves assigned user identities and other VM
+The **worker-security** menu operation under **Workers** applies this baseline to
+existing configured workers. It preserves assigned user identities and other VM
 security-profile settings. Missing host encryption blocks changes unless the VM
 is already deallocated or maintenance was explicitly authorized. It checks the
-size's `EncryptionAtHostSupported` capability before maintenance. When enabling
-host encryption, it checks/registers the subscription's
-`Microsoft.Compute/EncryptionAtHost` feature and refreshes the Compute provider
-registration before deallocation or VM updates. Registration uses the same
-bounded wait as new-VM deployment recovery. Provider readiness requires all
-returned resource-type entries to report `Registered`. Missing permissions or registration
-that remains pending stops the operation before downtime; review the reported
-state, resolve permissions or required Azure approval, and rerun. Preview and
-validation do not register features. Azure Disk Encryption conflicts, unsupported
-disks/sizes, and organizational policy denials remain explicit Azure errors; do
-not bypass them.
+size's `EncryptionAtHostSupported` capability before maintenance. Subscription
+feature restrictions, Azure Disk Encryption conflicts, unsupported disks/sizes,
+and organizational policy denials remain explicit Azure errors; do not bypass
+them. The regular deployment helper handles feature registration for new VMs;
+resolve required feature registration before updating an existing VM.
 
 ```powershell
 # Select only the intended deployment/environment. No live changes:

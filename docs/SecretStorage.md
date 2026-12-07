@@ -230,13 +230,6 @@ trusted workshop pipeline IDs are authorized to use PFX Secure Files and passwor
 variables. Secure Files have a 10 MB size limit.
 Add production approvals/checks and restrict artifact retention/access.
 
-From the management menu, **pipeline-creds -> guide** shows read-only native
-delivery instructions. **pipeline-creds -> publish** performs protected adapted
-publication only with `CustomizeWorkload: true` and explicit confirmation.
-It asks whether to include the LCM certificate; Enter defaults to no. Omitting
-environments selects all configured environments. The direct script enforces
-the same customization boundary:
-
 ```powershell
 & '.\lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1' -EnvironmentName Dev,Test
 ```
@@ -351,11 +344,7 @@ rejects an existing certificate whose total validity exceeds 380 days and warns
 when expiry is within 30 days. This checks total validity, not merely remaining
 time. It does not automatically rotate credentials during bootstrap.
 
-For an explicitly planned replacement, use the management menu's **maintenance**
-guide, then **apps -> rotate**. Select the intended environments and confirm
-`ROTATE CERTIFICATES`; Enter at the confirmation cancels. Ordinary **setup**
-remains the default application mode. Alternatively, run from an elevated
-operator terminal:
+For an explicitly planned replacement, run from an elevated operator terminal:
 
 ```powershell
 & '.\lab\Azure\10 Setup App Registrations.ps1' -EnvironmentName Dev -RotateCredentials
@@ -375,10 +364,6 @@ On validation failure the active record remains unchanged and the staged record
 is retained for retry. Entra propagation delays may require retrying the command.
 
 **Replacement is not retirement or S360 closure.** After promotion:
-
-The menu's corresponding follow-up sequence is **connections -> devops ->
-agents -> pipeline-creds -> yaml**. Keep affected agents disabled and idle
-through maintenance; manually re-enable them for dependent workflow checks.
 
 1. Re-run Azure DevOps configuration/public identifier synchronization and agent
    setup to deliver the new certificate and thumbprint to dependents.

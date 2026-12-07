@@ -149,30 +149,24 @@ function Initialize-M365DscResourceProvider
     $subscription = $context.Subscription.Id
     foreach ($namespace in ($ProviderNamespace | Select-Object -Unique))
     {
-        $registrationStates = @(Get-AzResourceProvider -ProviderNamespace $namespace -ErrorAction Stop |
-            Select-Object -ExpandProperty RegistrationState -Unique -ErrorAction Stop)
-        if (-not $registrationStates.Count -or @($registrationStates | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count)
+        $provider = Get-AzResourceProvider -ProviderNamespace $namespace -ErrorAction Stop
+        if (-not $provider.RegistrationState)
         {
             throw "Azure did not return a registration state for provider '$namespace' in subscription '$subscription'."
         }
-        if ($registrationStates.Count -eq 1 -and $registrationStates[0] -eq 'Registered' -and -not $ForceRegistration) { continue }
-        Write-Host "[Subscription: $subscription] Registering required provider '$namespace' (state: '$($registrationStates -join ', ')')."
-        if ($registrationStates -notcontains 'Registering')
+        if ($provider.RegistrationState -eq 'Registered' -and -not $ForceRegistration) { continue }
+        Write-Host "[Subscription: $subscription] Registering required provider '$namespace' (state: '$($provider.RegistrationState)')."
+        if ($provider.RegistrationState -ne 'Registering')
         {
             Register-AzResourceProvider -ProviderNamespace $namespace -ErrorAction Stop | Out-Null
         }
         for ($attempt = 1; $attempt -le 60; $attempt++)
         {
-            $registrationStates = @(Get-AzResourceProvider -ProviderNamespace $namespace -ErrorAction Stop |
-                Select-Object -ExpandProperty RegistrationState -Unique -ErrorAction Stop)
-            if (-not $registrationStates.Count -or @($registrationStates | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count)
-            {
-                throw "Azure did not return a registration state for provider '$namespace' in subscription '$subscription'."
-            }
-            if ($registrationStates.Count -eq 1 -and $registrationStates[0] -eq 'Registered') { break }
+            $provider = Get-AzResourceProvider -ProviderNamespace $namespace -ErrorAction Stop
+            if ($provider.RegistrationState -eq 'Registered') { break }
             if ($attempt -eq 60)
             {
-                throw "Provider '$namespace' did not reach Registered in subscription '$subscription' after 60 probes (last state: '$($registrationStates -join ', ')'). Check registration permissions and Azure provider status before retrying."
+                throw "Provider '$namespace' did not reach Registered in subscription '$subscription' after 60 probes (last state: '$($provider.RegistrationState)'). Check registration permissions and Azure provider status before retrying."
             }
             if ($attempt -eq 1 -or $attempt % 6 -eq 0)
             {
@@ -182,47 +176,6 @@ function Initialize-M365DscResourceProvider
         }
         Write-Host "[Subscription: $subscription] Required provider '$namespace' is registered."
     }
-}
-
-function Initialize-M365DscProviderFeature
-{
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ProviderNamespace,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$FeatureName,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$SubscriptionId
-    )
-
-    $context = Get-AzContext -ErrorAction Stop
-    if ($context.Subscription.Id -ne $SubscriptionId)
-    {
-        throw "The active Azure subscription '$($context.Subscription.Id)' does not match the requested subscription '$SubscriptionId'."
-    }
-    $feature = Get-AzProviderFeature -ProviderNamespace $ProviderNamespace -FeatureName $FeatureName -ErrorAction Stop
-    if (-not $feature.RegistrationState)
-    {
-        throw "Azure did not return a registration state for feature '$ProviderNamespace/$FeatureName' in subscription '$SubscriptionId'. Check feature availability and registration permissions."
-    }
-    if ($feature.RegistrationState -notin 'Registered', 'Registering', 'Pending')
-    {
-        Write-Host "[Subscription: $SubscriptionId] Registering required feature '$ProviderNamespace/$FeatureName'."
-        Register-AzProviderFeature -ProviderNamespace $ProviderNamespace -FeatureName $FeatureName -ErrorAction Stop | Out-Null
-    }
-    for ($probe = 1; $feature.RegistrationState -ne 'Registered' -and $probe -le 60; $probe++)
-    {
-        $feature = Get-AzProviderFeature -ProviderNamespace $ProviderNamespace -FeatureName $FeatureName -ErrorAction Stop
-        if ($feature.RegistrationState -eq 'Registered') { break }
-        if ($probe -eq 60)
-        {
-            throw "Feature '$ProviderNamespace/$FeatureName' did not reach Registered in subscription '$SubscriptionId' after 60 probes (last state: '$($feature.RegistrationState)'). Pending may require Microsoft approval; contact Azure Support if registration remains pending or unavailable, then rerun the operation."
-        }
-        if ($probe -eq 1 -or $probe % 6 -eq 0)
-        {
-            Write-Host "[Subscription: $SubscriptionId] Waiting for feature '$ProviderNamespace/$FeatureName' (state: '$($feature.RegistrationState)', probe $probe/60)."
-        }
-        Start-Sleep -Seconds 5
-    }
-    Initialize-M365DscResourceProvider -SubscriptionId $SubscriptionId -ProviderNamespace $ProviderNamespace -ForceRegistration -ErrorAction Stop
 }
 
 function Invoke-M365DscResourceGroupDeployment
@@ -262,7 +215,30 @@ function Invoke-M365DscResourceGroupDeployment
                 $namespace = $featureMatch.Groups['namespace'].Value
                 $featureName = $featureMatch.Groups['feature'].Value
                 Write-Warning "[Subscription: $SubscriptionId] Deployment requires feature '$namespace/$featureName'. Requesting registration before one deployment retry."
-                Initialize-M365DscProviderFeature -SubscriptionId $SubscriptionId -ProviderNamespace $namespace -FeatureName $featureName -ErrorAction Stop
+                $feature = Get-AzProviderFeature -ProviderNamespace $namespace -FeatureName $featureName -ErrorAction Stop
+                if (-not $feature.RegistrationState)
+                {
+                    throw "Azure did not return a registration state for feature '$namespace/$featureName' in subscription '$SubscriptionId'. Check feature availability and registration permissions."
+                }
+                if ($feature.RegistrationState -notin 'Registered', 'Registering', 'Pending')
+                {
+                    Register-AzProviderFeature -ProviderNamespace $namespace -FeatureName $featureName -ErrorAction Stop | Out-Null
+                }
+                for ($probe = 1; $feature.RegistrationState -ne 'Registered' -and $probe -le 60; $probe++)
+                {
+                    $feature = Get-AzProviderFeature -ProviderNamespace $namespace -FeatureName $featureName -ErrorAction Stop
+                    if ($feature.RegistrationState -eq 'Registered') { break }
+                    if ($probe -eq 60)
+                    {
+                        throw "Feature '$namespace/$featureName' did not reach Registered in subscription '$SubscriptionId' after 60 probes (last state: '$($feature.RegistrationState)'). Pending may require Microsoft approval; contact Azure Support if registration remains pending or unavailable, then rerun bootstrap."
+                    }
+                    if ($probe -eq 1 -or $probe % 6 -eq 0)
+                    {
+                        Write-Host "[Subscription: $SubscriptionId] Waiting for feature '$namespace/$featureName' (state: '$($feature.RegistrationState)', probe $probe/60)."
+                    }
+                    Start-Sleep -Seconds 5
+                }
+                Initialize-M365DscResourceProvider -SubscriptionId $SubscriptionId -ProviderNamespace $namespace -ForceRegistration -ErrorAction Stop
             }
             elseif ($errorText -match '\b(MissingSubscriptionRegistration|SubscriptionNotRegistered|NoRegisteredProviderFound)\b' -and $providerMatch.Success)
             {

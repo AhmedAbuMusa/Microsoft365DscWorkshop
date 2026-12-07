@@ -51,9 +51,11 @@ function New-M365DSCSelfSignedCertificate
 		$PassThru
 	)
 
+	$notBefore = [DateTime]::UtcNow.AddMinutes(-5)
 	$param = @{
 		CertStoreLocation = "Cert:\\$Store\My"
-		NotAfter          = (Get-Date).AddYears(2)
+		NotBefore         = $notBefore
+		NotAfter          = $notBefore.AddDays(365)
 		Subject           = $Subject
 		KeyExportPolicy   = 'Exportable'
 		KeySpec           = 'Signature'

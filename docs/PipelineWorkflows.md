@@ -131,6 +131,19 @@ worker; that persistent state is not an Azure DevOps pipeline artifact.
 All pipeline runs also produce a success/failure result. A runner can use that
 result as a scheduling gate without transferring any artifact.
 
+The parallel and sequential lab runners use separate workflow-name colors,
+status badges, and stable environment colors (sorted configured environment
+names use Cyan, Magenta, Blue, DarkCyan, DarkMagenta, then White; larger lists
+repeat that palette). Environment names remain explicit in task-path labels.
+Yellow indicates running or uncertain monitoring, DarkYellow pending/queued,
+Green success, Red failure, and Gray canceled/skipped. Pending pipelines list
+their required successful predecessors; monitoring retries explicitly flag stale
+status. Impact badges mark push/reapply as **TENANT WRITE** and identify
+build/export/report output that may be overwritten. **TENANT READ-ONLY** refers
+only to tenant state: worker files/modules and generated outputs can still change.
+These badges describe the standard workflows, not a guarantee for custom branch
+implementations. Text labels remain readable without terminal color.
+
 ```text
 Selected workload revision + desired YAML
   -> build standalone -> MOF/RSOP artifacts -> operator review

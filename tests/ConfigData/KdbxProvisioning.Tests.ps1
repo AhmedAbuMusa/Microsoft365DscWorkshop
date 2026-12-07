@@ -9,6 +9,7 @@ BeforeAll {
 }
 Describe 'Isolated KDBX application registration' {
     BeforeAll {
+        . "$PSScriptRoot\..\..\lab\Azure\CertificateLifecycle.ps1"
         $ast = Read-ProvisioningAst "$PSScriptRoot\..\..\lab\Secrets\Kdbx\Register Applications.ps1"
         $loop = $ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.ForEachStatementAst] }
         $register = [scriptblock]::Create($loop.Extent.Text)
@@ -19,6 +20,7 @@ Describe 'Isolated KDBX application registration' {
         function Test-M365DscSecret { param($Name) }
         function Get-M365DscSecret { param($Name) }
         function Set-M365DscSecret { param($Name, $Value, $Attachment) }
+        function Remove-M365DscPendingCertificate { param($EnvironmentName, $IdentityName) }
         function ConvertTo-M365DscSecureString {
             param([string]$Value)
             $secure = [securestring]::new()
@@ -59,8 +61,10 @@ Describe 'Isolated KDBX application registration' {
         Mock New-AzRoleAssignment {}
         Mock Get-Item { $certificate } -ParameterFilter { $LiteralPath -like 'Cert:*' }
         Mock Get-M365DscStoredCertificate {
-            @{ Thumbprint = $certificate.Thumbprint; Pfx = [byte[]]@(1,2,3); Password = ConvertTo-M365DscSecureString 'synthetic-pfx' }
+            @{ Thumbprint = $certificate.Thumbprint; Pfx = [byte[]]@(1,2,3); Password = ConvertTo-M365DscSecureString 'synthetic-pfx'; NotBefore = $certificate.NotBefore; NotAfter = $certificate.NotAfter }
         }
+        Mock Test-M365DscCertificateAuthentication {}
+        Mock Remove-M365DscPendingCertificate {}
         Mock Save-M365DscKdbxEnvironmentConfiguration {}
         Mock Disconnect-M365Dsc {}
     }
@@ -434,6 +438,8 @@ Describe 'Worker VM provisioning backend isolation' {
         function Get-M365DscAgentIdentityName { param($ProjectName, $EnvironmentName) 'synthetic-identity' }
         function Get-M365DscAgentResourceGroupName { param($ProjectName, $EnvironmentName) 'synthetic-rg' }
         function Get-M365DscAgentVm { param($ProjectName, $EnvironmentName) }
+        function Assert-M365DscHostEncryptionSupport { param($VmSize, $Location) }
+        function Set-M365DscWorkerSecurity { [CmdletBinding()]param($VmResourceId) }
         function Get-M365DscSecretBackend { param($Datum) $Datum.Global.ProjectSettings.SecretStorage }
         function Get-AzVM { [CmdletBinding()]param($ResourceGroupName, $Name, [switch]$Status) }
         function Start-AzVM { [CmdletBinding()]param($ResourceGroupName, $Name) }
@@ -484,7 +490,7 @@ Describe 'Worker VM provisioning backend isolation' {
         $environments = @('Dev', 'Test')
         $checked = [Collections.Generic.List[string]]::new()
         Mock Initialize-M365DscResourceProvider {
-            $ProviderNamespace | Should -Be @('Microsoft.Compute', 'Microsoft.Network', 'Microsoft.ManagedIdentity')
+            $ProviderNamespace | Should -Be @('Microsoft.Compute', 'Microsoft.Network', 'Microsoft.ManagedIdentity', 'Microsoft.Insights', 'Microsoft.OperationalInsights', 'Microsoft.PolicyInsights', 'Microsoft.GuestConfiguration')
             $checked.Add($SubscriptionId)
         }
         Mock Get-M365DscAgentVm {

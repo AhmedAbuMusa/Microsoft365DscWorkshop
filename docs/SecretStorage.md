@@ -14,7 +14,10 @@ Run the Azure bootstrap from a fresh elevated PowerShell 7.6.10+ session:
 KDBX is the only automated operator secret store. Bootstrap does not ask for a
 backend; it initializes or unlocks the portable password-encrypted database and
 persists `SecretStorage: Kdbx` for standalone operations. Unsupported backend
-settings stop standalone scripts explicitly. Workers receive native Azure DevOps
+settings stop standalone scripts explicitly. KDBX is transparent to the selected
+workload: public configuration and available KDBX identifiers always fill existing
+workload YAML fields. `CustomizeWorkload: false` leaves workload code and its native
+credential mechanism unchanged. With customization enabled, workers receive native Azure DevOps
 secret variables and Secure Files, never the KDBX operator database or its passphrase.
 All public configuration belongs in YAML, not the KDBX operator database.
 
@@ -51,15 +54,23 @@ before offering a clone refresh; pipeline YAML is not parsed as PowerShell.
 
 The KDBX operator database belongs to provisioning in the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper),
 not [Microsoft365Dsc](Glossary.md#microsoft365dsc).
+Public settings from operator YAML and available non-secret KDBX metadata always
+populate matching workload `ProjectSettings.yml` and `Azure.yml` fields, preserving
+their schemas and formatting. The default `CustomizeWorkload: false` prevents
+other changes: no credential assets, runtime fixes, workflow rewrites, or KDBX worker
+integration are introduced. Live secrets never enter either checkout. Configure the native
+credential mechanism already required by the unchanged workload separately.
+Set `CustomizeWorkload: true` in operator settings to explicitly enable the
+adaptation and protected worker-delivery behavior in the following paragraphs.
 The Azure DevOps workload repository supplies the normal `pipelines/build.yml`, `export.yml`,
 `push.yml`, `reapply.yml`, `test.yml`, and `deltaReport.yml` entry points, their
 templates, DSC content, build driver, and dependency manifest. There is no
 separate `pipelines/Kdbx` workflow family.
-If the workload branch lacks the normal `deltaReport.yml`, bootstrap publishes
+When customization is enabled and the workload branch lacks the normal `deltaReport.yml`, bootstrap publishes
 the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper)-owned default during setup. An existing tracked delta workflow
 is retained rather than replaced.
 
-During project setup, `lab/Azure/PipelineCredentials.ps1` wires a small allowlist
+During opted-in project setup, `lab/Azure/PipelineCredentials.ps1` wires a small allowlist
 of shared credential assets and build hooks into the selected Azure DevOps branch.
 `lab/Azure/PipelineConfiguration.ps1` adapts the existing workflows without
 replacing their jobs, artifact operations, or deployment environments. Environment
@@ -73,11 +84,16 @@ Development edits are made only in the [Orchestrator/Bootstrapper](Glossary.md#o
 checkout is not manually prepared or committed during development; bootstrap
 performs the hosted-branch configuration when the operator runs it.
 
-After tenant registration, development public YAML is synchronized and committed
-to the hosted pipeline branch. Plaintext credential fields are rejected before
-copying. Tenant manifests contain only `AzTenantName`, `HasSharePointOnline`,
-`HasExchangeOnline`, and `Identities` entries containing only `Name`.
-Discovered identifiers are delivered separately through authorized pipeline variables.
+On import and again after tenant registration, matching public values are filled into the hosted
+workload branch's existing YAML templates without changing their schema or formatting.
+The optional GitHub source checkout receives the same value-only updates without
+automatic commits or pushes. Operator tenant manifests contain only `AzTenantName`,
+`HasSharePointOnline`, `HasExchangeOnline`, and identity `Name` values. Existing
+workload fields for tenant/subscription IDs, application IDs, and certificate
+thumbprints may be populated from KDBX metadata. Actual secrets remain in protected
+pipeline delivery when customization is enabled; otherwise the workload's native
+credential mechanism remains responsible for runtime secrets. Workload PAT, password, and application-secret placeholders
+are preserved, and existing plaintext credentials are rejected before writing.
 
 The database, encrypted backups, lock files, passphrases, store/initializer,
 and provisioning scripts are not part of that allowlist. Workers still receive
@@ -264,6 +280,48 @@ No runtime KDBX bundle is needed: jobs do not need the operator password.
 Azure DevOps job tokens remain preferable for supported pipeline operations;
 tenant DSC/export still uses supported certificate authentication.
 
+## Local terminal disclosure
+
+The interactive menu also offers **show-secrets / Reveal KDBX secrets locally**
+under **Provisioning and validation**, immediately after **Initialize / unlock
+KDBX**. It launches the viewer in an isolated terminal process, not as an
+automatic bootstrap phase. Confirm **RUN** in the menu, then unlock, select
+records, and confirm **REVEAL** in the viewer. Do not use this operation while
+terminal recording or transcription is active.
+
+To view existing credentials locally, run this command directly in your own
+PowerShell terminal from the repository root, **not** through chat tools, CI, or
+the logged [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper) flow:
+
+```powershell
+& '.\lab\Secrets\Kdbx\Show Operator Secrets.ps1'
+# Enter the database passphrase, select a record or all,
+# then type REVEAL to display plaintext. Enter at confirmation cancels.
+
+# To select only the stored PAT and worker-password record:
+& '.\lab\Secrets\Kdbx\Show Operator Secrets.ps1' -Name ProjectSettings
+```
+
+The command uses the configured database path; `-Path` selects another database.
+Invalid interactive choices and incorrect passphrases use Retry/Cancel.
+The viewer only unlocks existing databases; it never offers to create a new one.
+Viewing uses raw record retrieval, without
+migrating legacy records or saving credentials. A session opened by the command
+is closed afterwards; an already-unlocked session is preserved.
+Certificate records display their passwords, not PFX attachments. Environment
+records display their stored JSON unchanged. The selection list and output headings
+identify each record type. `Application/<environment>/<identity>` records contain
+**application IDs, not ApplicationSecret values**; selecting one explicitly warns
+that no client secret is stored there. KDBX application registration uses
+certificate authentication and does not create client secrets. A certificate's
+PFX password is not an application client secret. Application secrets appear only if
+they already exist in a selected record; missing secrets are not generated.
+
+**Displayed values are plaintext and may remain in terminal scrollback.**
+Disable transcripts/recordings and do not redirect or capture the output.
+Never paste it into chat or Git. The command does not create plaintext files,
+modify workload YAML, publish secrets, or copy values to the clipboard.
+
 ## Recovery and limits
 
 Close the store before copying the encrypted database and backup. Transfer its
@@ -277,9 +335,55 @@ the encrypted credentials; the database is no longer a configuration snapshot.
 Keep the same database to resume a deployment. Do not create another database
 while intending to recover existing application bindings.
 Change the database password with a compatible KDBX editor while it is closed,
-then verify it opens. Automatic KDBX certificate rotation is not provided:
-plan credential replacement and validation explicitly; old recovery records
-are not overwritten by `-RotateCredentials`.
+then verify it opens.
+
+### Planned application certificate replacement
+
+New authentication certificates have a 365-day validity period. Registration
+rejects an existing certificate whose total validity exceeds 380 days and warns
+when expiry is within 30 days. This checks total validity, not merely remaining
+time. It does not automatically rotate credentials during bootstrap.
+
+For an explicitly planned replacement, run from an elevated operator terminal:
+
+```powershell
+& '.\lab\Azure\10 Setup App Registrations.ps1' -EnvironmentName Dev -RotateCredentials
+```
+
+This replaces the configured environment's three application-role certificates,
+not arbitrary subscription credentials. Match the S360 application and credential
+IDs to the affected deployment before selecting environments. The helper adds
+the new public certificate without removing existing Entra key credentials.
+It preserves the old encrypted PFX/password in
+`CertificateHistory/<environment>/<identity>/<thumbprint>`, stages the replacement
+in `PendingCertificate/<environment>/<identity>`, and requests an application-only
+Microsoft Graph token with the candidate before promoting it to the active
+`Certificate/...` record. The token is not displayed or persisted.
+The pending record is removed only after active-record persistence succeeds.
+On validation failure the active record remains unchanged and the staged record
+is retained for retry. Entra propagation delays may require retrying the command.
+
+**Replacement is not retirement or S360 closure.** After promotion:
+
+1. Re-run Azure DevOps configuration/public identifier synchronization and agent
+   setup to deliver the new certificate and thumbprint to dependents.
+2. With `CustomizeWorkload: true`, republish protected pipeline credentials and
+   required Secure Files using the existing pipeline publisher; use
+   `-IncludeLcmCertificate` when the workload requires it. With customization
+   disabled, update the unchanged workload's native credential delivery yourself.
+   Do not inject a new delivery scheme or plaintext credentials into its Git files.
+3. Validate each dependent workload's authentication using the replacement,
+   including setup, export and LCM operations. The Graph token test alone does
+   not prove all service permissions or pipeline delivery.
+4. Only then retire the exact superseded certificate/key ID in Entra through the
+   approved deployment/change process. Keep encrypted history for recovery.
+   No script automatically removes old Entra credentials or unrelated client secrets.
+
+The supplied rotation control covers both certificates and client secrets with
+validity greater than 380 days when their identity has Azure resource access.
+This replacement flow covers this lab's certificate-backed identities only;
+other flagged applications, service-principal credentials and client secrets
+need separate ownership and dependent-application validation.
 
 Encryption protects stored data, not an unlocked or compromised process.
 Avoid transcripts, environment dumps and unredacted exports. MOFs, RSOP and

@@ -16,7 +16,13 @@ BeforeAll {
         . ([scriptblock]::Create($function.Extent.Text))
     }
     $projectContent = Get-Content -LiteralPath "$PSScriptRoot\..\..\lab\Azure\20 Configure AzDo Project.ps1" -Raw
-    $start = $projectContent.IndexOf("Write-Host 'Configuring shared pipelines and credential initialization.'")
+    $projectAst = [Management.Automation.Language.Parser]::ParseInput($projectContent, [ref]$tokens, [ref]$parseErrors)
+    $resolver = $projectAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Resolve-AzureDevOpsPipelineRepository'
+    }, $true)
+    . ([scriptblock]::Create($resolver.Extent.Text))
+    $start = $projectContent.IndexOf("Write-Host 'Populating workload configuration without changing its template schema.'")
     $end = $projectContent.IndexOf('#                  Creating pipelines', $start)
     $configureWorkload = [scriptblock]::Create($projectContent.Substring($start, $end - $start))
 
@@ -77,11 +83,13 @@ stages:
 
 Describe 'Workload integration contract and legacy layout' {
     BeforeEach {
+        $customizeWorkload = $true
         $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $source = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $root, "$source\source\Global" -Force | Out-Null
         @{
             ProjectName = 'Workshop'
+            CustomizeWorkload = $true
             PersonalAccessToken = '<StoredInKdbx>'
             BuildAgents = @{ Password = '<StoredInKdbx>' }
         } | ConvertTo-Yaml | Set-Content -LiteralPath "$source\source\Global\ProjectSettings.yml"
@@ -91,6 +99,80 @@ Describe 'Workload integration contract and legacy layout' {
             HasExchangeOnline = $false
             Identities = @(@{ Name = 'M365DscExportApplication' })
         } } } | ConvertTo-Yaml | Set-Content -LiteralPath "$source\source\Global\Azure.yml"
+    }
+
+    It 'Always fills public configuration and KDBX identifiers while skipping other adapters: <RelativeRoot>' -ForEach @(
+        @{ RelativeRoot = '.' }, @{ RelativeRoot = 'workloads' }
+    ) {
+        $settings = Get-Content "$source\source\Global\ProjectSettings.yml" -Raw | ConvertFrom-Yaml
+        $settings.Remove('CustomizeWorkload')
+        $settings | ConvertTo-Yaml | Set-Content "$source\source\Global\ProjectSettings.yml"
+        $customizeWorkload = Test-M365DscWorkloadCustomization -SourceRoot $source
+        $customizeWorkload | Should -BeFalse
+        if ($RelativeRoot -ne '.') { Set-TestWorkloadContract -Root $root -WorkloadRoot $RelativeRoot }
+        $contract = Get-M365DscWorkloadContract -RepositoryRoot $root
+        New-Item -ItemType Directory -Path "$($contract.Root)\source\Global", "$($contract.Root)\pipelines" -Force | Out-Null
+        $projectText = "# Upstream format`nProjectName: '<ProjectName>'`nPersonalAccessToken: <PAT>`nBuildAgents: { Password: <Password> }`n"
+        $azureText = "# Upstream tenant schema`nEnvironments:`n  Dev:`n    AzTenantName: '<TenantName>'`n    AzTenantId: <TenantId>`n    Identities:`n    - Name: M365DscExportApplication`n      ApplicationId: <ApplicationId>`n      CertificateThumbprint: <Thumbprint>`n      ApplicationSecret: <ApplicationSecret>`n"
+        [IO.File]::WriteAllText("$($contract.Root)\source\Global\ProjectSettings.yml", $projectText)
+        [IO.File]::WriteAllText("$($contract.Root)\source\Global\Azure.yml", $azureText)
+        'trigger: none' | Set-Content "$($contract.Root)\pipelines\build.yml"
+        Invoke-TestWorkloadGit -Arguments @('init', '--initial-branch=main', $root) | Out-Null
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'add', '--all')
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+            'commit', '-m', 'Unchanged upstream', '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
+        $commit = Invoke-TestWorkloadGit -Arguments @('-C', $root, 'rev-parse', 'HEAD')
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'update-ref', 'refs/bootstrap/github-selected', $commit)
+        $origin = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).git"
+        Invoke-TestWorkloadGit -Arguments @('init', '--bare', '--initial-branch=main', $origin) | Out-Null
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'config', 'user.name', 'Fixture')
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'config', 'user.email', 'fixture@example.invalid')
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'remote', 'add', 'origin', $origin)
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'push', 'origin', 'main') | Out-Null
+        Mock Sync-M365DscPipelineCredentialAssets { throw 'Runtime assets must not be injected.' }
+        Mock Set-M365DscPipelineConfiguration { throw 'Workflows must not be rewritten.' }
+        Mock Get-M365DscPipelineEnvironmentMetadata {
+            @{
+                AzTenantId = '11111111-2222-3333-4444-555555555555'
+                Identities = @(@{
+                    Name = 'M365DscExportApplication'
+                    ApplicationId = '22222222-3333-4444-5555-666666666666'
+                    CertificateThumbprint = ('B' * 40)
+                })
+            }
+        }
+        $PipelineRepositoryPath = $root
+        $sourceRepositoryRoot = $source
+        $PipelineBranch = 'main'
+        $datum = @{ Global = @{ ProjectSettings = @{} } }
+
+        Get-PipelineRepositoryIssues -RepositoryPath $root -Backend Kdbx -SourceRoot $source | Should -BeNullOrEmpty
+        Sync-PipelineRepositoryConfiguration -SourceRoot $source -TargetRoot $root
+        & $configureWorkload
+
+        $updatedCommit = Invoke-TestWorkloadGit -Arguments @('-C', $root, 'rev-parse', 'HEAD')
+        $updatedCommit | Should -Not -Be $commit
+        Invoke-TestWorkloadGit -Arguments @("--git-dir=$origin", 'rev-parse', 'main') | Should -Be $updatedCommit
+        @(Invoke-TestWorkloadGit -Arguments @('-C', $root, 'diff', '--name-only', $commit, 'HEAD')) |
+            Should -Be @("$($contract.Prefix)source/Global/Azure.yml", "$($contract.Prefix)source/Global/ProjectSettings.yml")
+        Invoke-TestWorkloadGit -Arguments @('-C', $root, 'status', '--porcelain') | Should -BeNullOrEmpty
+        [IO.File]::ReadAllText("$($contract.Root)\source\Global\ProjectSettings.yml") |
+            Should -BeExactly $projectText.Replace('<ProjectName>', 'Workshop')
+        $expectedAzure = $azureText.Replace('<TenantName>', 'synthetic.onmicrosoft.com').
+            Replace('<TenantId>', '11111111-2222-3333-4444-555555555555').
+            Replace('<ApplicationId>', '22222222-3333-4444-5555-666666666666').
+            Replace('<Thumbprint>', ('B' * 40))
+        [IO.File]::ReadAllText("$($contract.Root)\source\Global\Azure.yml") | Should -BeExactly $expectedAzure
+        Test-Path "$($contract.Root)\pipelines\scripts" | Should -BeFalse
+        Should -Invoke Sync-M365DscPipelineCredentialAssets -Times 0
+        Should -Invoke Set-M365DscPipelineConfiguration -Times 0
+        Should -Invoke Get-M365DscPipelineEnvironmentMetadata -Times 2 -Exactly
+        Assert-M365DscWorkloadCodeUnmodified -RepositoryRoot $root
+    }
+
+    It 'Rejects a quoted customization flag instead of treating a nonempty string as consent' {
+        "CustomizeWorkload: 'false'" | Set-Content "$source\source\Global\ProjectSettings.yml"
+        { Test-M365DscWorkloadCustomization -SourceRoot $source } | Should -Throw '*must be a Boolean*'
     }
 
     It 'Preserves flat legacy repositories without requiring a manifest or changing their files' {
@@ -184,6 +266,7 @@ Describe 'Workload integration contract and legacy layout' {
         @{
             ProjectName = 'Workshop'
             OrganizationName = 'OperatorOrganization'
+            CustomizeWorkload = $true
             LocalPath = 'C:\operator-only'
             SecretStorePath = '.local\Secrets\operator.kdbx'
             PersonalAccessToken = '<StoredInKdbx>'
@@ -205,7 +288,7 @@ Describe 'Workload integration contract and legacy layout' {
     }
 
     It 'Rejects plaintext credentials during bootstrap synchronization of a legacy workload' {
-        @{ ProjectName = 'Workshop'; PersonalAccessToken = 'synthetic-plaintext' } |
+        @{ ProjectName = 'Workshop'; CustomizeWorkload = $true; PersonalAccessToken = 'synthetic-plaintext' } |
             ConvertTo-Yaml | Set-Content -LiteralPath "$source\source\Global\ProjectSettings.yml"
         @{ Environments = @{ Dev = @{
             AzTenantName = 'synthetic.onmicrosoft.com'; HasSharePointOnline = $false; HasExchangeOnline = $false
@@ -218,7 +301,9 @@ Describe 'Workload integration contract and legacy layout' {
         Test-Path "$root\source" | Should -BeFalse
     }
 
-    It 'Commits only contract configuration and entry points in a nested workload checkout' {
+    It 'Commits only contract configuration and entry points, refreshing GitHub metadata locally when configured: <WithGitHubCheckout>' -ForEach @(
+        @{ WithGitHubCheckout = $false }, @{ WithGitHubCheckout = $true }
+    ) {
         Set-TestWorkloadContract -Root $root -WorkloadRoot workloads
         Initialize-TestWorkload -Root "$root\workloads"
         $origin = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).git"
@@ -237,6 +322,42 @@ Describe 'Workload integration contract and legacy layout' {
         $sourceRepositoryRoot = $source
         $secretBackend = 'Kdbx'
         $datum = @{ Global = @{ ProjectSettings = @{ AgentPoolName = 'ContractPool' } } }
+        if ($WithGitHubCheckout)
+        {
+            $githubRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path "$githubRoot\source\Global" -Force | Out-Null
+            "ProjectName: '<ProjectName>'`n" | Set-Content "$githubRoot\source\Global\ProjectSettings.yml"
+            @'
+Environments:
+  Dev:
+    AzTenantName: <TenantFQDN>
+    AzTenantId: <TenantId>
+    AzSubscriptionId: <SubscriptionId>
+    Identities:
+    - Name: M365DscExportApplication
+      ApplicationId: <ApplicationId>
+      CertificateThumbprint: <Thumbprint>
+'@ | Set-Content "$githubRoot\source\Global\Azure.yml"
+            Invoke-TestWorkloadGit -Arguments @('init', '--initial-branch=main', $githubRoot) | Out-Null
+            Invoke-TestWorkloadGit -Arguments @('-C', $githubRoot, 'add', '--all') | Out-Null
+            Invoke-TestWorkloadGit -Arguments @('-C', $githubRoot, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                'commit', '-m', 'GitHub template', '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
+            $githubHead = Invoke-TestWorkloadGit -Arguments @('-C', $githubRoot, 'rev-parse', 'HEAD')
+            $datum.Global.ProjectSettings.GithubLocalPath = $githubRoot
+            $datum.Global.ProjectSettings.GitHubRepositoryUrl = 'https://github.com/synthetic/workload.git'
+            Mock Resolve-AzureDevOpsPipelineRepository { $githubRoot }
+            Mock Get-M365DscPipelineEnvironmentMetadata {
+                @{
+                    AzTenantId = '11111111-2222-3333-4444-555555555555'
+                    AzSubscriptionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+                    Identities = @(@{
+                        Name = 'M365DscExportApplication'
+                        ApplicationId = '33333333-4444-5555-6666-777777777777'
+                        CertificateThumbprint = ('B' * 40)
+                    })
+                }
+            }
+        }
 
         & $configureWorkload
 
@@ -247,6 +368,15 @@ Describe 'Workload integration contract and legacy layout' {
         $yaml = Get-Content -LiteralPath "$root\workloads\pipelines\build.yml" -Raw | ConvertFrom-Yaml
         ($yaml.parameters | Where-Object name -EQ poolName).default | Should -Be ContractPool
         Test-Path "$root\source" | Should -BeFalse
+        if ($WithGitHubCheckout)
+        {
+            $githubAzure = Get-Content "$githubRoot\source\Global\Azure.yml" -Raw | ConvertFrom-Yaml
+            $githubAzure.Environments.Dev.AzTenantId | Should -Be '11111111-2222-3333-4444-555555555555'
+            $githubAzure.Environments.Dev.Identities[0].ApplicationId | Should -Be '33333333-4444-5555-6666-777777777777'
+            Invoke-TestWorkloadGit -Arguments @('-C', $githubRoot, 'rev-parse', 'HEAD') | Should -Be $githubHead
+            @(Invoke-TestWorkloadGit -Arguments @('-C', $githubRoot, 'diff', '--cached', '--name-only')).Count | Should -Be 0
+            Should -Invoke Resolve-AzureDevOpsPipelineRepository -Times 1 -Exactly
+        }
     }
 
     It 'Loads the provisioning publisher without any workload scripts or sibling workload checkout' {

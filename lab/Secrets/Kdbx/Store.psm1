@@ -140,8 +140,10 @@ function Open-M365DscSecretStore
     param(
         [string]$Path = $(Resolve-M365DscKdbxPath),
         [securestring]$Password,
-        [switch]$Create
+        [switch]$Create,
+        [switch]$ExistingOnly
     )
+    if ($ExistingOnly -and $Create) { throw 'ExistingOnly cannot be used to create a KDBX database.' }
     $path = Assert-KdbxPath $Path
     $exists = Test-Path -LiteralPath $path
     if ($Create -and $exists) { throw 'The KDBX operator database already exists; refusing to overwrite it.' }
@@ -155,7 +157,7 @@ function Open-M365DscSecretStore
     $ownsPassword = -not $Password
     while ($true)
     {
-        if ($ownsPassword -and -not $Create)
+        if ($ownsPassword -and -not $Create -and -not $ExistingOnly)
         {
             $prompt = @(
                 'KDBX database:'
@@ -275,7 +277,7 @@ function Open-M365DscSecretStore
             }
             if ($ownsPassword -and -not $Create -and $exception)
             {
-                Confirm-M365DscInputRetry -Message 'The KDBX passphrase was not accepted. Retry to unlock or create a different database.'
+                Confirm-M365DscInputRetry -Message $(if ($ExistingOnly) { 'The KDBX passphrase was not accepted. Retry to unlock this database.' } else { 'The KDBX passphrase was not accepted. Retry to unlock or create a different database.' })
                 continue
             }
             if ($ownsPassword)
@@ -332,6 +334,19 @@ function Save-KdbxStore
     }
 }
 
+function Get-M365DscSecretName
+{
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    if (-not $global:M365DscKdbxStore) { Open-M365DscSecretStore }
+    $global:M365DscKdbxStore.Database.RootGroup.Entries |
+        ForEach-Object { $_.Strings.ReadSafe('Title') } |
+        Where-Object { $_ -and $_ -notlike '__*' } |
+        Sort-Object -CaseSensitive
+}
+
 function Test-M365DscSecret
 {
     param([Parameter(Mandatory)][string]$Name)
@@ -372,6 +387,22 @@ function Set-M365DscSecretJson
     $secureValue = ConvertTo-M365DscKdbxSecureString (ConvertTo-Json $Value -Depth 20 -Compress)
     try { Set-M365DscSecret -Name $Name -Value $secureValue }
     finally { $secureValue.Dispose() }
+}
+
+function Remove-M365DscPendingCertificate
+{
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$EnvironmentName, [Parameter(Mandatory)][string]$IdentityName)
+    $entry = Get-KdbxEntry "PendingCertificate/$EnvironmentName/$IdentityName"
+    if (-not $entry) { throw 'The pending certificate record is missing; active credentials were not removed.' }
+    $entries = $global:M365DscKdbxStore.Database.RootGroup.Entries
+    $null = $entries.Remove($entry)
+    try { Save-KdbxStore }
+    catch
+    {
+        $entries.Add($entry)
+        throw
+    }
 }
 
 function Get-KdbxJson
@@ -627,8 +658,13 @@ function Update-M365DscDatumFromKdbx
 
 function Get-M365DscStoredCertificate
 {
-    param([Parameter(Mandatory)][string]$EnvironmentName, [Parameter(Mandatory)][string]$IdentityName)
-    $name = "Certificate/$EnvironmentName/$IdentityName"
+    param(
+        [Parameter(Mandatory)][string]$EnvironmentName,
+        [Parameter(Mandatory)][string]$IdentityName,
+        [ValidateSet('Certificate','PendingCertificate')][string]$RecordPrefix = 'Certificate',
+        [switch]$AllowExpired
+    )
+    $name = "$RecordPrefix/$EnvironmentName/$IdentityName"
     $entry = Get-KdbxEntry $name
     if (-not $entry -or -not $entry.Binaries.Get('certificate.pfx')) { throw "Missing certificate attachment for '$name'." }
     $password = Get-M365DscSecret $name
@@ -638,11 +674,11 @@ function Get-M365DscStoredCertificate
     {
         $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
             $pfx, $password, [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
-        if (-not $certificate.HasPrivateKey -or $certificate.NotAfter -le [DateTime]::Now -or $certificate.NotBefore -gt [DateTime]::Now)
+        if (-not $certificate.HasPrivateKey -or (-not $AllowExpired -and $certificate.NotAfter -le [DateTime]::Now) -or $certificate.NotBefore -gt [DateTime]::Now)
         {
             throw "The certificate for '$name' is expired, not yet valid or has no private key."
         }
-        return @{ Pfx = $pfx; Password = $password; Thumbprint = $certificate.Thumbprint }
+        return @{ Pfx = $pfx; Password = $password; Thumbprint = $certificate.Thumbprint; NotBefore = $certificate.NotBefore; NotAfter = $certificate.NotAfter }
     }
     catch
     {
@@ -653,4 +689,4 @@ function Get-M365DscStoredCertificate
     finally { if ($certificate) { $certificate.Dispose() } }
 }
 
-Export-ModuleMember -Function Resolve-M365DscKdbxPath,Open-M365DscSecretStore,Close-M365DscSecretStore,Get-M365DscSecret,Set-M365DscSecret,Test-M365DscSecret,Set-M365DscSecretJson,Get-M365DscDeploymentId,Get-M365DscKdbxProjectCredentials,Get-M365DscKdbxProjectSettings,Save-M365DscKdbxEnvironmentConfiguration,Move-M365DscKdbxEnvironmentConfiguration,Update-M365DscDatumFromKdbx,Get-M365DscStoredCertificate
+Export-ModuleMember -Function Resolve-M365DscKdbxPath,Open-M365DscSecretStore,Close-M365DscSecretStore,Get-M365DscSecretName,Get-M365DscSecret,Set-M365DscSecret,Test-M365DscSecret,Set-M365DscSecretJson,Remove-M365DscPendingCertificate,Get-M365DscDeploymentId,Get-M365DscKdbxProjectCredentials,Get-M365DscKdbxProjectSettings,Save-M365DscKdbxEnvironmentConfiguration,Move-M365DscKdbxEnvironmentConfiguration,Update-M365DscDatumFromKdbx,Get-M365DscStoredCertificate

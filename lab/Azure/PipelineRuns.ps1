@@ -71,6 +71,98 @@ function Get-M365DscPipelineRunProgress
     [pscustomobject]@{ Summary = $summary; Error = $null }
 }
 
+function Write-M365DscPipelineRunProgress
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Run,
+        [string[]]$EnvironmentNames
+    )
+
+    $name = $Run.Name -replace '^M365DSC ', ''
+    $workflow = switch ($name)
+    {
+        build { @{ Color = 'Blue'; Impact = 'NO TENANT APPLY; may overwrite build output'; ImpactColor = 'Yellow' } }
+        export { @{ Color = 'Cyan'; Impact = 'TENANT READ-ONLY; may overwrite export output'; ImpactColor = 'Yellow' } }
+        deltaReport { @{ Color = 'Magenta'; Impact = 'OFFLINE COMPARISON; may overwrite reports'; ImpactColor = 'Yellow' } }
+        push { @{ Color = 'DarkCyan'; Impact = 'TENANT WRITE; may overwrite configured values'; ImpactColor = 'Red' } }
+        reapply { @{ Color = 'DarkMagenta'; Impact = 'TENANT WRITE; reapplies existing desired values'; ImpactColor = 'Red' } }
+        test { @{ Color = 'White'; Impact = 'TENANT READ-ONLY; checks existing desired state'; ImpactColor = 'DarkGray' } }
+        default { @{ Color = 'White'; Impact = 'UNKNOWN IMPACT; review workflow before running'; ImpactColor = 'Yellow' } }
+    }
+    $status = switch ($Run.State)
+    {
+        completed {
+            switch ($Run.Result)
+            {
+                succeeded { @{ Text = 'succeeded'; Color = 'Green' } }
+                failed { @{ Text = 'failed'; Color = 'Red' } }
+                canceled { @{ Text = 'canceled'; Color = 'DarkGray' } }
+                default { @{ Text = "completed (unconfirmed result: $($Run.Result))"; Color = 'Yellow' } }
+            }
+        }
+        'not-queued' { @{ Text = 'pending'; Color = 'DarkYellow' } }
+        inProgress { @{ Text = 'running'; Color = 'Yellow' } }
+        notStarted { @{ Text = 'queued'; Color = 'DarkYellow' } }
+        skipped { @{ Text = 'skipped'; Color = 'DarkGray' } }
+        'queue-unconfirmed' { @{ Text = 'queue unconfirmed'; Color = 'Yellow' } }
+        'monitoring-unavailable' { @{ Text = "monitoring unavailable (last known: $($Run.LastKnownState))"; Color = 'Yellow' } }
+        'monitoring-timed-out' { @{ Text = "monitoring timed out (last known: $($Run.LastKnownState))"; Color = 'Yellow' } }
+        default { @{ Text = "unknown state ($($Run.State))"; Color = 'Yellow' } }
+    }
+    if ($Run.MonitorFailures -gt 0)
+    {
+        $status.Text += " (poll retry $($Run.MonitorFailures); status may be stale)"
+        $status.Color = 'Yellow'
+    }
+    Write-Host "  $name " -ForegroundColor $workflow.Color -NoNewline
+    Write-Host "[$($status.Text)]" -ForegroundColor $status.Color -NoNewline
+    if ($Run.RunId) { Write-Host " [run: $($Run.RunId)]" -ForegroundColor DarkGray -NoNewline }
+    Write-Host " [$($workflow.Impact)]" -ForegroundColor $workflow.ImpactColor
+    if ($Run.State -eq 'not-queued' -and $Run.DependsOn.Count)
+    {
+        Write-Host "    waiting for success: $(($Run.DependsOn -replace '^M365DSC ', '') -join ', ')" -ForegroundColor DarkYellow
+    }
+    if ($Run.State -in 'completed', 'queue-unconfirmed', 'skipped', 'monitoring-unavailable', 'monitoring-timed-out') { return }
+
+    $environments = @($EnvironmentNames | Sort-Object -Unique)
+    $environmentColors = @('Cyan', 'Magenta', 'Blue', 'DarkCyan', 'DarkMagenta', 'White')
+    foreach ($line in @($Run.Progress -split '\r?\n'))
+    {
+        $text = $line.Trim()
+        if (-not $text) { continue }
+        if ($text -like 'stages finished:*')
+        {
+            Write-Host "    $text" -ForegroundColor Cyan
+            continue
+        }
+        if ($text -like 'timeline unavailable*')
+        {
+            Write-Host "    $text" -ForegroundColor Yellow
+            continue
+        }
+        if ($text -like 'waiting for*')
+        {
+            Write-Host "    $text" -ForegroundColor DarkGray
+            continue
+        }
+        $stageName = ($text -split ' > ', 2)[0] -replace ' \[agent: .*\]$', ''
+        $matchedEnvironment = $null
+        $color = 'White'
+        for ($index = 0; $index -lt $environments.Count; $index++)
+        {
+            if ($stageName -match ('(?:^|\s)' + [regex]::Escape($environments[$index]) + '$') -and
+                ($null -eq $matchedEnvironment -or $environments[$index].Length -gt $matchedEnvironment.Length))
+            {
+                $matchedEnvironment = $environments[$index]
+                $color = $environmentColors[$index % $environmentColors.Count]
+            }
+        }
+        $label = if ($matchedEnvironment) { "[env: $matchedEnvironment]" } else { '[env: unspecified]' }
+        Write-Host "    $label $text" -ForegroundColor $color
+    }
+}
+
 function Get-M365DscPipelineRunDefinition
 {
     [CmdletBinding()]

@@ -464,6 +464,161 @@ Describe 'Public pipeline configuration synchronization' {
 
         Test-Path $target | Should -BeFalse
     }
+
+    It 'Updates existing template values and KDBX identifiers without changing formatting or adding properties: BOM=<HasBom>' -ForEach @(
+        @{ HasBom = $false }, @{ HasBom = $true }
+    ) {
+        $settings.ProjectName = "Current's project"
+        $settings.OrganizationName = 'CurrentOrganization'
+        $settings.NumbertOfBuildAgents = 3
+        $settings.GithubLocalPath = 'C:\synthetic\github'
+        $azure.Environments.Dev.HasSharePointOnline = $true
+        $azure.Environments.Dev.Identities = @(@{ Name = 'Setup' }, @{ Name = 'Export' })
+        $settings | ConvertTo-Yaml | Set-Content "$configurationDirectory\ProjectSettings.yml"
+        $azure | ConvertTo-Yaml | Set-Content "$configurationDirectory\Azure.yml"
+        New-Item -ItemType Directory -Path "$target\source\Global" -Force | Out-Null
+        $projectTemplate = @'
+# Original project template
+OrganizationName: "<OrganizationName>" # organization
+ProjectName: '<ProjectName>'
+PersonalAccessToken: <PersonalAccessToken>
+NumbertOfBuildAgents: 4
+BuildAgents:
+  Password: <Password>
+CustomProperty: keep-me
+'@ -replace "`r?`n", "`r`n"
+        $azureTemplate = @'
+# Original tenant template
+Environments:
+  Dev:
+    AzTenantName: '<TenantFQDN>' # tenant
+    AzTenantId: <TenantId>
+    AzSubscriptionId: <SubscriptionId>
+    HasExchangeOnline: false
+    HasSharePointOnline: false
+    Identities:
+    - Name: Export
+      ApplicationId: <ExportId>
+      CertificateThumbprint: '<Thumbprint>'
+    - Name: Setup
+      ApplicationId: <SetupId>
+      ApplicationSecret: <ApplicationSecret>
+'@ -replace "`r?`n", "`r`n"
+        $projectPath = "$target\source\Global\ProjectSettings.yml"
+        $azureTargetPath = "$target\source\Global\Azure.yml"
+        $encoding = [Text.UTF8Encoding]::new($HasBom)
+        [IO.File]::WriteAllText($projectPath, $projectTemplate, $encoding)
+        [IO.File]::WriteAllText($azureTargetPath, $azureTemplate, $encoding)
+        Mock Get-M365DscPipelineEnvironmentMetadata {
+            @{
+                AzTenantId = '11111111-2222-3333-4444-555555555555'
+                AzSubscriptionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+                Identities = @(
+                    @{ Name = 'Setup'; ApplicationId = '22222222-3333-4444-5555-666666666666'; ApplicationSecret = 'synthetic-private-value' }
+                    @{ Name = 'Export'; ApplicationId = '33333333-4444-5555-6666-777777777777'; CertificateThumbprint = ('B' * 40) }
+                )
+            }
+        }
+
+        Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target -IncludeMetadata
+
+        $expectedProject = $projectTemplate.Replace('<OrganizationName>', 'CurrentOrganization').
+            Replace('<ProjectName>', "Current''s project").Replace('NumbertOfBuildAgents: 4', 'NumbertOfBuildAgents: 3')
+        $expectedAzure = $azureTemplate.Replace('<TenantFQDN>', 'synthetic.onmicrosoft.com').
+            Replace('<TenantId>', '11111111-2222-3333-4444-555555555555').
+            Replace('<SubscriptionId>', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee').
+            Replace('HasSharePointOnline: false', 'HasSharePointOnline: true').
+            Replace('<ExportId>', '33333333-4444-5555-6666-777777777777').
+            Replace('<SetupId>', '22222222-3333-4444-5555-666666666666').
+            Replace('<Thumbprint>', ('B' * 40))
+        [IO.File]::ReadAllText($projectPath) | Should -BeExactly $expectedProject
+        [IO.File]::ReadAllText($azureTargetPath) | Should -BeExactly $expectedAzure
+        $bytes = [IO.File]::ReadAllBytes($projectPath)
+        ($bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191) | Should -Be $HasBom
+        $expectedAzure | Should -Not -Match 'synthetic-private-value'
+        Should -Invoke Get-M365DscPipelineEnvironmentMetadata -Times 1 -Exactly
+    }
+
+    It 'Rejects existing plaintext secrets in unmapped target sections before writing either YAML file' {
+        $settings.ProjectName = 'ChangedProject'
+        $settings | ConvertTo-Yaml | Set-Content "$configurationDirectory\ProjectSettings.yml"
+        $azure | ConvertTo-Yaml | Set-Content "$configurationDirectory\Azure.yml"
+        New-Item -ItemType Directory -Path "$target\source\Global" -Force | Out-Null
+        $projectText = "ProjectName: OriginalProject`n"
+        $targetAzureText = "Environments: {}`nCustomCredentials:`n  ClientSecret: synthetic-plaintext`n"
+        [IO.File]::WriteAllText("$target\source\Global\ProjectSettings.yml", $projectText)
+        [IO.File]::WriteAllText("$target\source\Global\Azure.yml", $targetAzureText)
+
+        { Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target } |
+            Should -Throw '*credential placeholder*'
+
+        [IO.File]::ReadAllText("$target\source\Global\ProjectSettings.yml") | Should -BeExactly $projectText
+        [IO.File]::ReadAllText("$target\source\Global\Azure.yml") | Should -BeExactly $targetAzureText
+    }
+
+    It 'Rejects live credentials before any configuration commit or push' {
+        $settings.PersonalAccessToken = 'synthetic-plaintext'
+        New-Item -ItemType Directory -Path "$target\source\Global" -Force | Out-Null
+        $settings | ConvertTo-Yaml | Set-Content "$target\source\Global\ProjectSettings.yml"
+        $azure | ConvertTo-Yaml | Set-Content "$target\source\Global\Azure.yml"
+        Mock git { throw 'Credential-bearing YAML must not reach Git mutation.' }
+
+        { Publish-M365DscPipelinePublicConfiguration -RepositoryRoot $target -Branch main } |
+            Should -Throw '*credential placeholder*'
+        Should -Invoke git -Times 0
+    }
+
+    It 'Handles previous bootstrap schema recovery: <PreviousCopy>' -ForEach @(
+        @{ PreviousCopy = 'Exact' }
+        @{ PreviousCopy = 'WithoutGithubLocalPath' }
+        @{ PreviousCopy = 'CustomProperty' }
+        @{ PreviousCopy = 'MissingProjectName' }
+        @{ PreviousCopy = 'InvalidBuildAgents' }
+    ) {
+        $settings.ProjectName = 'CurrentProject'
+        $settings.GithubLocalPath = 'C:\synthetic\github'
+        $settings | ConvertTo-Yaml | Set-Content "$configurationDirectory\ProjectSettings.yml"
+        $azure | ConvertTo-Yaml | Set-Content "$configurationDirectory\Azure.yml"
+        New-Item -ItemType Directory -Path "$target\source\Global" -Force | Out-Null
+        $projectText = "# Original template`nProjectName: '<ProjectName>'`nPersonalAccessToken: <PAT>`nOriginalOnly: preserved`n"
+        $tenantText = "# Original tenant`nEnvironments:`n  Dev:`n    AzTenantName: '<TenantFQDN>'`n    AzTenantId: <TenantId>`n"
+        [IO.File]::WriteAllText("$target\source\Global\ProjectSettings.yml", $projectText)
+        [IO.File]::WriteAllText("$target\source\Global\Azure.yml", $tenantText)
+        git init --quiet --initial-branch=main $target
+        git -C $target -c user.name=Fixture -c user.email=fixture@example.invalid add --all
+        git -C $target -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m 'Original template' `
+            -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not commit the original YAML fixture.' }
+        Copy-Item -LiteralPath "$configurationDirectory\ProjectSettings.yml", "$configurationDirectory\Azure.yml" `
+            -Destination "$target\source\Global" -Force
+        $previousSettings = Get-Content "$target\source\Global\ProjectSettings.yml" -Raw | ConvertFrom-Yaml
+        if ($PreviousCopy -ne 'Exact') { $previousSettings.Remove('GithubLocalPath') }
+        switch ($PreviousCopy)
+        {
+            CustomProperty { $previousSettings.CustomProperty = 'keep-custom-edit' }
+            MissingProjectName { $previousSettings.Remove('ProjectName') }
+            InvalidBuildAgents { $previousSettings.BuildAgents = 'not-a-mapping' }
+        }
+        $previousSettings | ConvertTo-Yaml | Set-Content "$target\source\Global\ProjectSettings.yml"
+
+        if ($PreviousCopy -in 'CustomProperty', 'MissingProjectName', 'InvalidBuildAgents')
+        {
+            $previousProjectText = [IO.File]::ReadAllText("$target\source\Global\ProjectSettings.yml")
+            $previousTenantText = [IO.File]::ReadAllText("$target\source\Global\Azure.yml")
+            { Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target } |
+                Should -Throw '*differs from the original schema*'
+            [IO.File]::ReadAllText("$target\source\Global\ProjectSettings.yml") | Should -BeExactly $previousProjectText
+            [IO.File]::ReadAllText("$target\source\Global\Azure.yml") | Should -BeExactly $previousTenantText
+            return
+        }
+
+        Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target
+
+        [IO.File]::ReadAllText("$target\source\Global\ProjectSettings.yml") |
+            Should -BeExactly $projectText.Replace('<ProjectName>', 'CurrentProject')
+        [IO.File]::ReadAllText("$target\source\Global\Azure.yml") |
+            Should -BeExactly $tenantText.Replace('<TenantFQDN>', 'synthetic.onmicrosoft.com')
+    }
 }
 
 Describe 'Pipeline preview HTTP transport' {

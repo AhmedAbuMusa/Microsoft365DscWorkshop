@@ -399,6 +399,89 @@ Describe 'GitHub to Azure DevOps synchronization' {
         $sourceCommit = Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'rev-parse', 'HEAD')
     }
 
+    It 'Keeps upstream code aligned while preserving configuration for value filling' {
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch main -ConfigurationOnly
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch main -ConfigurationOnly
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'rev-parse', 'HEAD') | Should -Be $sourceCommit
+        Invoke-RepositoryGit -Arguments @("--git-dir=$devopsPath", 'rev-parse', 'main') | Should -Be $sourceCommit
+        Get-Content "$checkoutPath\source\Global\Azure.yml" | Should -Be 'remote-azure'
+        Get-Content "$checkoutPath\README.md" | Should -Be 'version-two'
+        Assert-M365DscWorkloadCodeUnmodified -RepositoryRoot $checkoutPath
+    }
+
+    It 'Allows configuration-only commits while integrating later upstream code updates' {
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch main -ConfigurationOnly
+        'configured-project' | Set-Content "$checkoutPath\source\Global\ProjectSettings.yml"
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'add', 'source/Global/ProjectSettings.yml') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'commit', '-m', 'Public configuration',
+            '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
+        'version-three' | Set-Content "$seedPath\README.md"
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'commit', '-am', 'Upstream code update',
+            '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'main') | Out-Null
+
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch main -ConfigurationOnly
+
+        Get-Content "$checkoutPath\README.md" | Should -Be 'version-three'
+        Get-Content "$checkoutPath\source\Global\ProjectSettings.yml" | Should -Be 'configured-project'
+        Assert-M365DscWorkloadCodeUnmodified -RepositoryRoot $checkoutPath
+    }
+
+    It 'Refuses to publish <LocalChange> with customization disabled and preserves the existing work' -ForEach @(
+        @{ LocalChange = 'untracked files' }
+        @{ LocalChange = 'previous orchestrator commits' }
+    ) {
+        Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch main -ConfigurationOnly
+        $path = if ($LocalChange -eq 'configuration edits') {
+            "$checkoutPath\source\Global\ProjectSettings.yml"
+        } else { "$checkoutPath\operator-change.txt" }
+        'preserved local work' | Set-Content $path
+        if ($LocalChange -eq 'previous orchestrator commits')
+        {
+            Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'add', '--all') | Out-Null
+            Invoke-RepositoryGit -Arguments @('-C', $checkoutPath, 'commit', '-m', 'Previous operator change',
+                '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
+        }
+        { Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch main -ConfigurationOnly } |
+            Should -Throw '*Configuration-only publication permits*'
+        Get-Content $path | Should -Be 'preserved local work'
+        Invoke-RepositoryGit -Arguments @("--git-dir=$devopsPath", 'rev-parse', 'main') | Should -Be $sourceCommit
+    }
+
+    It 'Always fills GitHub checkout public values without publishing secrets or code changes' {
+        $operatorPath = Join-Path $syncRoot 'operator'
+        $githubCheckout = Join-Path $syncRoot 'github-checkout'
+        New-Item -ItemType Directory -Path "$operatorPath\source\Global" -Force | Out-Null
+        "ProjectName: OperatorOnly`nCustomizeWorkload: false" | Set-Content "$operatorPath\source\Global\ProjectSettings.yml"
+        $operatorAzure = @{ Environments = @{ Dev = @{
+            AzTenantName = 'operator.onmicrosoft.com'; HasSharePointOnline = $false; HasExchangeOnline = $false
+            Identities = @(@{ Name = 'M365DscExportApplication' })
+        } } } | ConvertTo-Yaml
+        $operatorAzure | Set-Content "$operatorPath\source\Global\Azure.yml"
+        'ProjectName: <ProjectName>' | Set-Content "$seedPath\source\Global\ProjectSettings.yml"
+        $template = $operatorAzure.Replace('operator.onmicrosoft.com', '<TenantName>') + "`n"
+        $template = $template.Replace('    AzTenantName:', '    AzTenantId: <TenantId>' + "`n    AzTenantName:")
+        $template | Set-Content "$seedPath\source\Global\Azure.yml"
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'add', '--all') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'commit', '-m', 'Original workload templates',
+            '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'main') | Out-Null
+        $sourceCommit = Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'rev-parse', 'HEAD')
+        Mock Get-M365DscPipelineEnvironmentMetadata {
+            @{ AzTenantId = '11111111-2222-3333-4444-555555555555' }
+        }
+        Sync-GitHubSourceCheckout -Path $githubCheckout -SourceRoot $operatorPath `
+            -PipelineRepositoryPath $checkoutPath -RepositoryUrl $githubPath -Branch main
+        Invoke-RepositoryGit -Arguments @('-C', $githubCheckout, 'rev-parse', 'HEAD') | Should -Be $sourceCommit
+        Get-Content "$githubCheckout\source\Global\ProjectSettings.yml" | Should -Be 'ProjectName: OperatorOnly'
+        $filled = Get-Content "$githubCheckout\source\Global\Azure.yml" -Raw | ConvertFrom-Yaml
+        $filled.Environments.Dev.AzTenantId | Should -Be '11111111-2222-3333-4444-555555555555'
+        $filled.Environments.Dev.AzTenantName | Should -Be 'operator.onmicrosoft.com'
+        @(Invoke-RepositoryGit -Arguments @('-C', $githubCheckout, 'diff', '--name-only')) |
+            Should -Be @('source/Global/Azure.yml','source/Global/ProjectSettings.yml')
+        Should -Invoke Get-M365DscPipelineEnvironmentMetadata -Times 1 -Exactly
+    }
+
     It 'Clones and refreshes the separate GitHub checkout with current public settings without publishing them: <WorkloadRoot>' -ForEach @(
         @{ WorkloadRoot = '.' }, @{ WorkloadRoot = 'workload' }
     ) {
@@ -406,6 +489,16 @@ Describe 'GitHub to Azure DevOps synchronization' {
         $githubCheckout = Join-Path $syncRoot 'github-checkout'
         $configurationPrefix = if ($WorkloadRoot -eq '.') { 'source/Global' } else { "$WorkloadRoot/source/Global" }
         $configurationDirectory = $configurationPrefix.Replace('/', '\')
+        'ProjectName: remote-project' | Set-Content "$seedPath\source\Global\ProjectSettings.yml"
+        @'
+Environments:
+  Dev:
+    AzTenantName: remote.onmicrosoft.com
+    HasSharePointOnline: false
+    HasExchangeOnline: false
+    Identities:
+    - Name: CurrentIdentity
+'@ | Set-Content "$seedPath\source\Global\Azure.yml"
         if ($WorkloadRoot -ne '.')
         {
             New-Item -ItemType Directory -Path (Join-Path $seedPath $configurationDirectory) -Force | Out-Null
@@ -413,15 +506,15 @@ Describe 'GitHub to Azure DevOps synchronization' {
                 ConvertTo-Json | Set-Content -LiteralPath "$seedPath\M365Dsc.Workload.json"
             Copy-Item -LiteralPath "$seedPath\source\Global\ProjectSettings.yml", "$seedPath\source\Global\Azure.yml" `
                 -Destination (Join-Path $seedPath $configurationDirectory)
-            Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'add', '--all') | Out-Null
-            Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'commit', '-m', 'Nested workload fixture',
-                '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
-            Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'main') | Out-Null
-            $sourceCommit = Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'rev-parse', 'HEAD')
         }
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'add', '--all') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'commit', '-m', 'Original workload templates',
+            '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
+        Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'main') | Out-Null
+        $sourceCommit = Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'rev-parse', 'HEAD')
         New-Item -ItemType Directory -Path "$operatorPath\source\Global", "$operatorPath\.local" -Force | Out-Null
         'synthetic-encrypted-store' | Set-Content -LiteralPath "$operatorPath\.local\operator.kdbx"
-        @{ ProjectName = 'CurrentProject'; GithubLocalPath = $githubCheckout; LocalPath = $checkoutPath } | ConvertTo-Yaml |
+        @{ ProjectName = 'CurrentProject'; CustomizeWorkload = $true; GithubLocalPath = $githubCheckout; LocalPath = $checkoutPath } | ConvertTo-Yaml |
             Set-Content -LiteralPath "$operatorPath\source\Global\ProjectSettings.yml"
         @{ Environments = @{ Dev = @{
             AzTenantName = 'current.onmicrosoft.com'
@@ -440,8 +533,7 @@ Describe 'GitHub to Azure DevOps synchronization' {
         Invoke-RepositoryGit -Arguments @('-C', $githubCheckout, 'rev-parse', 'HEAD') | Should -Be $sourceCommit
         $copiedSettings = Get-Content "$githubCheckout\$configurationDirectory\ProjectSettings.yml" -Raw | ConvertFrom-Yaml
         $copiedSettings.ProjectName | Should -Be 'CurrentProject'
-        if ($WorkloadRoot -ne '.') { @($copiedSettings.Keys) | Should -Be @('ProjectName') }
-        else { $copiedSettings.GithubLocalPath | Should -Be $githubCheckout }
+        @($copiedSettings.Keys) | Should -Be @('ProjectName')
         (Get-Content "$githubCheckout\$configurationDirectory\Azure.yml" -Raw | ConvertFrom-Yaml).Environments.Dev.AzTenantName | Should -Be 'current.onmicrosoft.com'
         @(Get-ChildItem $githubCheckout -Recurse -Filter '*.kdbx' -File).Count | Should -Be 0
         @(Invoke-RepositoryGit -Arguments @('-C', $githubCheckout, 'diff', '--cached', '--name-only')).Count | Should -Be 0
@@ -453,7 +545,7 @@ Describe 'GitHub to Azure DevOps synchronization' {
             '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>') | Out-Null
         Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'push', $githubPath, 'main') | Out-Null
         $latestCommit = Invoke-RepositoryGit -Arguments @('-C', $seedPath, 'rev-parse', 'HEAD')
-        @{ ProjectName = 'UpdatedProject' } | ConvertTo-Yaml |
+        @{ ProjectName = 'UpdatedProject'; CustomizeWorkload = $true } | ConvertTo-Yaml |
             Set-Content -LiteralPath "$operatorPath\source\Global\ProjectSettings.yml"
 
         Sync-GitHubSourceCheckout @arguments
@@ -1287,6 +1379,9 @@ Describe '[Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootst
         $developmentScripts = Join-Path $repositoryRoot 'lab\Azure'
         New-Item -ItemType Directory -Path $developmentScripts, $resolvedLocalPath -Force | Out-Null
         $SecretBackend = 'Kdbx'
+        $customizeWorkload = $true
+        New-Item -ItemType Directory -Path "$repositoryRoot\source\Global" -Force | Out-Null
+        'CustomizeWorkload: true' | Set-Content "$repositoryRoot\source\Global\ProjectSettings.yml"
         $script:ProjectName = 'Test'
         $selectedPipelineBranch = 'feature/pipelines'
         $script:targetEnvironmentNames = @('Dev')
@@ -1339,6 +1434,19 @@ param($ProjectName, $Tasks, $EnvironmentName, $BuildAgentPassword, $PipelineRepo
             $result[0].PipelineRepositoryPath | Should -Be $resolvedLocalPath
             $result[0].PipelineBranch | Should -Be $selectedPipelineBranch
         }
+    }
+
+    It 'Skips worker credential publishing and adapted previews when customization is disabled' {
+        $customizeWorkload = $false
+        $projectSetupScript = Join-Path $developmentScripts '20 Configure AzDo Project.ps1'
+        'param($PipelineRepositoryPath, $PipelineBranch)' | Set-Content $projectSetupScript
+        Mock Invoke-LabScriptWithGitAuthorization {}
+        Mock Invoke-LabScript { throw 'KDBX pipeline publishing and adapted previews must not run.' }
+
+        & $stageActions[11]
+
+        Should -Invoke Invoke-LabScriptWithGitAuthorization -Times 1 -Exactly
+        Should -Invoke Invoke-LabScript -Times 0
     }
 
     It 'Accepts pipeline inputs without provisioning scripts or matching dependency pins' -ForEach @(
@@ -1404,7 +1512,7 @@ param($ProjectName, $Tasks, $EnvironmentName, $BuildAgentPassword, $PipelineRepo
         Import-Module powershell-yaml -ErrorAction Stop
         $sourceConfiguration = Join-Path $repositoryRoot 'source\Global'
         New-Item -ItemType Directory -Path $sourceConfiguration -Force | Out-Null
-        $settings = @{ ProjectName = 'current-project'; RepositoryName = 'current-repository'; AgentPoolName = 'current-pool' }
+        $settings = @{ ProjectName = 'current-project'; CustomizeWorkload = $true; RepositoryName = 'current-repository'; AgentPoolName = 'current-pool' }
         $azure = @{ Environments = @{ Test = @{
             AzTenantName = 'synthetic.onmicrosoft.com'; HasSharePointOnline = $true; HasExchangeOnline = $false
             Identities = @(@{ Name = 'CurrentExportIdentity' })
@@ -1476,7 +1584,7 @@ Describe 'Workload checkout mutation isolation' {
             }, $true)
         . ([scriptblock]::Create($resolver.Extent.Text))
         $projectContent = Get-Content -LiteralPath $projectScriptPath -Raw
-        $start = $projectContent.IndexOf("Write-Host 'Configuring shared pipelines and credential initialization.'")
+        $start = $projectContent.IndexOf("Write-Host 'Populating workload configuration without changing its template schema.'")
         $end = $projectContent.IndexOf('#                  Creating pipelines', $start)
         $pipelineAdaptation = [scriptblock]::Create($projectContent.Substring($start, $end - $start))
         $kdbxSetup = $projectAst.Find({
@@ -1583,6 +1691,7 @@ stages:
         $PipelineBranch = 'main'
         $sourceRepositoryRoot = $sourceRoot
         $secretBackend = 'Kdbx'
+        $customizeWorkload = $true
         $datum = @{ Global = @{ ProjectSettings = @{ AgentPoolName = 'ConfiguredPool' } } }
 
         & $pipelineAdaptation

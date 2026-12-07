@@ -22,6 +22,9 @@
     -Restart archives the current checkpoint before starting over.
     Routine output is written to a private, timestamped log under
     %LOCALAPPDATA%\Microsoft365DscWorkshop\AzureLabBootstrap\Logs.
+    CustomizeWorkload defaults to false in operator ProjectSettings.yml. Workload
+    code and native credential delivery remain unchanged unless explicitly enabled.
+    Public YAML values and available KDBX identifiers are always populated.
 #>
 
 [CmdletBinding()]
@@ -65,13 +68,13 @@ function Get-BootstrapPhaseNarrative
         2 { @{ Intent = 'Read project settings, unlock the selected secret backend, and validate tenant configuration.'; Success = 'Project settings and tenant configuration are validated.' } }
         3 { @{ Intent = 'Reuse the unlocked KDBX operator database.'; Success = 'KDBX credentials are ready.' } }
         4 { @{ Intent = 'Select a GitHub pipeline branch and synchronize it into Azure DevOps and the local clone while preserving local configuration.'; Success = 'The selected GitHub branch is integrated; Azure DevOps and the local clone are synchronized.' } }
-        5 { @{ Intent = 'Verify pipeline inputs and [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper)-owned backend worker artifacts.'; Success = 'Pipeline inputs and backend worker artifacts are available.' } }
+        5 { @{ Intent = 'Verify upstream pipeline inputs and any explicitly enabled workload adaptations.'; Success = 'Required pipeline inputs are available.' } }
         6 { @{ Intent = 'Prepare machine-wide tooling and Git settings required by the Azure lab.'; Success = 'Machine preparation completed.' } }
-        7 { @{ Intent = 'Copy public configuration from the [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) into the workload checkout.'; Success = 'Workload checkout configuration is synchronized.' } }
+        7 { @{ Intent = 'Fill existing workload YAML values and available KDBX identifiers without changing template schemas.'; Success = 'Public workload configuration is synchronized.' } }
         8 { @{ Intent = 'Run [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper)-owned Azure build initialization to prepare provisioning configuration data.'; Success = '[Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) Azure build initialization completed.' } }
         9 { @{ Intent = 'Register tenant applications, grant required permissions, and persist their credentials.'; Success = 'Application registration and credential storage completed for the selected tenants.' } }
         10 { @{ Intent = 'Test tenant application authentication and confirm tenant/subscription context matches.'; Success = 'All selected tenant application connection tests passed.' } }
-        11 { @{ Intent = 'Configure Azure DevOps environments, agent pool, pipelines, and selected-backend secret delivery.'; Success = 'Azure DevOps configuration and required pipeline secret delivery completed.' } }
+        11 { @{ Intent = 'Configure Azure DevOps metadata; adapt workloads and publish pipeline credentials only when explicitly enabled.'; Success = 'Azure DevOps configuration matches the selected publication mode.' } }
         12 { @{ Intent = 'Create or reuse Azure worker VMs for each environment. Running VMs incur Azure charges.'; Success = 'Worker VM provisioning completed.' } }
         13 { @{ Intent = 'Install and configure Azure DevOps agents on the worker VMs.'; Success = 'Worker agent configuration completed.' } }
     }
@@ -1170,6 +1173,18 @@ function Get-PipelineRepositoryIssues
         [string]$SourceRoot = $repositoryRoot
     )
     $contract = Get-M365DscWorkloadContract -RepositoryRoot $RepositoryPath
+    if (-not (Test-M365DscWorkloadCustomization -SourceRoot $SourceRoot))
+    {
+        $pipelinePaths = @('build', 'deltaReport', 'export', 'push', 'reapply', 'test') |
+            ForEach-Object { Get-M365DscWorkloadPipelinePath -Contract $contract -Name $_ }
+        if (-not @($pipelinePaths | Where-Object {
+            Test-Path -LiteralPath (Join-Path $RepositoryPath $_.Replace('/', '\')) -PathType Leaf
+        }).Count)
+        {
+            "No supported upstream pipeline YAML was found in '$RepositoryPath'. Configuration-only publication never supplies missing workflow files."
+        }
+        return
+    }
     $delivery = 'AzureDevOps'
     if ($delivery -notin $contract.CredentialDelivery)
     {
@@ -1200,7 +1215,11 @@ function Sync-PipelineRepositoryConfiguration
         [Parameter(Mandatory)][string]$SourceRoot,
         [Parameter(Mandatory)][string]$TargetRoot
     )
-    Sync-M365DscPipelinePublicConfiguration -SourceRoot $SourceRoot -TargetRoot $TargetRoot
+    if (-not (Test-M365DscWorkloadCustomization -SourceRoot $SourceRoot))
+    {
+        Assert-M365DscWorkloadCodeUnmodified -RepositoryRoot $TargetRoot
+    }
+    Sync-M365DscPipelinePublicConfiguration -SourceRoot $SourceRoot -TargetRoot $TargetRoot -IncludeMetadata
 }
 
 if ($PSVersionTable.PSVersion -lt [version]'7.6.10')
@@ -1337,6 +1356,8 @@ try
             $sourceDatum = New-DatumStructure -DefinitionFile (Join-Path -Path $repositoryRoot -ChildPath 'source\Datum.yml')
             $sourceDatum = Get-M365DscProjectConfiguration -Datum $sourceDatum
             $sourceProjectSettings = $sourceDatum.Global.ProjectSettings
+            $customizeWorkload = Test-M365DscWorkloadCustomization -SourceRoot $repositoryRoot
+            Write-Host "Workload customization: $customizeWorkload (configuration values are always filled; false preserves upstream code and workflows)." -ForegroundColor Cyan
             $script:OrganizationName = [string](Get-RequiredConfigurationValue -Configuration $sourceProjectSettings -Name 'OrganizationName' -Path 'source/Global/ProjectSettings.yml: OrganizationName')
             $script:ProjectName = [string](Get-RequiredConfigurationValue -Configuration $sourceProjectSettings -Name 'ProjectName' -Path 'source/Global/ProjectSettings.yml: ProjectName')
             $script:RepositoryName = [string](Get-RequiredConfigurationValue -Configuration $sourceProjectSettings -Name 'RepositoryName' -Path 'source/Global/ProjectSettings.yml: RepositoryName')
@@ -1553,7 +1574,7 @@ try
 
                 $pipelineContract = Get-M365DscWorkloadContract -RepositoryRoot $resolvedLocalPath
                 $artifactPaths = @(
-                    if ($pipelineContract.IsLegacy) { Get-M365DscPipelineCredentialAssetPaths }
+                    if ($customizeWorkload -and $pipelineContract.IsLegacy) { Get-M365DscPipelineCredentialAssetPaths }
                     'lab\Azure\WorkloadContract.ps1',
                     'lab\Azure\PipelineCredentials.ps1', 'lab\Azure\PipelineConfiguration.ps1',
                     'lab\Azure\20 Configure AzDo Project.ps1', 'lab\Azure\21 Test Pipeline YAML.ps1',
@@ -1564,6 +1585,7 @@ try
             $hash = (Get-FileHash -LiteralPath (Join-Path $repositoryRoot $relativePath) -Algorithm SHA256 -ErrorAction Stop).Hash
             "$relativePath`:$hash"
         }
+        $artifactHashes = @($artifactHashes) + "customize-workload:$customizeWorkload"
         if (-not $pipelineContract.IsLegacy)
         {
             $artifactHashes += 'workload-contract:' + (Get-FileHash -LiteralPath (Join-Path $resolvedLocalPath 'M365Dsc.Workload.json') -Algorithm SHA256 -ErrorAction Stop).Hash
@@ -1586,7 +1608,7 @@ try
             }
 
         Invoke-BootstrapStage -Index 7 -Name 'restore-target-dependencies' -AlwaysRun `
-            -Description 'Synchronize public configuration from the [Orchestrator/Bootstrapper](../docs/Glossary.md#orchestrator-bootstrapper) into the workload checkout' `
+            -Description 'Apply the selected workload publication mode without exposing operator secrets' `
             -Action {
                 Sync-PipelineRepositoryConfiguration -SourceRoot $repositoryRoot -TargetRoot $resolvedLocalPath
                 $configurationPaths = @(Get-M365DscWorkloadConfigurationPaths -Contract (
@@ -1694,10 +1716,17 @@ try
                     PipelineRepositoryPath = $resolvedLocalPath
                     PipelineBranch = $selectedPipelineBranch
                 }
-                Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1') `
-                    -Arguments @{ EnvironmentName = $script:targetEnvironmentNames }
-                Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Azure\21 Test Pipeline YAML.ps1') `
-                    -Arguments @{ PipelineBranch = $selectedPipelineBranch; EnvironmentName = $script:targetEnvironmentNames }
+                if ($customizeWorkload)
+                {
+                    Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Publish Pipeline Secrets.ps1') `
+                        -Arguments @{ EnvironmentName = $script:targetEnvironmentNames }
+                    Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Azure\21 Test Pipeline YAML.ps1') `
+                        -Arguments @{ PipelineBranch = $selectedPipelineBranch; EnvironmentName = $script:targetEnvironmentNames }
+                }
+                else
+                {
+                    Write-Host 'Configuration-only publication: no adapted worker credential delivery or YAML preview. Configure the native credentials required by the unchanged upstream workflows.' -ForegroundColor Yellow
+                }
             }
 
         Invoke-BootstrapStage -Index 12 -Name 'create-vms' `

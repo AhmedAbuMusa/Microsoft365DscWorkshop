@@ -1,3 +1,45 @@
+function Test-M365DscWorkloadCustomization
+{
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][string]$SourceRoot)
+
+    $path = Join-Path $SourceRoot 'source\Global\ProjectSettings.yml'
+    $settings = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
+    if ($settings -isnot [Collections.IDictionary])
+    {
+        throw 'Operator ProjectSettings.yml must contain a settings mapping.'
+    }
+    if (-not $settings.Contains('CustomizeWorkload')) { return $false }
+    if ($settings.CustomizeWorkload -isnot [bool])
+    {
+        throw 'CustomizeWorkload must be a Boolean (true or false) in operator ProjectSettings.yml.'
+    }
+    return $settings.CustomizeWorkload
+}
+
+function Assert-M365DscWorkloadCodeUnmodified
+{
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$RepositoryRoot)
+
+    $sourceCommit = git -C $RepositoryRoot rev-parse --verify refs/bootstrap/github-selected
+    if ($LASTEXITCODE -ne 0) { throw 'Configuration-only publication requires the selected GitHub revision. Run import first.' }
+    $configurationPaths = @(Get-M365DscWorkloadConfigurationPaths -Contract (
+        Get-M365DscWorkloadContract -RepositoryRoot $RepositoryRoot -Revision $sourceCommit
+    ))
+    $staged = @(git -C $RepositoryRoot diff --cached --name-only)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged workload changes.' }
+    $changed = @(git -C $RepositoryRoot diff --name-only $sourceCommit)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compare workload code with the selected GitHub revision.' }
+    $untracked = @(git -C $RepositoryRoot ls-files --others --exclude-standard)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect untracked workload files.' }
+    if ($staged.Count -or @(@($changed) + $untracked | Where-Object { $_ -notin $configurationPaths }).Count)
+    {
+        throw 'Configuration-only publication permits changes only to workload ProjectSettings.yml and Azure.yml. Preserve other edits or previous code customizations separately; no reset or force-push was performed.'
+    }
+}
+
 function Get-M365DscWorkloadContract
 {
     [CmdletBinding()]

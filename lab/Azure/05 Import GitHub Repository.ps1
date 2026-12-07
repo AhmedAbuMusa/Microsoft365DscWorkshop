@@ -13,6 +13,9 @@
     on the selected branch and synchronizes validated public configuration there.
     GitHub source updates are fast-forward only; local configuration remains uncommitted
     and is never pushed to GitHub automatically.
+    Public configuration and available KDBX identifiers always fill matching workload
+    YAML fields. CustomizeWorkload defaults to false: preserve upstream code and workflows.
+    Set it to true to enable additional runtime and pipeline adaptations.
 
 .EXAMPLE
     & '.\lab\Azure\05 Import GitHub Repository.ps1'
@@ -504,19 +507,7 @@ function Copy-WorkshopConfiguration
         [string]$TargetRoot
     )
 
-    $contract = Get-M365DscWorkloadContract -RepositoryRoot $TargetRoot
-    if (-not $contract.IsLegacy)
-    {
-        Sync-M365DscPipelinePublicConfiguration -SourceRoot $SourceRoot -TargetRoot $TargetRoot
-        return
-    }
-    foreach ($relativePath in @('source\Global\ProjectSettings.yml', 'source\Global\Azure.yml'))
-    {
-        $sourcePath = Join-Path -Path $SourceRoot -ChildPath $relativePath
-        $targetPath = Join-Path -Path $TargetRoot -ChildPath $relativePath
-        $null = New-Item -ItemType Directory -Path (Split-Path -Path $targetPath -Parent) -Force
-        Copy-Item -LiteralPath $sourcePath -Destination $targetPath -Force
-    }
+    Sync-M365DscPipelinePublicConfiguration -SourceRoot $SourceRoot -TargetRoot $TargetRoot -IncludeMetadata
 }
 
 function Invoke-RepositoryGit
@@ -625,7 +616,9 @@ function Sync-GitHubRepository
         [Parameter(Mandatory)]
         [string]$Branch,
 
-        [switch]$LocalOnly
+        [switch]$LocalOnly,
+
+        [switch]$ConfigurationOnly
     )
 
     $gitPrefix = @('-C', $RepositoryPath)
@@ -636,6 +629,14 @@ function Sync-GitHubRepository
     $configurationPaths = @($configurationPaths + @(Get-M365DscWorkloadConfigurationPaths -Contract $incomingContract) | Select-Object -Unique)
     $stagedPaths = @(Invoke-RepositoryGit -Arguments ($gitPrefix + @('diff', '--cached', '--name-only')))
     $changedPaths = @(Invoke-RepositoryGit -Arguments ($gitPrefix + @('diff', '--name-only', 'HEAD')))
+    if ($ConfigurationOnly)
+    {
+        $untracked = @(Invoke-RepositoryGit -Arguments ($gitPrefix + @('ls-files', '--others', '--exclude-standard')))
+        if (@($untracked | Where-Object { $_ -notin $configurationPaths }).Count)
+        {
+            throw 'Configuration-only publication permits untracked files only at the workload configuration paths. Preserve other files separately before retrying.'
+        }
+    }
     if ($stagedPaths.Count -gt 0 -or @($changedPaths | Where-Object { $_ -notin $configurationPaths }).Count -gt 0)
     {
         throw 'Local checkout has staged changes or edits outside ProjectSettings.yml and Azure.yml. Commit or stash them before synchronizing.'
@@ -726,6 +727,7 @@ function Sync-GitHubRepository
     }
 
     $updatedCommit = Invoke-RepositoryGit -Arguments ($gitPrefix + @('rev-parse', 'HEAD'))
+    if ($ConfigurationOnly) { Assert-M365DscWorkloadCodeUnmodified -RepositoryRoot $RepositoryPath }
     if ($LocalOnly)
     {
         Invoke-RepositoryGit -Arguments ($gitPrefix + @('fetch', '--no-tags', 'origin', "+refs/heads/${Branch}:refs/remotes/origin/$Branch")) | Out-Null
@@ -815,9 +817,10 @@ function Sync-GitHubSourceCheckout
     {
         Invoke-RepositoryGit -Arguments @('clone', '--branch', $Branch, '--', $RepositoryUrl, $checkoutPath) | Out-Null
     }
-    Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $RepositoryUrl -Branch $Branch -LocalOnly
-    Sync-M365DscPipelinePublicConfiguration -SourceRoot $SourceRoot -TargetRoot $checkoutPath
-    Write-Host "Public configuration synchronized into GitHub source checkout '$checkoutPath'. Review the local YAML changes before committing or pushing them yourself." -ForegroundColor Green
+    $customizeWorkload = Test-M365DscWorkloadCustomization -SourceRoot $SourceRoot
+    Sync-GitHubRepository -RepositoryPath $checkoutPath -RepositoryUrl $RepositoryUrl -Branch $Branch -LocalOnly -ConfigurationOnly:(-not $customizeWorkload)
+    Sync-M365DscPipelinePublicConfiguration -SourceRoot $SourceRoot -TargetRoot $checkoutPath -IncludeMetadata
+    Write-Host "Public configuration synchronized into GitHub source checkout '$checkoutPath'. No live secrets, commits or pushes were written to GitHub." -ForegroundColor Green
 }
 
 $sourceSettingsPath = Join-Path -Path $repositoryRoot -ChildPath 'source\Global\ProjectSettings.yml'
@@ -831,6 +834,7 @@ if (-not (Test-Path -LiteralPath $sourceSettingsPath -PathType Leaf) -or
 $datum = New-DatumStructure -DefinitionFile (Join-Path -Path $repositoryRoot -ChildPath 'source\Datum.yml')
 $datum = Get-M365DscProjectSecrets -Datum $datum -CredentialType personal-access-token
 $projectSettings = $datum.Global.ProjectSettings
+$customizeWorkload = Test-M365DscWorkloadCustomization -SourceRoot $repositoryRoot
 $script:OrganizationName = [string](Get-RequiredConfigurationValue -Configuration $projectSettings -Name 'OrganizationName' -Path 'source/Global/ProjectSettings.yml: OrganizationName')
 $script:ProjectName = [string](Get-RequiredConfigurationValue -Configuration $projectSettings -Name 'ProjectName' -Path 'source/Global/ProjectSettings.yml: ProjectName')
 $script:RepositoryName = [string](Get-RequiredConfigurationValue -Configuration $projectSettings -Name 'RepositoryName' -Path 'source/Global/ProjectSettings.yml: RepositoryName')
@@ -940,7 +944,6 @@ try
             Restore-GitAuthorizationHeader
         }
 
-        Copy-WorkshopConfiguration -SourceRoot $repositoryRoot -TargetRoot $resolvedLocalPath
     }
 
     & $script:GitCommand.Source -C $resolvedLocalPath config user.name $gitUserName
@@ -957,7 +960,9 @@ try
     Set-GitAuthorizationHeader -AuthorizationHeader $script:GitAuthorizationHeader
     try
     {
-        Sync-GitHubRepository -RepositoryPath $resolvedLocalPath -RepositoryUrl $script:GitHubRepositoryUrl -Branch $githubBranch
+        Sync-GitHubRepository -RepositoryPath $resolvedLocalPath -RepositoryUrl $script:GitHubRepositoryUrl -Branch $githubBranch -ConfigurationOnly:(-not $customizeWorkload)
+        Copy-WorkshopConfiguration -SourceRoot $repositoryRoot -TargetRoot $resolvedLocalPath
+        Publish-M365DscPipelinePublicConfiguration -RepositoryRoot $resolvedLocalPath -Branch $githubBranch
     }
     finally
     {

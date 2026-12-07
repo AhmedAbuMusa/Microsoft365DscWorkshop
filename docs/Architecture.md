@@ -13,8 +13,39 @@ contract rather than a shared implementation folder:
 
 Existing file locations and entry points are retained. The architecture boundary
 does not depend on first moving files into new folders. In particular, operator
-settings remain at `source/Global/ProjectSettings.yml`; the workload receives a
-separate, restricted projection, not ownership of the operator settings.
+settings remain at `source/Global/ProjectSettings.yml`; the workload always receives matching
+public values in its own YAML templates, not ownership or a copy of the operator schema.
+Template properties and formatting are retained; existing identifier fields may use
+KDBX metadata, while credential placeholders remain backed by protected delivery.
+
+## Publication modes
+
+Operator `ProjectSettings.yml` controls publication with `CustomizeWorkload`.
+Matching public YAML values and available KDBX identifiers are always populated,
+independently of this setting, using the workload's original template schema and
+formatting. Public operator settings remain authoritative in operator YAML;
+KDBX supplies discovered IDs and thumbprints, not a competing settings snapshot.
+PATs, passwords and application secrets retain placeholders in Git-tracked YAML.
+An omitted setting or `CustomizeWorkload: false` publishes these configuration
+updates without changing upstream pipelines, dependencies, build hooks, or runtime
+assets. KDBX stays operator-only.
+Azure DevOps projects, pools, environments and definitions can still be configured
+outside the repository. Only upstream pipeline entry points that exist are wired;
+missing workflows are not manufactured. The workload retains its existing
+credential-delivery requirements; no KDBX-specific worker integration or adapted
+YAML preview is introduced.
+
+Configuration-only publication permits changes and commits only for the workload's
+two public configuration files. Other local edits, untracked files, and previous
+code adaptations are rejected. Upstream updates can merge with configuration
+commits in Azure DevOps; conflicts stop without a reset or force-push.
+The optional GitHub checkout remains fast-forward only, with public YAML edits
+kept local and uncommitted.
+
+`CustomizeWorkload: true` explicitly enables compatibility fixes, runtime adapters, pipeline environment/pool
+defaults, protected credential publishing, and YAML previews described below.
+This is an operator setting, not a required change to the selected workload.
+Neither mode writes live secrets into Git-tracked YAML or copies KDBX to workers.
 
 Workload tasks consume workload-owned runtime modules under `pipelines/scripts/`.
 `PipelineCredentials.psm1` consumes native Azure DevOps credentials and legacy
@@ -63,12 +94,12 @@ The six standard entry points are `build`, `export`, `push`, `reapply`, `test`,
 and `deltaReport`. The optional `pipelines/Troubleshooting/winrmDiagnostics.yml`
 is a diagnostic workflow, not a credential-delivery prerequisite.
 Workloads own their templates, credential initialization, and runtime modules.
-Provisioning validates required inputs, configures entry-point environment/pool
+When customization is enabled, provisioning validates required inputs, configures entry-point environment/pool
 defaults and credential-delivery variables, and creates/wires Azure DevOps pipeline
 definitions. It does not replace runtime assets or inject steps into templates
 when the workload declares a contract.
 
-Public configuration transferred into the workload is:
+Public configuration initialized into a missing workload template is:
 
 | File relative to the workload root | Contract v1 contents |
 | --- | --- |
@@ -78,7 +109,8 @@ Public configuration transferred into the workload is:
 The contract does not transfer PATs, worker passwords, KDBX operator database paths,
 local checkout paths, Git identity, or infrastructure settings. Pipeline credentials
 and discovered identifiers use authorized Secure Files/variable-group channels.
-The KDBX operator database is never published, and no automated runtime accesses a vault.
+The KDBX operator database is never published, and the orchestrator does not
+automatically provision or access vaults.
 Missing worker credentials fail closed. Local template-only builds can use
 synthetic identifiers before tenant applications exist.
 

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string[]]$EnvironmentName)
+param([string[]]$EnvironmentName, [switch]$RotateCredentials)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path $PSScriptRoot\..\..\..).Path
 $env:PSModulePath += [IO.Path]::PathSeparator + "$root\output\RequiredModules"
@@ -56,27 +56,9 @@ foreach ($name in $names)
             {
                 New-AzRoleAssignment -ObjectId $application.AppPrincipalId -RoleDefinitionName Reader -Scope $scope -ErrorAction Stop | Out-Null
             }
-            $record = "Certificate/$name/$role"
-            if (-not (Test-M365DscSecret $record))
-            {
-                $application = New-M365DscIdentity -Name $applicationName -GenereateCertificate -PassThru
-                $certificate = Get-Item -LiteralPath "Cert:\LocalMachine\My\$($application.CertificateThumbprint)" -ErrorAction Stop
-                $random = [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
-                $password = ConvertTo-M365DscSecureString ([Convert]::ToBase64String($random))
-                $pfx = $null
-                try
-                {
-                    $pfx = $certificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $password)
-                    Set-M365DscSecret -Name $record -Value $password -Attachment $pfx
-                }
-                finally
-                {
-                    $password.Dispose()
-                    [Array]::Clear($random, 0, $random.Length)
-                    if ($pfx) { [Array]::Clear($pfx, 0, $pfx.Length) }
-                }
-            }
-            $stored = Get-M365DscStoredCertificate -EnvironmentName $name -IdentityName $role
+            $stored = Set-M365DscRegistrationCertificate -EnvironmentName $name -IdentityName $role `
+                -ApplicationName $applicationName -ApplicationId $application.AppId -TenantId $context.Tenant.Id `
+                -RotateCredentials:$RotateCredentials
             try
             {
                 $local = Get-Item -LiteralPath "Cert:\LocalMachine\My\$($stored.Thumbprint)" -ErrorAction SilentlyContinue

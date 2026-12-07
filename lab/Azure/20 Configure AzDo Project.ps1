@@ -17,7 +17,8 @@ function Resolve-AzureDevOpsPipelineRepository
     $resolvedPath = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).Path.TrimEnd('\')
     $sourcePath = (Resolve-Path -LiteralPath $SourceRoot -ErrorAction Stop).Path.TrimEnd('\')
     if ($resolvedPath.Equals($sourcePath, [StringComparison]::OrdinalIgnoreCase) -or
-        $resolvedPath.StartsWith("$sourcePath\", [StringComparison]::OrdinalIgnoreCase))
+        $resolvedPath.StartsWith("$sourcePath\", [StringComparison]::OrdinalIgnoreCase) -or
+        $sourcePath.StartsWith("$resolvedPath\", [StringComparison]::OrdinalIgnoreCase))
     {
         throw 'The workload checkout must be outside the [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper). No [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper) files will be committed or pushed.'
     }
@@ -154,6 +155,7 @@ if ([string]::IsNullOrWhiteSpace($PipelineRepositoryPath))
     throw 'Set LocalPath in development ProjectSettings.yml or supply -PipelineRepositoryPath.'
 }
 $settings = $datum.Global.ProjectSettings
+$customizeWorkload = Test-M365DscWorkloadCustomization -SourceRoot $sourceRepositoryRoot
 $expectedRemote = "https://dev.azure.com/$($settings.OrganizationName)/$([Uri]::EscapeDataString($settings.ProjectName))/_git/$([Uri]::EscapeDataString($settings.RepositoryName))"
 $PipelineRepositoryPath = Resolve-AzureDevOpsPipelineRepository -Path $PipelineRepositoryPath `
     -SourceRoot $sourceRepositoryRoot -ExpectedRemote $expectedRemote
@@ -170,7 +172,12 @@ if ($PipelineBranch -and $checkoutBranch -cne $PipelineBranch)
     throw "The workload checkout is on '$checkoutBranch', not selected branch '$PipelineBranch'."
 }
 $PipelineBranch = [string]$checkoutBranch
-if ($workloadContract.IsLegacy)
+if (-not $customizeWorkload)
+{
+    Assert-M365DscWorkloadCodeUnmodified -RepositoryRoot $PipelineRepositoryPath
+    Write-Host 'Configuration-only publication: YAML values are filled; workload code, workflows and native credential delivery remain upstream-owned.' -ForegroundColor Cyan
+}
+elseif ($workloadContract.IsLegacy)
 {
     $artifactIssues = @(Get-M365DscPipelineCredentialAssetIssues -SourceRoot $sourceRepositoryRoot)
     if ($artifactIssues.Count) { throw ($artifactIssues -join ' ') }
@@ -206,7 +213,7 @@ if ($datum.Global.ProjectSettings.AgentPoolName -eq '<AgentPoolName>' -or $null 
 }
 
 $settingsGitPath = "$($workloadContract.Prefix)source/Global/ProjectSettings.yml"
-Sync-M365DscPipelinePublicConfiguration -SourceRoot $sourceRepositoryRoot -TargetRoot $PipelineRepositoryPath
+Sync-M365DscPipelinePublicConfiguration -SourceRoot $sourceRepositoryRoot -TargetRoot $PipelineRepositoryPath -IncludeMetadata
 $settingsChanges = @(git -C $PipelineRepositoryPath diff --name-only -- $settingsGitPath)
 if ($LASTEXITCODE -ne 0) { throw 'Failed to inspect pipeline ProjectSettings.yml changes.' }
 
@@ -341,38 +348,60 @@ foreach ($environment in $environments)
 # ------------------------------------------------------------------
 #        Configuring environment-driven pipelines and pool defaults
 # ------------------------------------------------------------------
-Write-Host 'Configuring shared pipelines and credential initialization.' -ForegroundColor Yellow
-Sync-M365DscPipelinePublicConfiguration -SourceRoot $sourceRepositoryRoot -TargetRoot $PipelineRepositoryPath
-$azureConfiguration = Get-Content -LiteralPath (Join-Path $sourceRepositoryRoot 'source\Global\Azure.yml') -Raw |
-    ConvertFrom-Yaml -Ordered -ErrorAction Stop
-$environments = @($azureConfiguration.Environments.Keys | ForEach-Object { [string]$_ })
-$tenantNames = @($environments | ForEach-Object { [string]$azureConfiguration.Environments[$_].AzTenantName } |
-    Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRepositoryRoot -TargetRoot $PipelineRepositoryPath -Branch $PipelineBranch
-$delivery = 'AzureDevOps'
-Set-M365DscPipelineConfiguration -RepositoryPath $PipelineRepositoryPath -EnvironmentName $environments `
-    -PoolName $datum.Global.ProjectSettings.AgentPoolName -CredentialDelivery $delivery -TenantName $tenantNames
-$workloadContract = Get-M365DscWorkloadContract -RepositoryRoot $PipelineRepositoryPath
-$configurationPaths = @(Get-M365DscWorkloadConfigurationPaths -Contract $workloadContract)
-$pipelinePattern = '^' + [regex]::Escape($workloadContract.Prefix) + 'pipelines/(?:[^/]+/)*[^/]+\.yml$'
-$changedFiles = @(git -C $PipelineRepositoryPath diff --name-only | Where-Object {
-    $_ -match $pipelinePattern -or $_ -in $configurationPaths
-})
-if ($LASTEXITCODE -ne 0) { throw 'Could not inspect configured pipeline YAML.' }
-$newPublicFiles = @(git -C $PipelineRepositoryPath ls-files --others --exclude-standard -- `
-    $configurationPaths)
-if ($LASTEXITCODE -ne 0) { throw 'Could not inspect new public configuration files.' }
-$changedFiles = @(@($changedFiles) + $newPublicFiles | Select-Object -Unique)
-if ($changedFiles.Count)
+Write-Host 'Populating workload configuration without changing its template schema.' -ForegroundColor Cyan
+Sync-M365DscPipelinePublicConfiguration -SourceRoot $sourceRepositoryRoot -TargetRoot $PipelineRepositoryPath -IncludeMetadata
+if (-not [string]::IsNullOrWhiteSpace([string]$datum.Global.ProjectSettings.GithubLocalPath))
 {
-    git -C $PipelineRepositoryPath add -- $changedFiles
-    if ($LASTEXITCODE -ne 0) { throw 'Could not stage configured pipeline YAML.' }
-    git -C $PipelineRepositoryPath commit --only -m 'Configure shared pipelines and native credential initialization' `
-        -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>' -- $changedFiles | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Could not commit configured pipeline YAML.' }
+    $githubPath = [IO.Path]::GetFullPath([string]$datum.Global.ProjectSettings.GithubLocalPath, $sourceRepositoryRoot)
+    $githubPath = Resolve-AzureDevOpsPipelineRepository -Path $githubPath -SourceRoot $sourceRepositoryRoot `
+        -ExpectedRemote ([uri]$datum.Global.ProjectSettings.GitHubRepositoryUrl)
+    $githubBranch = git -C $githubPath symbolic-ref --short HEAD
+    if ($LASTEXITCODE -ne 0 -or $githubBranch -cne $PipelineBranch)
+    {
+        throw 'The GitHub source checkout must use the selected workload branch. Run import before configuring pipelines.'
+    }
+    Sync-M365DscPipelinePublicConfiguration -SourceRoot $sourceRepositoryRoot -TargetRoot $githubPath -IncludeMetadata
 }
-git -C $PipelineRepositoryPath push --no-force origin "HEAD:refs/heads/$PipelineBranch"
-if ($LASTEXITCODE -ne 0) { throw 'Could not push configured pipelines. The commit remains local; synchronize the branch and retry.' }
+if ($customizeWorkload)
+{
+    Write-Host 'Configuring shared pipelines and credential initialization.' -ForegroundColor Yellow
+    $azureConfiguration = Get-Content -LiteralPath (Join-Path $sourceRepositoryRoot 'source\Global\Azure.yml') -Raw |
+        ConvertFrom-Yaml -Ordered -ErrorAction Stop
+    $environments = @($azureConfiguration.Environments.Keys | ForEach-Object { [string]$_ })
+    $tenantNames = @($environments | ForEach-Object { [string]$azureConfiguration.Environments[$_].AzTenantName } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    Sync-M365DscPipelineCredentialAssets -SourceRoot $sourceRepositoryRoot -TargetRoot $PipelineRepositoryPath -Branch $PipelineBranch
+    $delivery = 'AzureDevOps'
+    Set-M365DscPipelineConfiguration -RepositoryPath $PipelineRepositoryPath -EnvironmentName $environments `
+        -PoolName $datum.Global.ProjectSettings.AgentPoolName -CredentialDelivery $delivery -TenantName $tenantNames
+    $workloadContract = Get-M365DscWorkloadContract -RepositoryRoot $PipelineRepositoryPath
+    $configurationPaths = @(Get-M365DscWorkloadConfigurationPaths -Contract $workloadContract)
+    $pipelinePattern = '^' + [regex]::Escape($workloadContract.Prefix) + 'pipelines/(?:[^/]+/)*[^/]+\.yml$'
+    $changedFiles = @(git -C $PipelineRepositoryPath diff --name-only | Where-Object {
+        $_ -match $pipelinePattern -or $_ -in $configurationPaths
+    })
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect configured pipeline YAML.' }
+    $newPublicFiles = @(git -C $PipelineRepositoryPath ls-files --others --exclude-standard -- `
+        $configurationPaths)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect new public configuration files.' }
+    $changedFiles = @(@($changedFiles) + $newPublicFiles | Select-Object -Unique)
+    if ($changedFiles.Count)
+    {
+        git -C $PipelineRepositoryPath add -- $changedFiles
+        if ($LASTEXITCODE -ne 0) { throw 'Could not stage configured pipeline YAML.' }
+        git -C $PipelineRepositoryPath commit --only -m 'Configure shared pipelines and native credential initialization' `
+            -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>' -- $changedFiles | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not commit configured pipeline YAML.' }
+    }
+    git -C $PipelineRepositoryPath push --no-force origin "HEAD:refs/heads/$PipelineBranch"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not push configured pipelines. The commit remains local; synchronize the branch and retry.' }
+}
+else
+{
+    Assert-M365DscWorkloadCodeUnmodified -RepositoryRoot $PipelineRepositoryPath
+    Publish-M365DscPipelinePublicConfiguration -RepositoryRoot $PipelineRepositoryPath -Branch $PipelineBranch
+    Write-Host 'Configuration published without injected assets, runtime fixes, pipeline rewrites or adapted worker credential delivery.' -ForegroundColor Cyan
+}
 
 # ----------------------------------------------------------
 #                  Creating pipelines
@@ -386,13 +415,18 @@ foreach ($pipelineName in $pipelineNames)
 {
     $displayName = if ($pipelineName -eq 'winrmDiagnostics') { 'M365DSC WinRM Diagnostics' } else { "M365DSC $pipelineName" }
     $pipelinePath = Get-M365DscWorkloadPipelinePath -Contract $workloadContract -Name $pipelineName
+    if (-not $customizeWorkload -and -not (Test-Path -LiteralPath (Join-Path $PipelineRepositoryPath $pipelinePath.Replace('/', '\')) -PathType Leaf))
+    {
+        Write-Warning "Upstream pipeline '$pipelinePath' is absent; no definition or replacement YAML will be created."
+        continue
+    }
     $existingPipeline = @(Invoke-VSTeamRequest -Area pipelines -Version 7.1 -Method Get -ProjectName $datum.Global.ProjectSettings.ProjectName |
             Select-Object -ExpandProperty value | Where-Object { $_.name -eq $displayName })
     if ($existingPipeline.Count -gt 1) { throw "More than one pipeline named '$displayName' exists." }
     if ($existingPipeline.Count -eq 1)
     {
         $definition = Invoke-VSTeamRequest -Area pipelines -Id $existingPipeline[0].id -Version 7.1 -Method Get -ProjectName $datum.Global.ProjectSettings.ProjectName
-        $previousPath = "pipelines/Kdbx/$pipelineName.yml"
+        $previousPath = if ($customizeWorkload) { "pipelines/Kdbx/$pipelineName.yml" } else { $pipelinePath }
         if (-not $definition.configuration.path -or
             ($definition.configuration.path -replace '\\', '/').TrimStart('/') -notin @($pipelinePath, $previousPath))
         {

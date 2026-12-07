@@ -35,7 +35,10 @@ Describe '<Runner> pipeline branch selection' -ForEach @(
         }
         Mock Import-Module {}
         Mock New-DatumStructure {
-            @{ Global = @{ ProjectSettings = $settings } }
+            @{ Global = @{
+                ProjectSettings = $settings
+                Azure = @{ Environments = @{ Dev = @{}; Test = @{}; Prod = @{} } }
+            } }
         }
         Mock Get-M365DscProjectSecrets { $Datum }
         Mock Set-VSTeamAccount {}
@@ -303,6 +306,92 @@ Describe 'Pipeline timeline progress' {
 
         $progress.Summary | Should -Be 'waiting for stage/job/agent details'
         $progress.Error | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Pipeline progress display' {
+    BeforeAll {
+        . (Join-Path $fixtureAzure 'PipelineRuns.ps1')
+    }
+    BeforeEach {
+        Mock Write-Host {}
+    }
+
+    It 'Separates workflow identity from tenant-write and output-overwrite impact' {
+        foreach ($name in 'build', 'export', 'deltaReport', 'push', 'reapply', 'test')
+        {
+            Write-M365DscPipelineRunProgress -Run @{ Name = "M365DSC $name"; State = 'inProgress' }
+        }
+        Should -Invoke Write-Host -Times 2 -Exactly -ParameterFilter {
+            [string]$Object -like '*TENANT WRITE*' -and $ForegroundColor -eq 'Red'
+        }
+        Should -Invoke Write-Host -Times 3 -Exactly -ParameterFilter {
+            [string]$Object -like '*may overwrite*output*' -or [string]$Object -like '*may overwrite reports*'
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            [string]$Object -eq '  build ' -and $ForegroundColor -eq 'Blue' -and $NoNewline
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            [string]$Object -eq '  export ' -and $ForegroundColor -eq 'Cyan' -and $NoNewline
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            [string]$Object -like '*TENANT READ-ONLY; checks existing desired state*' -and $ForegroundColor -ne 'Red'
+        }
+    }
+
+    It 'Distinguishes <Status> without claiming monitoring uncertainty is pipeline failure' -ForEach @(
+        @{ State = 'inProgress'; Result = $null; Status = 'running'; Color = 'Yellow' }
+        @{ State = 'notStarted'; Result = $null; Status = 'queued'; Color = 'DarkYellow' }
+        @{ State = 'completed'; Result = 'succeeded'; Status = 'succeeded'; Color = 'Green' }
+        @{ State = 'completed'; Result = 'failed'; Status = 'failed'; Color = 'Red' }
+        @{ State = 'completed'; Result = 'canceled'; Status = 'canceled'; Color = 'DarkGray' }
+        @{ State = 'completed'; Result = $null; Status = 'completed (unconfirmed result: )'; Color = 'Yellow' }
+        @{ State = 'monitoring-unavailable'; Result = $null; Status = 'monitoring unavailable (last known: inProgress)'; Color = 'Yellow' }
+    ) {
+        Write-M365DscPipelineRunProgress -Run @{
+            Name = 'M365DSC export'; State = $State; Result = $Result; LastKnownState = 'inProgress'
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            [string]$Object -eq "[$Status]" -and $ForegroundColor -eq $Color
+        }
+    }
+
+    It 'Keeps environment colors stable across workflows and input ordering, including custom names' {
+        $progress = "stages finished: 0/3`nBuild of environment Prod East > Copy modules`nBuild of environment Dev+ > Copy modules`nBuild of environment Unknown > Copy modules"
+        Write-M365DscPipelineRunProgress -Run @{
+            Name = 'M365DSC build'; State = 'inProgress'; Progress = $progress
+        } -EnvironmentNames 'Prod East','Dev+','East'
+        Write-M365DscPipelineRunProgress -Run @{
+            Name = 'M365DSC export'; State = 'inProgress'; Progress = $progress
+        } -EnvironmentNames 'East','Dev+','Prod East'
+        Should -Invoke Write-Host -Times 2 -Exactly -ParameterFilter {
+            [string]$Object -eq '    [env: Dev+] Build of environment Dev+ > Copy modules' -and $ForegroundColor -eq 'Cyan'
+        }
+        Should -Invoke Write-Host -Times 2 -Exactly -ParameterFilter {
+            [string]$Object -eq '    [env: Prod East] Build of environment Prod East > Copy modules' -and $ForegroundColor -eq 'Blue'
+        }
+        Should -Invoke Write-Host -Times 2 -Exactly -ParameterFilter {
+            [string]$Object -like '*[[]env: unspecified[]]*Unknown*' -and $ForegroundColor -eq 'White'
+        }
+    }
+
+    It 'Shows prerequisite waits and explicitly warns that retrying status may be stale' {
+        Write-M365DscPipelineRunProgress -Run @{
+            Name = 'M365DSC test'; State = 'not-queued'; DependsOn = @('M365DSC push','M365DSC reapply')
+        }
+        Write-M365DscPipelineRunProgress -Run @{
+            Name = 'M365DSC export'; State = 'inProgress'; RunId = 101; MonitorFailures = 2
+            Progress = 'timeline unavailable (run status still monitored)'
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            [string]$Object -eq '    waiting for success: push, reapply' -and $ForegroundColor -eq 'DarkYellow'
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            [string]$Object -eq '[running (poll retry 2; status may be stale)]' -and $ForegroundColor -eq 'Yellow'
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            [string]$Object -like '*timeline unavailable*' -and $ForegroundColor -eq 'Yellow'
+        }
     }
 }
 

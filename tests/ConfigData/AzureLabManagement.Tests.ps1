@@ -5,7 +5,7 @@ BeforeAll {
     $menuRowPattern = '^\s{2}\[\s*\d+\]\s+\S+\s+\['
     $fixtureRoot = Join-Path $TestDrive "operator's menu"
     $fixtureLab = Join-Path $fixtureRoot 'lab'
-    $null = New-Item -ItemType Directory -Path "$fixtureLab\Azure", "$fixtureRoot\output\RequiredModules" -Force
+    $null = New-Item -ItemType Directory -Path "$fixtureLab\Azure", "$fixtureLab\Secrets\Kdbx", "$fixtureRoot\output\RequiredModules" -Force
     Copy-Item "$repositoryRoot\lab\AzureLabManagement.psm1", "$repositoryRoot\lab\InteractiveInput.ps1", "$repositoryRoot\lab\AzureLabStatus.ps1", "$repositoryRoot\lab\BootstrapCheckpointStore.ps1" -Destination $fixtureLab
     . "$repositoryRoot\lab\BootstrapCheckpointStore.ps1"
     @'
@@ -83,6 +83,7 @@ Describe 'Azure lab operation catalog' {
         $expected = @(
             'lab\Start Azure Lab.ps1'
             'lab\Get Azure Lab Status.ps1'
+            'lab\Secrets\Kdbx\Show Operator Secrets.ps1'
             Get-ChildItem "$repositoryRoot\lab\Azure" -Filter '*.ps1' |
                 Where-Object Name -Match '^\d+ ' |
                 ForEach-Object { "lab\Azure\$($_.Name)" }
@@ -98,6 +99,15 @@ Describe 'Azure lab operation catalog' {
 
     It 'Rejects an unlisted operation rather than executing an arbitrary path' {
         { Invoke-M365DscAzureLabOperation -Id '..\other.ps1' } | Should -Throw '*Unknown Azure lab operation*'
+    }
+
+    It 'Places local disclosure beside KDBX setup without requiring provisioning checkpoints' {
+        $operations = @(Get-M365DscAzureLabOperation)
+        $index = [array]::IndexOf($operations.Id, 'show-secrets')
+        $operations[$index - 1].Id | Should -Be 'kdbx-credentials'
+        $operations[$index].MenuGroup | Should -Be 'Provisioning and validation'
+        $operations[$index].DependsOn | Should -BeNullOrEmpty
+        $operations[$index].Impact | Should -Match 'plaintext secrets'
     }
 
     It 'Lists every direct prerequisite before its consumer, including backend alternatives' {
@@ -131,10 +141,22 @@ Describe 'Azure lab menu and dispatch' {
             if ($answers.Count -eq 0) { throw "Unexpected prompt: $Prompt" }
             $answers.Dequeue()
         }
+
         Mock Write-Host -ModuleName AzureLabManagement {}
         Mock Write-Warning -ModuleName AzureLabManagement {}
         Mock Write-Error -ModuleName AzureLabManagement {}
         Remove-Item -LiteralPath "$fixtureLab\invocation.json", "$fixtureLab\fail" -ErrorAction SilentlyContinue
+    }
+
+    It 'Dispatches local secret viewing to the isolated terminal without forwarding secrets or selecting records in the menu' {
+        $answers.Enqueue('RUN')
+        Invoke-M365DscAzureLabOperation -Id show-secrets
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json -AsHashtable
+        $invocation.ScriptPath | Should -Be (Join-Path $fixtureRoot 'lab\Secrets\Kdbx\Show Operator Secrets.ps1')
+        $invocation.Arguments.Count | Should -Be 0
+        $invocation.WorkingDirectory | Should -Be $fixtureRoot
+        $invocation.RequiredModulesPath | Should -Be (Join-Path $fixtureRoot 'output\RequiredModules')
+        $answers.Count | Should -Be 0
     }
 
     It 'Keeps the overview within 50 lines and 80 columns while showing every operation and status' {

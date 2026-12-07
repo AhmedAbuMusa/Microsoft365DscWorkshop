@@ -14,6 +14,7 @@ if ($env:PSModulePath -notlike "*$requiredModulesPath*")
 }
 
 Import-Module -Name $PSScriptRoot\AzHelpers.psm1 -Force
+Import-Module -Name $PSScriptRoot\WorkerSecurity.psm1 -Force -ErrorAction Stop
 
 $datum = New-DatumStructure -DefinitionFile $PSScriptRoot\..\..\source\Datum.yml
 $datum = Get-M365DscProjectConfiguration -Datum $datum
@@ -91,7 +92,7 @@ foreach ($envName in $environments)
     Write-Host "Successfully connected to Azure environment '$envName'."
 
     Initialize-M365DscResourceProvider -SubscriptionId $environment.AzSubscriptionId `
-        -ProviderNamespace 'Microsoft.Compute', 'Microsoft.Network', 'Microsoft.ManagedIdentity' -ErrorAction Stop
+        -ProviderNamespace 'Microsoft.Compute', 'Microsoft.Network', 'Microsoft.ManagedIdentity', 'Microsoft.Insights', 'Microsoft.OperationalInsights', 'Microsoft.PolicyInsights', 'Microsoft.GuestConfiguration' -ErrorAction Stop
 
     $projectName = $datum.Global.ProjectSettings.ProjectName
     $vmName = Get-M365DscAgentVmName -ProjectName $projectName -EnvironmentName $envName
@@ -106,6 +107,7 @@ foreach ($envName in $environments)
     }
     else
     {
+        Assert-M365DscHostEncryptionSupport -VmSize $datum.Global.ProjectSettings.BuildAgents.AzureRoleSize -Location $location
         $bicepCommand = Get-Command -Name bicep -ErrorAction SilentlyContinue
         if (-not $bicepCommand)
         {
@@ -175,6 +177,7 @@ foreach ($envName in $environments)
     }
 
     $vm = Get-AzVM -ResourceGroupName $resourceGroupName -Name $vmName -ErrorAction Stop
+    Set-M365DscWorkerSecurity -VmResourceId $vm.Id -ErrorAction Stop
     $snapshotPrefix = $vmName
     if ($snapshotPrefix.Length -gt 55)
     {

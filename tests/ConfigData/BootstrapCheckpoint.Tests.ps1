@@ -446,7 +446,7 @@ Describe 'Azure lab bootstrap checkpoint' {
             Should -Contain 'test-stage'
     }
 
-    It 'Always synchronizes public configuration on resume and refreshes publication only for pending changes: <Pending>' -ForEach @(
+    It 'Always synchronizes opted-in public configuration on resume and refreshes publication only for pending changes: <Pending>' -ForEach @(
         @{ Pending = $true }
         @{ Pending = $false }
     ) {
@@ -455,6 +455,7 @@ Describe 'Azure lab bootstrap checkpoint' {
         $script:GitCommand = @{ Source = 'git' }
         $script:BootstrapCheckpoint.CompletedStages = @('restore-target-dependencies', 'configure-devops', 'create-vms', 'configure-agents')
         $script:BootstrapCheckpoint.StageStates = @{ 'configure-devops' = @{ Status = 'Completed' } }
+        Mock Test-M365DscWorkloadCustomization { $true }
         Mock Sync-M365DscPipelinePublicConfiguration {}
         Mock git {
             $global:LASTEXITCODE = 0
@@ -481,6 +482,7 @@ Describe 'Azure lab bootstrap checkpoint' {
         $resolvedLocalPath = Join-Path $TestDrive 'workload'
         $script:GitCommand = @{ Source = 'git' }
         $script:BootstrapCheckpoint.CompletedStages = @('restore-target-dependencies', 'create-vms')
+        Mock Test-M365DscWorkloadCustomization { $true }
         Mock Sync-M365DscPipelinePublicConfiguration {}
         Mock git { $global:LASTEXITCODE = 1 }
 
@@ -791,7 +793,7 @@ Describe 'Azure lab bootstrap checkpoint' {
                 Write-Information 'Synthetic detailed diagnostic' -InformationAction Continue
                 throw 'Synthetic phase failure'
             } } | Should -Throw '*Synthetic phase failure*'
-        $script:PhaseMessages | Should -Contain 'Intent: Configure Azure DevOps environments, agent pool, pipelines, and selected-backend secret delivery.'
+        $script:PhaseMessages | Should -Contain 'Intent: Configure Azure DevOps metadata; adapt workloads and publish pipeline credentials only when explicitly enabled.'
         ($script:PhaseMessages -join "`n") | Should -Match 'Result: Not completed: Synthetic phase failure'
         ($script:PhaseMessages -join "`n") | Should -Not -Match 'Synthetic detailed diagnostic'
         (Get-Content -LiteralPath $script:BootstrapLogPath -Raw) | Should -Match 'Synthetic detailed diagnostic'

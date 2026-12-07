@@ -111,6 +111,8 @@ foreach ($pipelineRun in $pipelineRuns | Where-Object { $_.DependsOn.Count -gt 0
 
 $totalRuns = $pipelineRuns.Count
 $lastProgressSnapshot = $null
+Write-Host 'Status colors: Yellow=running/uncertain, DarkYellow=pending/queued, Green=succeeded, Red=failed, Gray=canceled/skipped.' -ForegroundColor DarkGray
+Write-Host 'Impact: TENANT WRITE can overwrite tenant values. Other workflows still modify worker files/modules and generate output.' -ForegroundColor Yellow
 while (@($pipelineRuns | Where-Object { $_.State -notin $terminalStates }).Count -gt 0)
 {
     foreach ($pipelineRun in $pipelineRuns | Where-Object { $_.State -ne 'not-queued' -and $_.State -notin $terminalStates })
@@ -207,61 +209,16 @@ while (@($pipelineRuns | Where-Object { $_.State -notin $terminalStates }).Count
     {
         $progressLines = foreach ($pipelineRun in $pipelineRuns)
         {
-            $pipelineStatus = if ($pipelineRun.State -eq 'completed')
-            {
-                $pipelineRun.Result
-            }
-            elseif ($pipelineRun.State -eq 'queue-unconfirmed')
-            {
-                'queue unconfirmed'
-            }
-            elseif ($pipelineRun.State -eq 'skipped')
-            {
-                'skipped'
-            }
-            elseif ($pipelineRun.State -eq 'monitoring-unavailable')
-            {
-                "monitoring unavailable (last known: $($pipelineRun.LastKnownState))"
-            }
-            elseif ($pipelineRun.State -eq 'monitoring-timed-out')
-            {
-                "monitoring timed out (last known: $($pipelineRun.LastKnownState))"
-            }
-            elseif ($pipelineRun.State -eq 'not-queued')
-            {
-                'pending'
-            }
-            elseif ($pipelineRun.State -eq 'inProgress')
-            {
-                'running'
-            }
-            elseif ($pipelineRun.State -eq 'notStarted')
-            {
-                'queued'
-            }
-            else
-            {
-                $pipelineRun.State
-            }
-            if ($pipelineRun.MonitorFailures -gt 0)
-            {
-                $pipelineStatus = "$pipelineStatus (poll retry $($pipelineRun.MonitorFailures))"
-            }
-            $progressLine = "$($pipelineRun.Name -replace '^M365DSC ', ''):$pipelineStatus"
-            if ($pipelineRun.State -notin $terminalStates -and $pipelineRun.Progress)
-            {
-                $progressLine += "`n    $($pipelineRun.Progress)"
-            }
-            $progressLine
+            "$($pipelineRun.Name):$($pipelineRun.State):$($pipelineRun.Result):$($pipelineRun.LastKnownState):$($pipelineRun.MonitorFailures)`n$($pipelineRun.Progress)"
         }
         $progressSnapshot = "$completedRuns/$totalRuns`n" + ($progressLines -join "`n")
 
         if ($progressSnapshot -ne $lastProgressSnapshot)
         {
             Write-Host "`nPipelines [$completedRuns/$totalRuns completed]" -ForegroundColor Cyan
-            foreach ($progressLine in $progressLines)
+            foreach ($pipelineRun in $pipelineRuns)
             {
-                Write-Host "  $progressLine"
+                Write-M365DscPipelineRunProgress -Run $pipelineRun -EnvironmentNames @($datum.Global.Azure.Environments.Keys)
             }
             $lastProgressSnapshot = $progressSnapshot
         }
@@ -288,9 +245,9 @@ foreach ($pipelineRun in $pipelineRuns)
     }
     elseif ($pipelineRun.State -eq 'completed')
     {
-        $status = 'Failed'
+        $status = if ($pipelineRun.Result -eq 'canceled') { 'Canceled' } elseif ($pipelineRun.Result -eq 'failed') { 'Failed' } else { 'Unconfirmed' }
         $details = $pipelineRun.Result
-        $color = 'Red'
+        $color = if ($pipelineRun.Result -eq 'canceled') { 'DarkGray' } elseif ($pipelineRun.Result -eq 'failed') { 'Red' } else { 'Yellow' }
     }
     else
     {
@@ -303,7 +260,7 @@ foreach ($pipelineRun in $pipelineRuns)
             default { $pipelineRun.State }
         }
         $details = $pipelineRun.Error
-        $color = 'Red'
+        $color = if ($pipelineRun.State -eq 'skipped') { 'DarkGray' } else { 'Yellow' }
     }
 
     Write-Host ($rowFormat -f $pipelineRun.Name, $status, $pipelineRun.RunId, $details) -ForegroundColor $color

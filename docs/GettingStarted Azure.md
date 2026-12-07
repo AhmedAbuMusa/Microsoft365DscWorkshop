@@ -52,6 +52,77 @@ The KDBX initializer saves the database path. Unlocking the database in this ope
 
 The full bootstrap retains its existing private logs. The menu does not create transcripts or persist entered credentials.
 
+### Worker security baseline and existing-VM remediation
+
+New VMs use encryption at host and both system-assigned and user-assigned managed
+identities. The existing user-assigned identity remains available to the DSC
+workload. VM provisioning also deploys the security resources below, independently
+of `CustomizeWorkload`, without changing the workload repository:
+
+- One dedicated, key-authentication-disabled Log Analytics workspace per lab
+  resource group, with 30-day retention and consumption-based ingestion charges.
+- A DCR selecting Windows Security **Audit Success and Audit Failure** events,
+  routed to the workspace's `Event` table, its VM association, and the
+  `AzureMonitorWindowsAgent` extension using the VM's system-assigned identity.
+- The built-in Windows Guest Configuration deployment policy
+  `385f5831-96d4-41db-9a3c-cd3af78aaae6`, assigned to the VM, plus a remediation
+  task. Policy deploys `Microsoft.GuestConfiguration/ConfigurationforWindows`;
+  the template does not bypass policy by deploying that extension directly.
+  The assignment identity receives the built-in policy's required Contributor
+  role at the lab resource-group scope so it can deploy remediation templates.
+  The operator needs policy-assignment and role-assignment permissions in addition
+  to VM/deployment permissions.
+
+The **worker-security** menu operation under **Workers** applies this baseline to
+existing configured workers. It preserves assigned user identities and other VM
+security-profile settings. Missing host encryption blocks changes unless the VM
+is already deallocated or maintenance was explicitly authorized. It checks the
+size's `EncryptionAtHostSupported` capability before maintenance. Subscription
+feature restrictions, Azure Disk Encryption conflicts, unsupported disks/sizes,
+and organizational policy denials remain explicit Azure errors; do not bypass
+them. The regular deployment helper handles feature registration for new VMs;
+resolve required feature registration before updating an existing VM.
+
+```powershell
+# Select only the intended deployment/environment. No live changes:
+& '.\lab\Azure\32 Configure Worker Security.ps1' -EnvironmentName Dev -WhatIf
+
+# After draining agents and approving a maintenance window:
+& '.\lab\Azure\32 Configure Worker Security.ps1' -EnvironmentName Dev -AllowDeallocate
+
+# After policy remediation and ingestion have completed:
+& '.\lab\Azure\32 Configure Worker Security.ps1' -EnvironmentName Dev -ValidateOnly
+```
+
+Maintenance deallocates only when encryption needs changing and
+`-AllowDeallocate` was supplied. A VM that was running is restarted after the VM
+update, including on update failure; review explicit errors before retrying.
+Previously stopped/deallocated VMs are not started implicitly by the security
+operation. Start them and rerun to install extensions. Bicep template validation
+runs before deallocation. `-WhatIf` is a no-change preview, not a policy or
+compliance scan.
+
+Validation requires host encryption, system identity, healthy Guest Configuration
+and AMA extensions, a **Compliant** policy result, the security DCR's audit-event
+selection and routing, and at least one Security event ingested for that VM in
+the preceding hour. It returns timestamped, non-secret evidence. Missing data,
+permissions, policy evaluation or ingestion delays fail validation explicitly.
+It does not generate synthetic security events or change Windows audit policy;
+ensure the guest OS produces the required success/failure audit events.
+Workspace-query permission is required for the validating operator.
+
+Existing saved bootstrap checkpoints do not automatically rerun completed VM
+stages. Run **worker-security** explicitly for existing deployments; this includes
+deployments selected through their own project settings/KDBX, not every VM in a
+subscription. Re-run after initial policy RBAC propagation if remediation fails.
+Production changes must use the organization's approved safe deployment system;
+these interactive lab operations do not implement EV2 or grant a production
+change exemption.
+
+Save validation evidence with the applicable S360 findings and perform the
+on-demand AzTS scan. A deployed template is not proof of control closure.
+S360 can take up to 72 hours to reflect successful remediation.
+
 ### Bootstrap status and readiness
 
 Every operation has a status badge, refreshed whenever the menu is redrawn.
@@ -196,30 +267,36 @@ component directory.
 | Provisioning helpers, Bicep templates, secret-backend tooling, dependency versions, and local `azureinit` build | [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper). |
 | Provisioning `ProjectSettings.yml` and `Azure.yml` | [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper); tenant YAML contains only names, workload flags and identity names. Discovered identifiers stay in encrypted KDBX records. |
 | Pipeline YAML, templates, DSC configuration, and pipeline runtime dependencies | [Microsoft365Dsc](Glossary.md#microsoft365dsc) at `GitHubRepositoryUrl`, imported into the Azure DevOps workload repository and synchronized through the workload checkout at `LocalPath`. |
-| Shared credential initialization and native build hooks | Wired into the Azure DevOps workload repository through the workload checkout by provisioning; workflow templates, stage names, deployment environments, and pipeline dependency pins remain DSC workload-owned. |
-| Pipeline customization and Git commits/pushes made by project setup | The workload checkout only; pushes target the Azure DevOps workload repository, never the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper). |
+| Shared credential initialization and native build hooks | Wired only when operator `CustomizeWorkload: true`; otherwise the workload's own assets and credential mechanism are unchanged. |
+| Public configuration commits versus other customizations | Configuration values are always populated and published to Azure DevOps. Other workflow/runtime adaptations require `CustomizeWorkload: true`. |
 
 Bootstrap does not execute workload scripts or provisioning scripts from the workload checkout, copy provisioning dependencies into it, or require identical dependency manifests between repositories. Pipeline jobs restore DSC workload dependencies in their pipeline workspace. The workload checkout may contain provisioning script copies, but bootstrap does not use them. The DSC workload's required pipeline entry points must exist.
 
-Public configuration from the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper) is validated and synchronized into the workload checkout on every bootstrap run, including fully completed resumes. The destination is selected by the current `OrganizationName`, `ProjectName`, `RepositoryName`, and `LocalPath`, not by settings left in the workload checkout. Legacy repositories receive the current public `ProjectSettings.yml` and `Azure.yml`; contract v1 repositories receive only the workload-supported `ProjectName` projection and the name-only tenant manifest, without operator paths or settings.
+**Configuration is always populated.** On import and setup, public operator settings and available non-secret KDBX metadata fill matching values in the workload's existing `ProjectSettings.yml` and `Azure.yml`. Original schemas, comments, ordering, indentation, quotes, line endings, and UTF-8 BOM choice are retained. Identities match by `Name`, with an unambiguous single rename supported. Public operator settings remain authoritative in operator YAML; KDBX supplies discovered identifiers rather than another settings snapshot. Live PATs, passwords and application secrets retain placeholders and are never committed.
 
-Set `GithubLocalPath` to also maintain a separate local checkout of [Microsoft365Dsc](Glossary.md#microsoft365dsc) directly from `GitHubRepositoryUrl`. Phase 04 and the standalone `import` operation clone or refresh that checkout on the same selected branch, then synchronize its public `ProjectSettings.yml` and `Azure.yml` from the current [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper), using the same legacy/contract v1 projection described above. `GithubLocalPath` must not overlap the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper) or the Azure DevOps checkout at `LocalPath`; symbolic links, junctions, and mismatched remotes are rejected. Relative paths resolve from the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper) root. Omitting this setting retains the Azure DevOps-only checkout behavior.
+**Default: configuration-only publication.** Set `CustomizeWorkload: false` in the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper)'s `ProjectSettings.yml`, or omit it. The flag does not disable configuration filling. It prevents injected runtime assets, compatibility fixes, workflow rewrites, dependency changes, and adapted credential delivery. Only the two workload YAML files may differ from the selected upstream revision; staged changes and other code edits or untracked files are rejected. Configuration commits are allowed and can merge with later upstream updates; conflicts stop without a reset or force-push. Existing code adaptations are not automatically reverted.
 
-The GitHub source checkout is local-only: source updates must fast-forward, public configuration edits remain unstaged and uncommitted, and bootstrap never pushes this checkout to GitHub. Existing staged changes or unrelated tracked edits block synchronization; existing local commits are retained, and divergent source updates stop rather than creating a merge commit. The KDBX database is never copied there. Review and publish the public YAML changes manually if you want them stored in GitHub.
+**Optional adaptations:** set `CustomizeWorkload: true` to enable compatibility fixes, shared runtime/credential assets, environment/pool default rewrites, protected credential delivery, and adapted YAML previews. In either mode, the destination uses operator `OrganizationName`, `ProjectName`, `RepositoryName`, and `LocalPath`. Missing files without a Git template use the legacy public operator files or contract v1 `ProjectName`/name-only initialization.
 
-To verify this change, reopen the management menu and choose `bootstrap` without `-Restart`, or choose `import` to exercise just repository synchronization. Select the intended branch by its displayed number. Check `git -C '<GithubLocalPath>' remote get-url origin`, `git -C '<GithubLocalPath>' branch --show-current`, and `git -C '<GithubLocalPath>' diff -- source/Global/ProjectSettings.yml source/Global/Azure.yml` (use the manifest's workload root prefix for nested contract v1 repositories). The remote must be the configured GitHub URL, the branch must match your selection, and the YAML must contain current public values. Repeat the operation to verify refresh/reuse. `import` also synchronizes the Azure DevOps branch; it is not an offline or read-only preview.
+Previous bootstrap copies can recover the original workload template before filling values in either mode. Older copies without optional `GithubLocalPath` or `CustomizeWorkload` are recognized; incompatible custom schemas are rejected. KDBX tenant/subscription IDs, application IDs, and thumbprints fill only existing fields. Missing or mismatched metadata is reported and not used. The operator's `Azure.yml` remains name-only.
 
-When either target YAML file has pending Git changes, phase 11 is re-enabled to commit and publish the configuration to the selected Azure DevOps workload branch and refresh protected pipeline-secret delivery. Other successful tenant, VM, and agent checkpoints remain intact. Changes to the selected encrypted KDBX file also re-enable phase 11; the checkpoint stores only an opaque hash, never database contents or credentials.
+Set `GithubLocalPath` for a separate local checkout of [Microsoft365Dsc](Glossary.md#microsoft365dsc) from `GitHubRepositoryUrl`. Import refreshes it on the selected branch and always fills public configuration values; setup refreshes identifiers after registration. Paths must not overlap the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper) or `LocalPath`; reparse points and mismatched remotes are rejected. Relative paths resolve from the operator root. Omitting this setting retains Azure DevOps-only checkout behavior.
 
-Edit provisioning settings in the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper), not the workload checkout. `Azure.yml` contains only `AzTenantName`, `HasSharePointOnline`, `HasExchangeOnline`, and `Identities` entries containing only `Name`. The KDBX operator database supplies credentials and discovered identifiers through hydration; identifiers are never written back into public YAML. Legacy YAML identifiers migrate into encrypted KDBX records on initialization; conflicting identifiers stop explicitly. Workers receive authorized, environment-scoped secret variables and Secure Files. Bootstrap does not copy the KDBX database or its passphrase into the target repository or onto workers.
+The GitHub source checkout is local-only: source updates must fast-forward and bootstrap never pushes it to GitHub. Public edits remain unstaged and uncommitted in both modes. The KDBX database and live secrets are never copied there.
 
-Existing KDBX definitions migrate to normal pipeline paths without recreating the project or pipeline IDs. Phase 11 includes Azure DevOps YAML previews after secret delivery; a successful definition-creation response alone is no longer sufficient. Previews compile the selected branch without queuing deployment runs. Resume without `-Restart` to retain completed tenant, VM, and agent work.
+To verify configuration-only publication, choose `import` or resume `bootstrap` without `-Restart`. Check `git -C '<LocalPath>' diff --name-only refs/bootstrap/github-selected`: only the two workload YAML paths may differ, using the workload-root prefix when applicable. Compare their values against the configured public settings and stored identifiers; credential placeholders must remain. The Azure DevOps branch must match local `HEAD`, and its checkout must be clean after publication. The optional GitHub checkout keeps its public edits uncommitted. `import` performs publication, not a read-only preview.
+
+Changing customization mode, pending target YAML edits, or changed KDBX contents re-enables phase 11 while preserving successful tenant, VM, and agent work. Configuration is refreshed in both modes; adapted protected delivery runs only with customization enabled. Checkpoint hashes never contain database contents or credentials.
+
+Edit provisioning settings in the [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper), not the workload checkout. Its `Azure.yml` contains only `AzTenantName`, `HasSharePointOnline`, `HasExchangeOnline`, and `Identities` entries containing only `Name`. The KDBX operator database supplies credentials and discovered identifiers through hydration; identifiers are never written back into the operator's public YAML. Legacy operator YAML identifiers migrate into encrypted KDBX records on initialization; conflicting identifiers stop explicitly. Existing workload identifier fields may be populated as described above. Workers receive authorized, environment-scoped secret variables and Secure Files. Bootstrap does not copy the KDBX database or its passphrase into the target repository or onto workers.
+
+Only customization mode migrates existing KDBX definition paths and performs adapted YAML previews after protected delivery. Configuration-only mode retains upstream entry points and their existing native credential requirements. Resume without `-Restart` to retain completed tenant, VM, and agent work.
 
 ### Pipeline branch selection
 
 During phase 04, every bootstrap run lists all branches advertised by [Microsoft365Dsc](Glossary.md#microsoft365dsc) configured in `ProjectSettings.yml`. Enter a workload branch's displayed number or its exact name. Press Enter to reuse the current workload checkout branch when it still exists in [Microsoft365Dsc](Glossary.md#microsoft365dsc); for a new workload checkout, or a removed branch, Enter selects [Microsoft365Dsc](Glossary.md#microsoft365dsc)'s default branch. Invalid input is reported and prompted again rather than silently selecting a branch.
 
-The selected branch is synchronized into the Azure DevOps repository and checked out at `LocalPath`. If it does not exist in Azure DevOps yet, synchronization creates it from GitHub. Existing branch commits and local configuration are preserved; commits from the previously checked-out branch are not merged into a different selection. Staged changes, other tracked edits, conflicting merges, and untracked files that would be overwritten still stop the operation without a force-push.
+The selected branch is synchronized into Azure DevOps and checked out at `LocalPath`. A missing Azure DevOps branch is created from GitHub, then its public configuration values are filled and published. Existing configuration commits are retained; with customization disabled, other code differences from upstream are rejected. Commits from the previously checked-out branch are not merged into another selection. Conflicts stop without a force-push.
 
 Project setup creates YAML pipelines on the selected branch and updates existing matching pipelines' default branch to `refs/heads/<selected-branch>`. Existing YAML paths, definition settings, and secret sources are retained. The repository-wide default branch and YAML CI/PR trigger filters are not changed. A branch change repeats pipeline verification and Azure DevOps configuration/secret delivery, not completed tenant, VM, or agent provisioning.
 

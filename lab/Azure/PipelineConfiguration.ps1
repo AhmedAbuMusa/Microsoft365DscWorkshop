@@ -1,11 +1,246 @@
 . "$PSScriptRoot\WorkloadContract.ps1"
 
+function Test-M365DscYamlShape
+{
+    param($Template, $Current, [switch]$Exact)
+    if ($Template -is [Collections.IDictionary])
+    {
+        if ($Current -isnot [Collections.IDictionary] -or ($Exact -and $Template.Count -ne $Current.Count)) { return $false }
+        foreach ($key in $Template.Keys)
+        {
+            if (-not $Current.Contains($key) -or -not (Test-M365DscYamlShape $Template[$key] $Current[$key] -Exact:$Exact)) { return $false }
+        }
+    }
+    elseif ($Template -is [Collections.IList])
+    {
+        if ($Current -isnot [Collections.IList] -or $Current.Count -lt $Template.Count -or ($Exact -and $Current.Count -ne $Template.Count)) { return $false }
+        for ($index = 0; $index -lt $Template.Count; $index++)
+        {
+            if (-not (Test-M365DscYamlShape $Template[$index] $Current[$index] -Exact:$Exact)) { return $false }
+        }
+    }
+    elseif ($Current -is [Collections.IDictionary] -or $Current -is [Collections.IList]) { return $false }
+    return $true
+}
+
+function Get-M365DscWorkloadYamlTemplate
+{
+    param([string]$RepositoryRoot, [string]$RelativePath, [string]$SourceText, [string]$FallbackText)
+    $path = Join-Path $RepositoryRoot $RelativePath.Replace('/', '\')
+    $current = if (Test-Path -LiteralPath $path -PathType Leaf) { [IO.File]::ReadAllText($path) } else { $null }
+    if (Test-Path -LiteralPath (Join-Path $RepositoryRoot '.git'))
+    {
+        $revision = $null
+        foreach ($candidate in 'refs/bootstrap/github-selected', 'HEAD')
+        {
+            git -C $RepositoryRoot rev-parse --verify --quiet $candidate | Out-Null
+            if ($LASTEXITCODE -eq 0) { $revision = $candidate; break }
+            if ($LASTEXITCODE -ne 1) { throw "Could not inspect original workload YAML revision '$candidate'." }
+        }
+        if ($revision)
+        {
+            $tracked = @(git -C $RepositoryRoot ls-tree --name-only $revision -- $RelativePath)
+            if ($LASTEXITCODE -ne 0) { throw "Could not locate original workload YAML '$RelativePath'." }
+            if ($tracked.Count)
+            {
+                $start = [Diagnostics.ProcessStartInfo]::new()
+                $start.FileName = (Get-Command git -ErrorAction Stop).Source
+                $start.UseShellExecute = $false
+                $start.RedirectStandardOutput = $true
+                $start.RedirectStandardError = $true
+                foreach ($argument in '-C', $RepositoryRoot, 'show', "${revision}:$RelativePath") { $start.ArgumentList.Add($argument) }
+                $process = [Diagnostics.Process]::Start($start)
+                try
+                {
+                    $original = $process.StandardOutput.ReadToEnd()
+                    $errorText = $process.StandardError.ReadToEnd()
+                    $process.WaitForExit()
+                    if ($process.ExitCode -ne 0) { throw "Could not read original workload YAML '$RelativePath': $errorText" }
+                }
+                finally { $process.Dispose() }
+                if ($null -eq $current) { return $original }
+                $originalData = ConvertFrom-Yaml -Yaml $original -ErrorAction Stop
+                $currentData = ConvertFrom-Yaml -Yaml $current -ErrorAction Stop
+                if (-not (Test-M365DscYamlShape $originalData $currentData))
+                {
+                    $sourceData = ConvertFrom-Yaml -Yaml $SourceText -ErrorAction Stop
+                    if ($RelativePath -match '(^|/)source/Global/ProjectSettings\.yml$' -and
+                        $sourceData -is [Collections.IDictionary] -and $currentData -is [Collections.IDictionary])
+                    {
+                        foreach ($optionalKey in 'GithubLocalPath', 'CustomizeWorkload')
+                        {
+                            if (-not $currentData.Contains($optionalKey)) { $sourceData.Remove($optionalKey) }
+                        }
+                    }
+                    $oldProjection = $currentData -is [Collections.IDictionary] -and
+                        $currentData.Count -eq 1 -and $currentData.Contains('ProjectName')
+                    if (-not $oldProjection -and -not (Test-M365DscYamlShape $sourceData $currentData -Exact))
+                    {
+                        throw "Workload YAML '$RelativePath' differs from the original schema and is not a previous bootstrap copy. Restore its template manually to avoid discarding custom edits."
+                    }
+                    Write-Host "Restoring the original workload schema for '$RelativePath' before updating its values." -ForegroundColor Yellow
+                    return $original
+                }
+            }
+        }
+    }
+    if ($null -ne $current) { return $current }
+    return $FallbackText
+}
+
+function Publish-M365DscPipelinePublicConfiguration
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$RepositoryRoot,
+        [Parameter(Mandatory)][string]$Branch
+    )
+
+    $paths = @(Get-M365DscWorkloadConfigurationPaths -Contract (Get-M365DscWorkloadContract -RepositoryRoot $RepositoryRoot))
+    foreach ($path in $paths)
+    {
+        $text = Get-Content -LiteralPath (Join-Path $RepositoryRoot $path.Replace('/', '\')) -Raw -ErrorAction Stop
+        $null = Update-M365DscYamlScalarValues -Text $text -Values @{}
+    }
+    $staged = @(git -C $RepositoryRoot diff --cached --name-only)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged workload changes before configuration publication.' }
+    if ($staged.Count) { throw 'Configuration publication requires an empty Git index; preserve staged changes before retrying.' }
+    $changed = @(git -C $RepositoryRoot diff --name-only HEAD -- $paths)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect workload configuration changes.' }
+    $newFiles = @(git -C $RepositoryRoot ls-files --others --exclude-standard -- $paths)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect new workload configuration files.' }
+    $changed = @(@($changed) + $newFiles | Select-Object -Unique)
+    if ($changed.Count)
+    {
+        git -C $RepositoryRoot add -- $changed
+        if ($LASTEXITCODE -ne 0) { throw 'Could not stage public workload configuration.' }
+        git -C $RepositoryRoot commit --only -m 'Populate public workload configuration' `
+            -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>' -- $changed | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not commit public workload configuration.' }
+    }
+    git -C $RepositoryRoot push --no-force origin "HEAD:refs/heads/$Branch"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not publish public workload configuration. The commit remains local; synchronize the branch before retrying.' }
+}
+
+function Get-M365DscPipelineEnvironmentMetadata
+{
+    param([string]$EnvironmentName, [string]$TenantName)
+    Import-Module (Join-Path $PSScriptRoot '..\Secrets\Kdbx\Store.psm1') -ErrorAction Stop
+    $recordName = "Environment/$EnvironmentName"
+    if (-not (Test-M365DscSecret $recordName))
+    {
+        Write-Warning "No KDBX metadata exists for '$EnvironmentName'; workload identifier values remain unchanged until application registration completes."
+        return $null
+    }
+    $secureValue = Get-M365DscSecret $recordName
+    try { $metadata = [Net.NetworkCredential]::new('', $secureValue).Password | ConvertFrom-Json -AsHashtable -ErrorAction Stop }
+    finally { $secureValue.Dispose() }
+    if ($metadata -isnot [Collections.IDictionary] -or $metadata.AzTenantName -ne $TenantName)
+    {
+        Write-Warning "KDBX metadata does not match the configured tenant for '$EnvironmentName'; existing workload identifiers are not updated from that record."
+        return $null
+    }
+    return $metadata
+}
+
+function Update-M365DscYamlScalarValues
+{
+    param([string]$Text, [Collections.IDictionary]$Values)
+    $stream = [YamlDotNet.RepresentationModel.YamlStream]::new()
+    $reader = [IO.StringReader]::new($Text)
+    try { $stream.Load($reader) }
+    finally { $reader.Dispose() }
+    if ($stream.Documents.Count -ne 1 -or $stream.Documents[0].RootNode -isnot [YamlDotNet.RepresentationModel.YamlMappingNode])
+    {
+        throw 'Workload YAML must contain a single configuration mapping.'
+    }
+    $edits = [Collections.Generic.List[object]]::new()
+    $serializer = [YamlDotNet.Serialization.SerializerBuilder]::new().Build()
+    function Update-Node($Node, $Value)
+    {
+        if ($Node -is [YamlDotNet.RepresentationModel.YamlMappingNode])
+        {
+            if ($null -ne $Value -and $Value -isnot [Collections.IDictionary]) { throw 'Cannot replace a workload mapping with a scalar or sequence.' }
+            foreach ($entry in $Node.Children.GetEnumerator())
+            {
+                $key = $entry.Key.Value
+                if ($key -match '(?i)(password|personalaccesstoken|applicationsecret|clientsecret|privatekey|pfx|accesstoken|refreshtoken)')
+                {
+                    if ($entry.Value -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or
+                        ($entry.Value.Value -and $entry.Value.Value -notmatch '^(<.+>|\$\(.+\)|\$\{\{.+\}\})$'))
+                    {
+                        throw "Workload YAML property '$key' must retain a credential placeholder, not a plaintext secret."
+                    }
+                    continue
+                }
+                $childValue = $null
+                if ($Value -is [Collections.IDictionary] -and $Value.Contains($key)) { $childValue = $Value[$key] }
+                Update-Node $entry.Value $childValue
+            }
+        }
+        elseif ($Node -is [YamlDotNet.RepresentationModel.YamlSequenceNode])
+        {
+            if ($null -ne $Value -and $Value -isnot [Collections.IList]) { throw 'Cannot replace a workload sequence with a scalar or mapping.' }
+            $items = @($Value)
+            $targetNames = @($Node.Children | Where-Object { $_ -is [YamlDotNet.RepresentationModel.YamlMappingNode] } |
+                ForEach-Object { $_.Children[[YamlDotNet.RepresentationModel.YamlScalarNode]::new('Name')].Value })
+            $sourceNames = @($items | Where-Object { $_ -is [Collections.IDictionary] } | ForEach-Object { $_.Name })
+            $unmatchedSource = @($items | Where-Object { $_ -is [Collections.IDictionary] -and $_.Name -notin $targetNames })
+            $unmatchedTarget = @($targetNames | Where-Object { $_ -notin $sourceNames })
+            for ($index = 0; $index -lt $Node.Children.Count; $index++)
+            {
+                $child = $Node.Children[$index]
+                if ($child -is [YamlDotNet.RepresentationModel.YamlMappingNode] -and
+                    $child.Children.ContainsKey([YamlDotNet.RepresentationModel.YamlScalarNode]::new('Name')))
+                {
+                    $name = $child.Children[[YamlDotNet.RepresentationModel.YamlScalarNode]::new('Name')].Value
+                    $matches = @($items | Where-Object { $_ -is [Collections.IDictionary] -and $_.Name -eq $name })
+                    if ($matches.Count -gt 1) { throw "Ambiguous configured identity '$name'." }
+                    if (-not $matches.Count -and $unmatchedSource.Count -eq 1 -and $unmatchedTarget.Count -eq 1)
+                    {
+                        $matches = @($unmatchedSource[0])
+                    }
+                    Update-Node $child $(if ($matches.Count) { $matches[0] } else { $null })
+                }
+                else { Update-Node $child $(if ($index -lt $items.Count) { $items[$index] } else { $null }) }
+            }
+        }
+        elseif ($null -ne $Value -and $Node -is [YamlDotNet.RepresentationModel.YamlScalarNode])
+        {
+            if ($Value -is [Collections.IDictionary] -or $Value -is [Collections.IList]) { throw 'Cannot replace a workload scalar with a mapping or sequence.' }
+            if ($Node.Value -ceq [string]$Value) { return }
+            if (-not $Node.Anchor.IsEmpty -or $Node.Style -in @([YamlDotNet.Core.ScalarStyle]::Literal, [YamlDotNet.Core.ScalarStyle]::Folded))
+            {
+                throw 'Updating anchored or multiline workload values requires an explicit template edit; no YAML files were written.'
+            }
+            if ($Value -is [string] -and $Node.Style -eq [YamlDotNet.Core.ScalarStyle]::SingleQuoted)
+            {
+                $replacement = "'" + $Value.Replace("'", "''") + "'"
+            }
+            elseif ($Value -is [string] -and $Node.Style -eq [YamlDotNet.Core.ScalarStyle]::DoubleQuoted)
+            {
+                $replacement = ConvertTo-Json -InputObject $Value -Compress
+            }
+            else { $replacement = $serializer.Serialize($Value).TrimEnd("`r", "`n") }
+            $edits.Add(@{ Start = $Node.Start.Index; Length = $Node.End.Index - $Node.Start.Index; Text = $replacement })
+        }
+    }
+    Update-Node $stream.Documents[0].RootNode $Values
+    foreach ($edit in @($edits | Sort-Object Start -Descending))
+    {
+        $Text = $Text.Remove($edit.Start, $edit.Length).Insert($edit.Start, $edit.Text)
+    }
+    $null = ConvertFrom-Yaml -Yaml $Text -ErrorAction Stop
+    return $Text
+}
+
 function Sync-M365DscPipelinePublicConfiguration
 {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$SourceRoot,
-        [Parameter(Mandatory)][string]$TargetRoot
+        [Parameter(Mandatory)][string]$TargetRoot,
+        [switch]$IncludeMetadata
     )
 
     $settingsPath = Join-Path $SourceRoot 'source\Global\ProjectSettings.yml'
@@ -64,18 +299,85 @@ function Sync-M365DscPipelinePublicConfiguration
         {
             throw 'A configured ProjectName is required for workload contract v1.'
         }
-        $globalPath = Join-Path $contract.Root 'source\Global'
-        New-Item -ItemType Directory -Path $globalPath -Force -ErrorAction Stop | Out-Null
-        @{ ProjectName = [string]$settings.ProjectName } | ConvertTo-Yaml |
-            Set-Content -LiteralPath (Join-Path $globalPath 'ProjectSettings.yml') -Encoding utf8 -ErrorAction Stop
-        Copy-Item -LiteralPath $azurePath -Destination (Join-Path $globalPath 'Azure.yml') -Force -ErrorAction Stop
-        return
     }
-    foreach ($relativePath in 'source\Global\ProjectSettings.yml', 'source\Global\Azure.yml')
+    $plans = @()
+    foreach ($name in 'ProjectSettings', 'Azure')
     {
-        $destination = Join-Path $TargetRoot $relativePath
-        New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force -ErrorAction Stop | Out-Null
-        Copy-Item -LiteralPath (Join-Path $SourceRoot $relativePath) -Destination $destination -Force -ErrorAction Stop
+        $sourcePath = Join-Path $SourceRoot "source\Global\$name.yml"
+        $sourceText = [IO.File]::ReadAllText($sourcePath)
+        $fallback = if ($name -eq 'ProjectSettings' -and -not $contract.IsLegacy) {
+            @{ ProjectName = [string]$settings.ProjectName } | ConvertTo-Yaml
+        } else { $sourceText }
+        $relativePath = "$($contract.Prefix)source/Global/$name.yml"
+        $template = Get-M365DscWorkloadYamlTemplate -RepositoryRoot $TargetRoot -RelativePath $relativePath `
+            -SourceText $sourceText -FallbackText $fallback
+        if ($name -eq 'Azure' -and $IncludeMetadata)
+        {
+            $targetAzure = ConvertFrom-Yaml -Yaml $template -ErrorAction Stop
+            foreach ($environmentName in $azure.Environments.Keys)
+            {
+                if ($targetAzure.Environments -isnot [Collections.IDictionary] -or
+                    -not $targetAzure.Environments.Contains($environmentName)) { continue }
+                $targetEnvironment = $targetAzure.Environments[$environmentName]
+                $identifierFields = @('AzTenantId', 'AzSubscriptionId', 'ApplicationId', 'CertificateThumbprint')
+                $targetFields = @($targetEnvironment.Keys) + @($targetEnvironment.Identities | ForEach-Object { $_.Keys })
+                if (-not @($targetFields | Where-Object { $_ -in $identifierFields }).Count) { continue }
+                $environment = $azure.Environments[$environmentName]
+                $metadata = Get-M365DscPipelineEnvironmentMetadata -EnvironmentName $environmentName -TenantName $environment.AzTenantName
+                if ($null -eq $metadata) { continue }
+                foreach ($field in 'AzTenantId', 'AzSubscriptionId')
+                {
+                    if (-not $targetEnvironment.Contains($field)) { continue }
+                    if (-not [guid]::TryParse([string]$metadata[$field], [ref]([guid]::Empty))) { throw "Invalid KDBX $field for '$environmentName'." }
+                    $environment[$field] = [string]$metadata[$field]
+                }
+                $targetNames = @($targetEnvironment.Identities | ForEach-Object { $_.Name })
+                $sourceNames = @($environment.Identities | ForEach-Object { $_.Name })
+                $unmatchedTargets = @($targetEnvironment.Identities | Where-Object { $_.Name -notin $sourceNames })
+                $unmatchedSources = @($environment.Identities | Where-Object { $_.Name -notin $targetNames })
+                foreach ($identity in $environment.Identities)
+                {
+                    $templateIdentities = @($targetEnvironment.Identities | Where-Object Name -EQ $identity.Name)
+                    if (-not $templateIdentities.Count -and $unmatchedTargets.Count -eq 1 -and $unmatchedSources.Count -eq 1)
+                    {
+                        $templateIdentities = @($unmatchedTargets[0])
+                    }
+                    if (-not $templateIdentities.Count) { continue }
+                    if ($templateIdentities.Count -ne 1) { throw "Ambiguous workload identity '$($identity.Name)'." }
+                    $stored = @($metadata.Identities | Where-Object Name -EQ $identity.Name)
+                    foreach ($field in 'ApplicationId', 'CertificateThumbprint')
+                    {
+                        if (-not $templateIdentities[0].Contains($field)) { continue }
+                        if ($stored.Count -ne 1 -or
+                            ($field -eq 'ApplicationId' -and -not [guid]::TryParse([string]$stored[0][$field], [ref]([guid]::Empty))) -or
+                            ($field -eq 'CertificateThumbprint' -and $stored[0][$field] -notmatch '^[A-Fa-f0-9]{40}$'))
+                        {
+                            throw "Missing or invalid KDBX $field for '$environmentName/$($identity.Name)'."
+                        }
+                        $identity[$field] = [string]$stored[0][$field]
+                    }
+                }
+            }
+        }
+        $values = if ($name -eq 'ProjectSettings') { $settings } else { $azure }
+        $updated = Update-M365DscYamlScalarValues -Text $template -Values $values
+        $destination = Join-Path $TargetRoot $relativePath.Replace('/', '\')
+        $encodingPath = if (Test-Path -LiteralPath $destination -PathType Leaf) { $destination } else { $sourcePath }
+        $reader = [IO.StreamReader]::new($encodingPath, $true)
+        try { $null = $reader.Peek(); $encoding = $reader.CurrentEncoding }
+        finally { $reader.Dispose() }
+        if ($encoding.CodePage -eq 65001)
+        {
+            $bytes = [IO.File]::ReadAllBytes($encodingPath)
+            $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191
+            $encoding = [Text.UTF8Encoding]::new($hasBom)
+        }
+        $plans += @{ Path = $destination; Text = $updated; Encoding = $encoding }
+    }
+    foreach ($plan in $plans)
+    {
+        New-Item -ItemType Directory -Path (Split-Path $plan.Path -Parent) -Force -ErrorAction Stop | Out-Null
+        [IO.File]::WriteAllText($plan.Path, $plan.Text, $plan.Encoding)
     }
 }
 

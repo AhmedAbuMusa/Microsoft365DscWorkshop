@@ -62,6 +62,8 @@ if (-not $PSCmdlet.ShouldProcess("$organizationName/$projectName/$($datum.Global
 Write-Host "Using selected pipeline branch '$branchRef'. Azure DevOps runs the branch's pushed version; uncommitted local changes are not included."
 $projectPath = [System.Uri]::EscapeDataString($projectName)
 $apiRoot = "https://dev.azure.com/$organizationName/$projectPath/_apis"
+Write-Host 'Status colors: Yellow=running/uncertain, DarkYellow=pending/queued, Green=succeeded, Red=failed, Gray=canceled/skipped.' -ForegroundColor DarkGray
+Write-Host 'Impact: TENANT WRITE can overwrite tenant values. Other workflows still modify worker files/modules and generate output.' -ForegroundColor Yellow
 
 foreach ($pipelineName in $PipelineNames)
 {
@@ -102,6 +104,7 @@ foreach ($pipelineName in $PipelineNames)
 
         Start-Sleep -Seconds $PollIntervalSeconds
         $run = Invoke-VSTeamRequest -Url $runUri -Method Get -ErrorAction Stop
+        $progress = $null
         $progressSnapshot = "'$displayName' run ${runId}: $($run.state) $($run.result)"
         if ($run.state -ne 'completed')
         {
@@ -111,7 +114,10 @@ foreach ($pipelineName in $PipelineNames)
         }
         if ($progressSnapshot -ne $lastProgressSnapshot)
         {
-            Write-Host $progressSnapshot
+            Write-M365DscPipelineRunProgress -Run @{
+                Name = $displayName; State = $run.state; Result = $run.result
+                RunId = $runId; Progress = $progress.Summary
+            } -EnvironmentNames @($datum.Global.Azure.Environments.Keys)
             $lastProgressSnapshot = $progressSnapshot
         }
     }
@@ -122,7 +128,7 @@ foreach ($pipelineName in $PipelineNames)
         throw "'$displayName' run $runId completed with result '$($run.result)'. Stopping the sequence."
     }
 
-    Write-Host "'$displayName' succeeded."
+    Write-Host "'$displayName' succeeded." -ForegroundColor Green
 }
 
 Write-Host 'All requested pipelines completed successfully.' -ForegroundColor Green

@@ -31,6 +31,37 @@ Describe 'Separate KDBX operator storage' {
         $env:M365DSC_SECRET_STORE = $previousPath
         & (Get-Module Store) { param($Root) $script:RepositoryRoot = $Root } $previousRoot
     }
+    It 'Retains expired certificate history for rotation and removes only staged records' {
+        Open-M365DscSecretStore -Path $path -Password $password -Create
+        $rsa = [Security.Cryptography.RSA]::Create(2048)
+        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
+            'CN=SyntheticExpired', $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256,
+            [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $certificate = $request.CreateSelfSigned([DateTimeOffset]::Now.AddDays(-400),[DateTimeOffset]::Now.AddDays(-1))
+        $pfxPassword = ConvertTo-SecureString 'synthetic-only-pfx-password' -AsPlainText -Force
+        $pfx = $certificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx,$pfxPassword)
+        try {
+            Set-M365DscSecret -Name 'Certificate/Dev/Automation' -Value $pfxPassword -Attachment $pfx
+            Set-M365DscSecret -Name 'PendingCertificate/Dev/Automation' -Value $pfxPassword -Attachment $pfx
+            { Get-M365DscStoredCertificate -EnvironmentName Dev -IdentityName Automation } | Should -Throw '*expired*'
+            $recovery = Get-M365DscStoredCertificate -EnvironmentName Dev -IdentityName Automation -AllowExpired
+            try {
+                $recovery.Thumbprint | Should -Be $certificate.Thumbprint
+                ($recovery.NotAfter - $recovery.NotBefore).TotalDays | Should -Be 399
+            }
+            finally { $recovery.Password.Dispose(); [Array]::Clear($recovery.Pfx,0,$recovery.Pfx.Length) }
+            Remove-M365DscPendingCertificate -EnvironmentName Dev -IdentityName Automation
+            Test-M365DscSecret -Name 'PendingCertificate/Dev/Automation' | Should -BeFalse
+            Test-M365DscSecret -Name 'Certificate/Dev/Automation' | Should -BeTrue
+        }
+        finally {
+            $pfxPassword.Dispose()
+            [Array]::Clear($pfx,0,$pfx.Length)
+            $certificate.Dispose()
+            $rsa.Dispose()
+        }
+    }
+
     It 'Opens a copied encrypted database with only the password, rejects a wrong password and coexists with Azure modules' {
         Open-M365DscSecretStore -Path $path -Password $password -Create
         $value = ConvertTo-SecureString 'synthetic-secret-value' -AsPlainText -Force

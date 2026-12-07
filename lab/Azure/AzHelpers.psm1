@@ -1,4 +1,5 @@
 Import-Module -Name $PSScriptRoot\CertHelpers.psm1 -Force
+. "$PSScriptRoot\CertificateLifecycle.ps1"
 . "$PSScriptRoot\..\InteractiveInput.ps1"
 Import-Module -Name $PSScriptRoot\..\Secrets\SecretBackend.psm1 -ErrorAction Stop
 
@@ -992,20 +993,8 @@ function New-M365DscIdentity
                 return
             }
 
-            $bytes = $certificate.Export('Cert')
-            $params = @{
-                keyCredentials = @(
-                    @{
-                        type        = 'AsymmetricX509Cert'
-                        usage       = 'Verify'
-                        key         = $bytes
-                        displayName = 'GeneratedByM365DscWorkshop'
-                    }
-                )
-            }
-
             Write-Host "Updating application '$($appRegistration.DisplayName)' (Id: $($appRegistration.Id)) with new certificate (thumbprint: $($certificate.Thumbprint))."
-            Update-MgApplication -ApplicationId $appRegistration.Id -BodyParameter $params
+            Add-M365DscApplicationCertificate -ApplicationObjectId $appRegistration.Id -Certificate $certificate
         }
     }
 

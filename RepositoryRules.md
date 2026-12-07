@@ -81,6 +81,14 @@ silently changing the intended boundary.
   to store new passwords in YAML.
 - Synchronize only the public configuration permitted by the selected workload
   contract or documented legacy adapter.
+- Always populate matching public configuration values and available KDBX
+  identifiers in workload YAML, preserving its schema and formatting.
+- Default `CustomizeWorkload` to `false` (including when omitted). Only the two
+  workload configuration files may differ from upstream; runtime assets,
+  dependencies, pipelines and native credential delivery remain unchanged.
+- Require explicit `CustomizeWorkload: true` in operator settings for additional
+  workload adaptations, not for configuration synchronization.
+  Keep KDBX operator-only in both modes; never write live secrets into Git-tracked YAML.
 - For contract v1, workload
   [source/Global/ProjectSettings.yml](source/Global/ProjectSettings.yml) receives
   **`ProjectName` only**. Do not transfer the complete operator settings file.
@@ -122,6 +130,12 @@ silently changing the intended boundary.
   provisioning implementations into them.
 - Provisioning validates interfaces, configures supported environment/pool defaults
   and delivery variables, and creates or wires the pipeline definitions.
+- In configuration-only mode, wire only existing upstream YAML definitions; do not inject
+  missing files or impose shared credential assets. Environment/pool default
+  rewrites, compatibility fixes and delivery variables require customization.
+- Configuration-only publication permits configuration commits and edits, but
+  rejects staged changes or differences from upstream outside the two workload
+  YAML files. Do not reset, force-push, or quietly publish other modifications.
 - A missing manifest selects the existing legacy flat-layout compatibility path.
   An invalid manifest must never silently select that path.
 - Preserve existing layouts and configured upstream URLs while supporting legacy
@@ -145,6 +159,9 @@ silently changing the intended boundary.
   passphrase, or need a runtime database bundle.
 - Deliver worker credentials through native Azure DevOps secret variable groups
   and approved Secure Files.
+- Automatic protected worker delivery and adapted YAML previews require
+  `CustomizeWorkload: true`. In configuration-only mode, the workload's unchanged native
+  credential mechanism remains workload-owned; KDBX is not a worker dependency.
 - Keep operator publishing separate from workload consumption. Workload runtime
   modules must not import operator provisioning helpers.
 - Use the small neutral backend router for shared platform operations rather than

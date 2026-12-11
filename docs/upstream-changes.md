@@ -8,6 +8,7 @@ not confirmed defects and should not be changed without reproducing the issue.
 ## Sampler.DscPipeline
 
 ### SDP-1: Filter composite resource discovery
+- **Status:** Filed; open: [#57](https://github.com/SynEdgy/Sampler.DscPipeline/issues/57)
 
 - **Problem:** The pipeline's `CompileRootConfiguration` enumerates DSC resources across the full module path before selecting the composites used by this project. With class-based Microsoft365DSC resources, that imports every composite and repeatedly parses the Microsoft365DSC classes.
 - **Evidence:** Only the configurations present in the RSOP are needed for compilation. Looking up composite schema files by name avoids loading unrelated resources.
@@ -16,6 +17,7 @@ not confirmed defects and should not be changed without reproducing the issue.
 - **Removal:** Remove the overrides when the pipeline provides equivalent filtered discovery and the default build remains green.
 
 ### SDP-2: Limit resource metadata initialization
+- **Status:** Filed; open: [#58](https://github.com/SynEdgy/Sampler.DscPipeline/issues/58)
 
 - **Problem:** The pipeline initializes metadata for every resource in every module, although the compiled composites use only a small subset.
 - **Evidence:** `Initialize-DscResourceMetaInfo` performs expensive class-resource property discovery; the project can derive the needed resources from its used composites.
@@ -24,6 +26,7 @@ not confirmed defects and should not be changed without reproducing the issue.
 - **Removal:** Replace the private metadata seeding with the upstream resource-filtering API and verify the full build.
 
 ### SDP-3: Select resource modules without enumerating every resource
+- **Status:** Filed; open: [#59](https://github.com/SynEdgy/Sampler.DscPipeline/issues/59)
 
 - **Problem:** `CompressModulesWithChecksum` uses `Get-DscResourceFromModuleInFolder` to identify resource modules. That enumerates resources and imports composites during packaging.
 - **Evidence:** The required module's exported DSC resources and `DscResources` folder structure provide the selection criteria without importing each resource.
@@ -32,6 +35,7 @@ not confirmed defects and should not be changed without reproducing the issue.
 - **Removal:** Delete the task override when the upstream task selects the same module set without the full resource enumeration.
 
 ### SDP-4: Ensure a single DSC engine is selected
+- **Status:** Filed; open: [#55](https://github.com/SynEdgy/Sampler.DscPipeline/issues/55)
 
 - **Problem:** The build can auto-load the Microsoft365DSC compatibility engine before importing the pinned `PSDesiredStateConfiguration` module. The pipeline later sees two modules with the same name.
 - **Evidence:** The `PSDesiredStateConfiguration` and `M365DSC.PSDesiredStateConfiguration` modules both export DSC engine commands. Auto-loading the first matching module on `PSModulePath` can select the compatibility engine.
@@ -42,6 +46,7 @@ not confirmed defects and should not be changed without reproducing the issue.
 ## DscBuildHelpers
 
 ### DBH-1: Initialize metadata for selected composite resources
+- **Status:** Filed; open: [#32](https://github.com/gaelcolas/DscBuildHelpers/issues/32)
 
 - **Problem:** `Initialize-DscResourceMetaInfo` scans the complete module path, which is slow for class-based Microsoft365DSC and can make DscConfig.M365 tests unnecessarily expensive.
 - **Evidence:** The generated composite schemas identify the wrapped resource names and their imported modules. The current helper uses DscBuildHelpers' private metadata functions and variables to seed only the resources used by the build.
@@ -50,6 +55,7 @@ not confirmed defects and should not be changed without reproducing the issue.
 - **Removal:** Replace the private-state workaround when DscBuildHelpers exposes a supported targeted initialization API.
 
 ### DBH-2: Investigate remaining metadata initialization behavior
+- **Status:** Filed as an investigation idea; open: [#33](https://github.com/gaelcolas/DscBuildHelpers/issues/33)
 
 - **Problem:** A separate DscBuildHelpers investigation was recorded, but the available repository evidence does not establish a reproducible defect or a proposed implementation.
 - **Evidence:** The investigation is listed as pending in the project notes; no local workaround or failure case is currently tied to this ID.
@@ -58,6 +64,7 @@ not confirmed defects and should not be changed without reproducing the issue.
 - **Removal:** Close this entry when the investigation is reproduced and either tracked as a confirmed change or ruled out.
 
 ### DBH-3: Apply the verified helper correction
+- **Status:** Filed; open: [#30](https://github.com/gaelcolas/DscBuildHelpers/issues/30)
 
 - **Problem:** A small DscBuildHelpers correction was identified during upstream comparison, but the current repository evidence does not identify its target function or provide enough detail to restate the change safely.
 - **Evidence:** The project notes record a verified diff against upstream `main`; no active local workaround is marked for this ID.
@@ -66,6 +73,7 @@ not confirmed defects and should not be changed without reproducing the issue.
 - **Removal:** Close this entry after the upstream change is merged or the comparison shows it is no longer needed.
 
 ### DBH-4: Unwrap nullable CIM property types
+- **Status:** Filed; open: [#28](https://github.com/gaelcolas/DscBuildHelpers/issues/28)
 
 - **Problem:** `Write-CimPropertyValue` treats `System.Nullable[System.Boolean]` properties on embedded class-based resources as nested instances. It can emit invalid configuration text such as `Nullable`1 { }`.
 - **Evidence:** A scratch build using the Microsoft365DSC 2.x `DefaultUserRolePermissions` embedded property failed to parse the generated block. Unwrapping the nullable type with `[System.Nullable]::GetUnderlyingType()` allowed the generated MOFs to compile.
@@ -110,6 +118,7 @@ not confirmed defects and should not be changed without reproducing the issue.
 - **Removal:** Remove the patch after an upstream release handles omitted values without changing existing tenant policy, then verify both existing-policy and missing-policy deployments.
 
 ### M365PSDSC-1: Avoid a competing DSC engine module
+- **Status:** Filed; open: [#32](https://github.com/Microsoft365DSC/PSDesiredStateConfiguration/issues/32)
 
 - **Problem:** Microsoft365DSC 2.x brings `M365DSC.PSDesiredStateConfiguration`, which registers a compatibility module also named `PSDesiredStateConfiguration`. Loading it before the pinned DSC engine can leave two same-named modules in the session.
 - **Evidence:** The build's module path can auto-load the compatibility engine first; a later import of the pinned engine then produces duplicate module results and breaks pipeline code that expects one module.
@@ -118,6 +127,7 @@ not confirmed defects and should not be changed without reproducing the issue.
 - **Removal:** Remove the explicit engine-selection helper once the engine and pipeline no longer load competing same-named modules.
 
 ### M365PSDSC-2: Investigate class-resource compilation performance
+- **Status:** Filed as an investigation idea; open: [#33](https://github.com/Microsoft365DSC/PSDesiredStateConfiguration/issues/33)
 
 - **Problem:** Repeated imports of composites containing `Import-DscResource -ModuleName Microsoft365DSC` repeatedly parse the class-based resource definitions.
 - **Evidence:** Measurements in the project notes found that each import reparses the class files; the engine's fast host does not support composite resources.
@@ -126,6 +136,7 @@ not confirmed defects and should not be changed without reproducing the issue.
 - **Removal:** Close when an upstream-supported path is available and its output is equivalent in a full build.
 
 ### M365PSDSC-3: Investigate generated schema compatibility
+- **Status:** Filed as an investigation; open: [#34](https://github.com/Microsoft365DSC/PSDesiredStateConfiguration/issues/34)
 
 - **Problem:** Compatibility between Microsoft365DSC 2.x class schemas and composites generated by DscConfig.M365 has not been fully established.
 - **Evidence:** The project notes record schema drift between the tested engine and the available composite release; resource-level differences are tracked separately under DC365-1.

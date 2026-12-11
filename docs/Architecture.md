@@ -25,7 +25,25 @@ Matching public YAML values and available KDBX identifiers are always populated,
 independently of this setting, using the workload's original template schema and
 formatting. Public operator settings remain authoritative in operator YAML;
 KDBX supplies discovered IDs and thumbprints, not a competing settings snapshot.
+The operator and workload files are independent schemas despite sharing filenames.
+Existing workload YAML defines which fields and identities can be filled; it is not
+validated against the operator schema or reshaped to match an earlier Git revision.
+Workload-only fields, comments, formatting and identity lists remain intact.
+The selected Git revision supplies a missing workload file and known credential
+placeholders, not a schema-equality requirement.
 PATs, passwords and application secrets retain placeholders in Git-tracked YAML.
+If an existing local credential scalar contains plaintext, synchronization restores
+its placeholder from the selected GitHub revision (or local `HEAD` when no selected
+revision exists), preserving other values, comments and formatting. Recovery requires
+an original placeholder at the same mapping path; missing or unsafe originals still
+fail validation. Rotate exposed credentials: recovery does not remove Git history.
+On the first bootstrap run, missing PAT and worker credentials are collected through
+validated secure prompts and saved in KDBX. Application registration uses tenants
+from the operator `source/Global/Azure.yml`, not from workload YAML. It creates or
+reuses the deployment's applications and certificates and stores their metadata
+and private material in KDBX. Initial workload filling can precede registration;
+later Azure DevOps configuration fills the available identifiers and certificate
+thumbprints into existing workload fields. Private credentials never enter public YAML.
 An omitted setting or `CustomizeWorkload: false` publishes these configuration
 updates without changing upstream pipelines, dependencies, build hooks, or runtime
 assets. KDBX stays operator-only.

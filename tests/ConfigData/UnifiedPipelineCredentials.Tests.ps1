@@ -539,6 +539,111 @@ Environments:
         Should -Invoke Get-M365DscPipelineEnvironmentMetadata -Times 1 -Exactly
     }
 
+    It 'Restores original credential placeholders while preserving other local template edits' {
+        $settings.ProjectName = 'CurrentProject'
+        $settings | ConvertTo-Yaml | Set-Content "$configurationDirectory\ProjectSettings.yml"
+        $azure | ConvertTo-Yaml | Set-Content "$configurationDirectory\Azure.yml"
+        New-Item -ItemType Directory -Path "$target\source\Global" -Force | Out-Null
+        $projectText = "# Original template`nProjectName: OriginalProject`nPersonalAccessToken: '<PAT>' # protected`nBuildAgents:`n  Password: '<Password>'`nCustomProperty: upstream`n"
+        [IO.File]::WriteAllText("$target\source\Global\ProjectSettings.yml", $projectText)
+        git init --quiet --initial-branch=main $target
+        git -C $target add --all
+        git -C $target -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m 'Original template' `
+            -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not commit the original YAML fixture.' }
+        git -C $target update-ref refs/bootstrap/github-selected HEAD
+        if ($LASTEXITCODE -ne 0) { throw 'Could not record the selected YAML fixture revision.' }
+        $localText = $projectText.Replace('<PAT>', 'synthetic-plaintext-pat').
+            Replace('<Password>', 'synthetic-plaintext-password').Replace('upstream', 'local-edit')
+        [IO.File]::WriteAllText("$target\source\Global\ProjectSettings.yml", $localText)
+        git -C $target add --all
+        git -C $target -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m 'Synthetic legacy configuration' `
+            -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not commit the synthetic legacy YAML fixture.' }
+
+        Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target
+
+        $expected = $projectText.Replace('OriginalProject', 'CurrentProject').Replace('upstream', 'local-edit')
+        [IO.File]::ReadAllText("$target\source\Global\ProjectSettings.yml") | Should -BeExactly $expected
+        $null = Update-M365DscYamlScalarValues -Text $expected -Values @{}
+    }
+
+    It 'Does not restore credentials from an unsafe or missing original placeholder: <TemplateCredential>' -ForEach @(
+        @{ TemplateCredential = 'synthetic-upstream-plaintext' }
+        @{ TemplateCredential = $null }
+    ) {
+        $template = if ($null -eq $TemplateCredential) { @{} } else { @{ PersonalAccessToken = $TemplateCredential } }
+        { Update-M365DscYamlScalarValues -Text 'PersonalAccessToken: synthetic-local-plaintext' -Values @{} -CredentialTemplateValues $template } |
+            Should -Throw '*credential placeholder*'
+    }
+
+    It 'Restores identity credential placeholders by name rather than sequence position' {
+        $text = "Identities:`n- Name: Export`n  ApplicationSecret: 'synthetic-export-secret'`n- Name: Setup`n  ApplicationSecret: 'synthetic-setup-secret'`n"
+        $template = @{ Identities = @(
+            @{ Name = 'Setup'; ApplicationSecret = '<SetupSecret>' }
+            @{ Name = 'Export'; ApplicationSecret = '<ExportSecret>' }
+        ) }
+
+        $updated = Update-M365DscYamlScalarValues -Text $text -Values @{} -CredentialTemplateValues $template
+
+        $expected = $text.Replace('synthetic-export-secret', '<ExportSecret>').
+            Replace('synthetic-setup-secret', '<SetupSecret>')
+        $updated | Should -BeExactly $expected
+    }
+
+    It 'Fills public values before registration and KDBX identifiers afterwards without changing either schema' {
+        $settings.ProjectName = 'CurrentProject'
+        $settings.CustomizeWorkload = $false
+        $settings | ConvertTo-Yaml | Set-Content "$configurationDirectory\ProjectSettings.yml"
+        $azure | ConvertTo-Yaml | Set-Content "$configurationDirectory\Azure.yml"
+        $operatorSettings = [IO.File]::ReadAllText("$configurationDirectory\ProjectSettings.yml")
+        $operatorAzure = [IO.File]::ReadAllText("$configurationDirectory\Azure.yml")
+        New-Item -ItemType Directory -Path "$target\source\Global" -Force | Out-Null
+        $projectTemplate = "# Workload settings`nProjectName: '<ProjectName>'`nWorkloadOnly: preserve-me`n"
+        $tenantTemplate = @'
+# Workload tenants
+Environments:
+  Dev:
+    AzTenantName: '<TenantFQDN>'
+    AzTenantId: <TenantId>
+    Identities:
+    - Name: M365DscExportApplication
+      ApplicationId: <ApplicationId>
+      CertificateThumbprint: '<Thumbprint>'
+      ApplicationSecret: <ApplicationSecret>
+'@
+        [IO.File]::WriteAllText("$target\source\Global\ProjectSettings.yml", $projectTemplate)
+        [IO.File]::WriteAllText("$target\source\Global\Azure.yml", $tenantTemplate)
+        Mock Get-M365DscPipelineEnvironmentMetadata { $null }
+
+        Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target -IncludeMetadata
+
+        $firstTenant = $tenantTemplate.Replace('<TenantFQDN>', 'synthetic.onmicrosoft.com')
+        [IO.File]::ReadAllText("$target\source\Global\Azure.yml") | Should -BeExactly $firstTenant
+        Mock Get-M365DscPipelineEnvironmentMetadata {
+            @{
+                AzTenantName = 'synthetic.onmicrosoft.com'
+                AzTenantId = '11111111-2222-3333-4444-555555555555'
+                Identities = @(@{
+                    Name = 'M365DscExportApplication'
+                    ApplicationId = '22222222-3333-4444-5555-666666666666'
+                    CertificateThumbprint = ('B' * 40)
+                    ApplicationSecret = 'synthetic-private-secret'
+                })
+            }
+        }
+
+        Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target -IncludeMetadata
+
+        $expectedTenant = $firstTenant.Replace('<TenantId>', '11111111-2222-3333-4444-555555555555').
+            Replace('<ApplicationId>', '22222222-3333-4444-5555-666666666666').Replace('<Thumbprint>', ('B' * 40))
+        [IO.File]::ReadAllText("$target\source\Global\Azure.yml") | Should -BeExactly $expectedTenant
+        [IO.File]::ReadAllText("$target\source\Global\ProjectSettings.yml") |
+            Should -BeExactly $projectTemplate.Replace('<ProjectName>', 'CurrentProject')
+        [IO.File]::ReadAllText("$configurationDirectory\ProjectSettings.yml") | Should -BeExactly $operatorSettings
+        [IO.File]::ReadAllText("$configurationDirectory\Azure.yml") | Should -BeExactly $operatorAzure
+    }
+
     It 'Rejects existing plaintext secrets in unmapped target sections before writing either YAML file' {
         $settings.ProjectName = 'ChangedProject'
         $settings | ConvertTo-Yaml | Set-Content "$configurationDirectory\ProjectSettings.yml"
@@ -568,7 +673,37 @@ Environments:
         Should -Invoke git -Times 0
     }
 
-    It 'Handles previous bootstrap schema recovery: <PreviousCopy>' -ForEach @(
+    It 'Preserves the workload identity schema independently of upstream and operator schemas: <MissingPosition>' -ForEach @(
+        @{ MissingPosition = 'First' }
+        @{ MissingPosition = 'Last' }
+    ) {
+        $settings | ConvertTo-Yaml | Set-Content "$configurationDirectory\ProjectSettings.yml"
+        $azure | ConvertTo-Yaml | Set-Content "$configurationDirectory\Azure.yml"
+        New-Item -ItemType Directory -Path "$target\source\Global" -Force | Out-Null
+        $export = "    - Name: M365DscExportApplication`n      ApplicationId: <ExportId>`n"
+        $managed = "    - Name: ManagedIdentity`n      IsManagedIdentity: true`n      ApplicationId: <ManagedId>`n"
+        $header = "# Upstream template`nEnvironments:`n  Dev:`n    AzTenantName: <TenantFQDN>`n    AzTenantId: <TenantId>`n    HasExchangeOnline: false`n    HasSharePointOnline: false`n    Identities:`n"
+        $original = $header + $(if ($MissingPosition -eq 'First') { $managed + $export } else { $export + $managed })
+        $tenantPath = "$target\source\Global\Azure.yml"
+        [IO.File]::WriteAllText($tenantPath, $original)
+        git init --quiet --initial-branch=main $target
+        git -C $target add --all
+        git -C $target -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m 'Original tenant template' `
+            -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not commit the original tenant fixture.' }
+        $tenantId = '11111111-2222-3333-4444-555555555555'
+        $exportId = '22222222-3333-4444-5555-666666666666'
+        $current = ($header + $export + "      WorkloadOnly: keep-me # custom field`n").
+            Replace('<TenantId>', $tenantId).Replace('<ExportId>', $exportId)
+        [IO.File]::WriteAllText($tenantPath, $current)
+
+        Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target
+
+        $expected = $current.Replace('<TenantFQDN>', 'synthetic.onmicrosoft.com')
+        [IO.File]::ReadAllText($tenantPath) | Should -BeExactly $expected
+    }
+
+    It 'Fills existing workload settings without replacing their schema: <PreviousCopy>' -ForEach @(
         @{ PreviousCopy = 'Exact' }
         @{ PreviousCopy = 'WithoutGithubLocalPath' }
         @{ PreviousCopy = 'CustomProperty' }
@@ -601,12 +736,13 @@ Environments:
         }
         $previousSettings | ConvertTo-Yaml | Set-Content "$target\source\Global\ProjectSettings.yml"
 
-        if ($PreviousCopy -in 'CustomProperty', 'MissingProjectName', 'InvalidBuildAgents')
+        $previousTenantText = [IO.File]::ReadAllText("$target\source\Global\Azure.yml")
+        if ($PreviousCopy -eq 'InvalidBuildAgents')
         {
             $previousProjectText = [IO.File]::ReadAllText("$target\source\Global\ProjectSettings.yml")
             $previousTenantText = [IO.File]::ReadAllText("$target\source\Global\Azure.yml")
             { Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target } |
-                Should -Throw '*differs from the original schema*'
+                Should -Throw '*Cannot replace a workload scalar*'
             [IO.File]::ReadAllText("$target\source\Global\ProjectSettings.yml") | Should -BeExactly $previousProjectText
             [IO.File]::ReadAllText("$target\source\Global\Azure.yml") | Should -BeExactly $previousTenantText
             return
@@ -614,10 +750,16 @@ Environments:
 
         Sync-M365DscPipelinePublicConfiguration -SourceRoot $source -TargetRoot $target
 
-        [IO.File]::ReadAllText("$target\source\Global\ProjectSettings.yml") |
-            Should -BeExactly $projectText.Replace('<ProjectName>', 'CurrentProject')
+        $filledSettings = Get-Content "$target\source\Global\ProjectSettings.yml" -Raw | ConvertFrom-Yaml
+        $filledSettings.Count | Should -Be $previousSettings.Count
+        foreach ($key in $previousSettings.Keys)
+        {
+            $filledSettings.Contains($key) | Should -BeTrue
+        }
+        if ($PreviousCopy -eq 'CustomProperty') { $filledSettings.CustomProperty | Should -Be 'keep-custom-edit' }
+        if ($PreviousCopy -eq 'MissingProjectName') { $filledSettings.Contains('ProjectName') | Should -BeFalse }
         [IO.File]::ReadAllText("$target\source\Global\Azure.yml") |
-            Should -BeExactly $tenantText.Replace('<TenantFQDN>', 'synthetic.onmicrosoft.com')
+            Should -BeExactly $previousTenantText
     }
 }
 

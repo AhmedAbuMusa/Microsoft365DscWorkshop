@@ -361,7 +361,18 @@ Microsoft Graph token with the candidate before promoting it to the active
 `Certificate/...` record. The token is not displayed or persisted.
 The pending record is removed only after active-record persistence succeeds.
 On validation failure the active record remains unchanged and the staged record
-is retained for retry. Entra propagation delays may require retrying the command.
+is retained for retry. On retry, registration resolves the target application by
+its client ID and ensures the staged public certificate is registered before
+requesting a token. It reuses the staged private key, does not append duplicate
+public keys, and preserves existing Entra credentials. If this repair fails, the
+pending record is retained and the active record remains unchanged.
+Token validation allows for Entra propagation: only HTTP 401 responses containing
+`AADSTS700027` with the reason `The key was not found` are retried. It makes up to
+13 attempts, with a warning and a 10-second delay between attempts (up to two
+minutes of retry delays), signing a fresh assertion each time. Other failures
+stop immediately. If retries are exhausted, the original error is surfaced and
+the pending record remains available for a later retry; active credentials are
+not changed.
 
 **Replacement is not retirement or S360 closure.** After promotion:
 

@@ -11,6 +11,15 @@ function Add-M365DscApplicationCertificate
     }
     $application = Get-MgApplication -ApplicationId $ApplicationObjectId -Property KeyCredentials -ErrorAction Stop
     if (-not $application) { throw 'Graph did not return the application; existing credentials were not changed.' }
+    $publicKey = $Certificate.Export('Cert')
+    foreach ($key in $application.KeyCredentials)
+    {
+        if ($key.Key -and $key.Type -eq 'AsymmetricX509Cert' -and $key.Usage -eq 'Verify' -and
+            [Convert]::ToBase64String($key.Key) -eq [Convert]::ToBase64String($publicKey))
+        {
+            return
+        }
+    }
     $keys = @(foreach ($key in $application.KeyCredentials)
     {
         if (-not $key.Key) { throw "Cannot preserve existing certificate '$($key.KeyId)': Graph did not return its public key. No credentials were replaced." }
@@ -27,7 +36,7 @@ function Add-M365DscApplicationCertificate
     $keys += @{
         type = 'AsymmetricX509Cert'
         usage = 'Verify'
-        key = $Certificate.Export('Cert')
+        key = $publicKey
         displayName = 'GeneratedByM365DscWorkshop'
         startDateTime = $Certificate.NotBefore.ToUniversalTime()
         endDateTime = $Certificate.NotAfter.ToUniversalTime()
@@ -52,26 +61,48 @@ function Test-M365DscCertificateAuthentication
     {
         $encode = { param([byte[]]$Bytes) [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+','-').Replace('/','_') }
         $endpoint = "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token"
-        $now = [DateTimeOffset]::UtcNow
-        $header = @{ alg = 'RS256'; typ = 'JWT'; x5t = (& $encode $certificate.GetCertHash()) } | ConvertTo-Json -Compress
-        $claims = @{
-            aud = $endpoint; iss = $ApplicationId; sub = $ApplicationId
-            jti = [Guid]::NewGuid().ToString()
-            nbf = $now.AddMinutes(-1).ToUnixTimeSeconds()
-            exp = $now.AddMinutes(5).ToUnixTimeSeconds()
-        } | ConvertTo-Json -Compress
-        $unsigned = (& $encode ([Text.Encoding]::UTF8.GetBytes($header))) + '.' + (& $encode ([Text.Encoding]::UTF8.GetBytes($claims)))
         $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($certificate)
-        $signature = $rsa.SignData([Text.Encoding]::UTF8.GetBytes($unsigned),
-            [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
-        $assertion = $unsigned + '.' + (& $encode $signature)
-        $token = Invoke-RestMethod -Method Post -Uri $endpoint -ContentType 'application/x-www-form-urlencoded' -Body @{
-            client_id = $ApplicationId
-            scope = 'https://graph.microsoft.com/.default'
-            grant_type = 'client_credentials'
-            client_assertion_type = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
-            client_assertion = $assertion
-        } -ErrorAction Stop
+        $maxAttempts = 13
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++)
+        {
+            $now = [DateTimeOffset]::UtcNow
+            $header = @{ alg = 'RS256'; typ = 'JWT'; x5t = (& $encode $certificate.GetCertHash()) } | ConvertTo-Json -Compress
+            $claims = @{
+                aud = $endpoint; iss = $ApplicationId; sub = $ApplicationId
+                jti = [Guid]::NewGuid().ToString()
+                nbf = $now.AddMinutes(-1).ToUnixTimeSeconds()
+                exp = $now.AddMinutes(5).ToUnixTimeSeconds()
+            } | ConvertTo-Json -Compress
+            $unsigned = (& $encode ([Text.Encoding]::UTF8.GetBytes($header))) + '.' + (& $encode ([Text.Encoding]::UTF8.GetBytes($claims)))
+            $signature = $rsa.SignData([Text.Encoding]::UTF8.GetBytes($unsigned),
+                [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            $assertion = $unsigned + '.' + (& $encode $signature)
+            try
+            {
+                $token = Invoke-RestMethod -Method Post -Uri $endpoint -ContentType 'application/x-www-form-urlencoded' -Body @{
+                    client_id = $ApplicationId
+                    scope = 'https://graph.microsoft.com/.default'
+                    grant_type = 'client_credentials'
+                    client_assertion_type = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
+                    client_assertion = $assertion
+                } -ErrorAction Stop
+                break
+            }
+            catch
+            {
+                if ($attempt -eq $maxAttempts -or
+                    $_.Exception -isnot [Microsoft.PowerShell.Commands.HttpResponseException] -or
+                    $_.Exception.Response.StatusCode -ne [Net.HttpStatusCode]::Unauthorized -or
+                    -not $_.ErrorDetails -or
+                    $_.ErrorDetails.Message -notmatch '\bAADSTS700027\b' -or
+                    $_.ErrorDetails.Message -notmatch 'Reason\s*-\s*The key was not found\.')
+                {
+                    throw
+                }
+                Write-Warning "Entra has not recognized the registered certificate for application '$ApplicationId' yet (attempt $attempt/$maxAttempts). Retrying in 10 seconds; active credentials remain unchanged."
+                Start-Sleep -Seconds 10
+            }
+        }
         if (-not $token.access_token) { throw 'Replacement certificate authentication did not return an access token; the active KDBX certificate was not changed.' }
     }
     finally
@@ -125,7 +156,8 @@ function Set-M365DscRegistrationCertificate
                 Set-M365DscSecret -Name $history -Value $old.Password -Attachment $old.Pfx
             }
         }
-        if (-not (Test-M365DscSecret $pendingRecord))
+        $resumePendingCertificate = Test-M365DscSecret $pendingRecord
+        if (-not $resumePendingCertificate)
         {
             $application = New-M365DscIdentity -Name $ApplicationName -GenereateCertificate -PassThru
             $certificate = Get-Item -LiteralPath "Cert:\LocalMachine\My\$($application.CertificateThumbprint)" -ErrorAction Stop
@@ -148,6 +180,22 @@ function Set-M365DscRegistrationCertificate
         if (($candidate.NotAfter - $candidate.NotBefore).TotalDays -gt 380)
         {
             throw "Pending certificate '$pendingRecord' exceeds the 380-day validity limit; review the staged record before retrying."
+        }
+        if ($resumePendingCertificate)
+        {
+            $applications = @(Get-MgApplication -Filter "appId eq '$ApplicationId'" -Property Id -ErrorAction Stop)
+            if ($applications.Count -ne 1 -or -not $applications[0].Id)
+            {
+                throw "Cannot uniquely resolve application '$ApplicationId' to recover pending certificate '$pendingRecord'. No active credentials were changed."
+            }
+            $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
+                $candidate.Pfx, $candidate.Password,
+                [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
+            try
+            {
+                Add-M365DscApplicationCertificate -ApplicationObjectId $applications[0].Id -Certificate $certificate
+            }
+            finally { $certificate.Dispose() }
         }
         Test-M365DscCertificateAuthentication -TenantId $TenantId -ApplicationId $ApplicationId -StoredCertificate $candidate
         Set-M365DscSecret -Name $record -Value $candidate.Password -Attachment $candidate.Pfx

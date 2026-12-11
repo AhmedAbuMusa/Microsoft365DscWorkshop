@@ -83,6 +83,13 @@ silently changing the intended boundary.
   contract or documented legacy adapter.
 - Always populate matching public configuration values and available KDBX
   identifiers in workload YAML, preserving its schema and formatting.
+- Operator and workload YAML schemas are independent despite matching filenames.
+  Fill existing workload fields from operator YAML and KDBX; do not require schema
+  equality or replace workload-only fields or identity lists to match operator YAML
+  or a historical Git revision.
+- On first bootstrap, generate application registrations and certificates against
+  tenants defined in operator YAML and store credentials in KDBX. Collect missing
+  operator secrets such as the Azure DevOps PAT through validated secure prompts.
 - Default `CustomizeWorkload` to `false` (including when omitted). Only the two
   workload configuration files may differ from upstream; runtime assets,
   dependencies, pipelines and native credential delivery remain unchanged.
@@ -98,9 +105,12 @@ silently changing the intended boundary.
 
 ## 4. Public tenant YAML
 
-- In [source/Global/Azure.yml](source/Global/Azure.yml), each environment contains
+- In operator [source/Global/Azure.yml](source/Global/Azure.yml), each environment contains
   only `AzTenantName`, `HasSharePointOnline`, `HasExchangeOnline`, and `Identities`.
 - Each identity under `Identities` contains only `Name`.
+- These operator schema restrictions do not apply to workload YAML. Existing
+  workload identifier fields may be populated from KDBX; secret placeholders remain
+  placeholders and no plaintext credentials are published.
 - Keep the workload flags as unquoted YAML Booleans: `true` or `false`, not strings.
   Missing or invalid flags must produce a field-specific validation error.
 - Do not persist discovered tenant IDs, subscription IDs, application/client IDs,

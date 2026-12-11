@@ -1,31 +1,8 @@
 . "$PSScriptRoot\WorkloadContract.ps1"
 
-function Test-M365DscYamlShape
-{
-    param($Template, $Current, [switch]$Exact)
-    if ($Template -is [Collections.IDictionary])
-    {
-        if ($Current -isnot [Collections.IDictionary] -or ($Exact -and $Template.Count -ne $Current.Count)) { return $false }
-        foreach ($key in $Template.Keys)
-        {
-            if (-not $Current.Contains($key) -or -not (Test-M365DscYamlShape $Template[$key] $Current[$key] -Exact:$Exact)) { return $false }
-        }
-    }
-    elseif ($Template -is [Collections.IList])
-    {
-        if ($Current -isnot [Collections.IList] -or $Current.Count -lt $Template.Count -or ($Exact -and $Current.Count -ne $Template.Count)) { return $false }
-        for ($index = 0; $index -lt $Template.Count; $index++)
-        {
-            if (-not (Test-M365DscYamlShape $Template[$index] $Current[$index] -Exact:$Exact)) { return $false }
-        }
-    }
-    elseif ($Current -is [Collections.IDictionary] -or $Current -is [Collections.IList]) { return $false }
-    return $true
-}
-
 function Get-M365DscWorkloadYamlTemplate
 {
-    param([string]$RepositoryRoot, [string]$RelativePath, [string]$SourceText, [string]$FallbackText)
+    param([string]$RepositoryRoot, [string]$RelativePath, [string]$FallbackText)
     $path = Join-Path $RepositoryRoot $RelativePath.Replace('/', '\')
     $current = if (Test-Path -LiteralPath $path -PathType Leaf) { [IO.File]::ReadAllText($path) } else { $null }
     if (Test-Path -LiteralPath (Join-Path $RepositoryRoot '.git'))
@@ -60,27 +37,7 @@ function Get-M365DscWorkloadYamlTemplate
                 finally { $process.Dispose() }
                 if ($null -eq $current) { return $original }
                 $originalData = ConvertFrom-Yaml -Yaml $original -ErrorAction Stop
-                $currentData = ConvertFrom-Yaml -Yaml $current -ErrorAction Stop
-                if (-not (Test-M365DscYamlShape $originalData $currentData))
-                {
-                    $sourceData = ConvertFrom-Yaml -Yaml $SourceText -ErrorAction Stop
-                    if ($RelativePath -match '(^|/)source/Global/ProjectSettings\.yml$' -and
-                        $sourceData -is [Collections.IDictionary] -and $currentData -is [Collections.IDictionary])
-                    {
-                        foreach ($optionalKey in 'GithubLocalPath', 'CustomizeWorkload')
-                        {
-                            if (-not $currentData.Contains($optionalKey)) { $sourceData.Remove($optionalKey) }
-                        }
-                    }
-                    $oldProjection = $currentData -is [Collections.IDictionary] -and
-                        $currentData.Count -eq 1 -and $currentData.Contains('ProjectName')
-                    if (-not $oldProjection -and -not (Test-M365DscYamlShape $sourceData $currentData -Exact))
-                    {
-                        throw "Workload YAML '$RelativePath' differs from the original schema and is not a previous bootstrap copy. Restore its template manually to avoid discarding custom edits."
-                    }
-                    Write-Host "Restoring the original workload schema for '$RelativePath' before updating its values." -ForegroundColor Yellow
-                    return $original
-                }
+                return Update-M365DscYamlScalarValues -Text $current -Values @{} -CredentialTemplateValues $originalData
             }
         }
     }
@@ -145,7 +102,7 @@ function Get-M365DscPipelineEnvironmentMetadata
 
 function Update-M365DscYamlScalarValues
 {
-    param([string]$Text, [Collections.IDictionary]$Values)
+    param([string]$Text, [Collections.IDictionary]$Values, [Collections.IDictionary]$CredentialTemplateValues)
     $stream = [YamlDotNet.RepresentationModel.YamlStream]::new()
     $reader = [IO.StringReader]::new($Text)
     try { $stream.Load($reader) }
@@ -156,7 +113,7 @@ function Update-M365DscYamlScalarValues
     }
     $edits = [Collections.Generic.List[object]]::new()
     $serializer = [YamlDotNet.Serialization.SerializerBuilder]::new().Build()
-    function Update-Node($Node, $Value)
+    function Update-Node($Node, $Value, $TemplateValue)
     {
         if ($Node -is [YamlDotNet.RepresentationModel.YamlMappingNode])
         {
@@ -164,18 +121,26 @@ function Update-M365DscYamlScalarValues
             foreach ($entry in $Node.Children.GetEnumerator())
             {
                 $key = $entry.Key.Value
+                $templateChild = $null
+                if ($TemplateValue -is [Collections.IDictionary] -and $TemplateValue.Contains($key)) { $templateChild = $TemplateValue[$key] }
                 if ($key -match '(?i)(password|personalaccesstoken|applicationsecret|clientsecret|privatekey|pfx|accesstoken|refreshtoken)')
                 {
                     if ($entry.Value -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or
                         ($entry.Value.Value -and $entry.Value.Value -notmatch '^(<.+>|\$\(.+\)|\$\{\{.+\}\})$'))
                     {
-                        throw "Workload YAML property '$key' must retain a credential placeholder, not a plaintext secret."
+                        if ($entry.Value -isnot [YamlDotNet.RepresentationModel.YamlScalarNode] -or
+                            $templateChild -isnot [string] -or $templateChild -notmatch '^(<.+>|\$\(.+\)|\$\{\{.+\}\})$')
+                        {
+                            throw "Workload YAML property '$key' must retain a credential placeholder, not a plaintext secret."
+                        }
+                        Update-Node $entry.Value $templateChild $null
+                        Write-Warning "Restoring the original credential placeholder for '$key'. Rotate any previously exposed credential; existing Git history is not removed."
                     }
                     continue
                 }
                 $childValue = $null
                 if ($Value -is [Collections.IDictionary] -and $Value.Contains($key)) { $childValue = $Value[$key] }
-                Update-Node $entry.Value $childValue
+                Update-Node $entry.Value $childValue $templateChild
             }
         }
         elseif ($Node -is [YamlDotNet.RepresentationModel.YamlSequenceNode])
@@ -187,6 +152,7 @@ function Update-M365DscYamlScalarValues
             $sourceNames = @($items | Where-Object { $_ -is [Collections.IDictionary] } | ForEach-Object { $_.Name })
             $unmatchedSource = @($items | Where-Object { $_ -is [Collections.IDictionary] -and $_.Name -notin $targetNames })
             $unmatchedTarget = @($targetNames | Where-Object { $_ -notin $sourceNames })
+            $templateItems = @($TemplateValue)
             for ($index = 0; $index -lt $Node.Children.Count; $index++)
             {
                 $child = $Node.Children[$index]
@@ -200,9 +166,16 @@ function Update-M365DscYamlScalarValues
                     {
                         $matches = @($unmatchedSource[0])
                     }
-                    Update-Node $child $(if ($matches.Count) { $matches[0] } else { $null })
+                    $templateMatches = @($templateItems | Where-Object { $_ -is [Collections.IDictionary] -and $_.Name -eq $name })
+                    if ($templateMatches.Count -gt 1) { throw "Ambiguous original workload identity '$name'." }
+                    Update-Node $child $(if ($matches.Count) { $matches[0] } else { $null }) `
+                        $(if ($templateMatches.Count) { $templateMatches[0] } else { $null })
                 }
-                else { Update-Node $child $(if ($index -lt $items.Count) { $items[$index] } else { $null }) }
+                else
+                {
+                    Update-Node $child $(if ($index -lt $items.Count) { $items[$index] } else { $null }) `
+                        $(if ($index -lt $templateItems.Count) { $templateItems[$index] } else { $null })
+                }
             }
         }
         elseif ($null -ne $Value -and $Node -is [YamlDotNet.RepresentationModel.YamlScalarNode])
@@ -225,7 +198,7 @@ function Update-M365DscYamlScalarValues
             $edits.Add(@{ Start = $Node.Start.Index; Length = $Node.End.Index - $Node.Start.Index; Text = $replacement })
         }
     }
-    Update-Node $stream.Documents[0].RootNode $Values
+    Update-Node $stream.Documents[0].RootNode $Values $CredentialTemplateValues
     foreach ($edit in @($edits | Sort-Object Start -Descending))
     {
         $Text = $Text.Remove($edit.Start, $edit.Length).Insert($edit.Start, $edit.Text)
@@ -310,7 +283,7 @@ function Sync-M365DscPipelinePublicConfiguration
         } else { $sourceText }
         $relativePath = "$($contract.Prefix)source/Global/$name.yml"
         $template = Get-M365DscWorkloadYamlTemplate -RepositoryRoot $TargetRoot -RelativePath $relativePath `
-            -SourceText $sourceText -FallbackText $fallback
+            -FallbackText $fallback
         if ($name -eq 'Azure' -and $IncludeMetadata)
         {
             $targetAzure = ConvertFrom-Yaml -Yaml $template -ErrorAction Stop

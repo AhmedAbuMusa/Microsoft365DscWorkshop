@@ -37,7 +37,7 @@ Describe '<Runner> pipeline branch selection' -ForEach @(
         Mock New-DatumStructure {
             @{ Global = @{
                 ProjectSettings = $settings
-                Azure = @{ Environments = @{ Dev = @{}; Test = @{}; Prod = @{} } }
+                Azure = @{ Environments = @{ Dev = @{ AzTenantName = 'dev.example.test' }; Test = @{}; Prod = @{} } }
             } }
         }
         Mock Get-M365DscProjectSecrets { $Datum }
@@ -81,13 +81,15 @@ Describe '<Runner> pipeline branch selection' -ForEach @(
     }
 
     It 'Uses an explicit branch for every request, including the deferred delta report' {
-        & $scriptPath -PipelineNames export,deltaReport -PipelineBranch 'feature/workload' -Confirm:$false
+        & $scriptPath -PipelineNames export,deltaReport -PipelineBranch 'feature/workload' -SourceTenant 'dev.example.test' -Confirm:$false
 
         $queuedBodies.Count | Should -Be 2
         foreach ($body in $queuedBodies)
         {
             $body.resources.repositories.self.refName | Should -Be 'refs/heads/feature/workload'
         }
+        $queuedBodies[0].templateParameters | Should -BeNullOrEmpty
+        $queuedBodies[1].templateParameters.sourceTenant | Should -Be 'dev.example.test'
         Should -Invoke Read-Host -Times 0 -Exactly
         Should -Invoke Get-VSTeamGitRepository -Times 1 -Exactly -ParameterFilter {
             $Name -eq 'configured-workload' -and $ProjectName -eq 'synthetic-project'
@@ -95,6 +97,23 @@ Describe '<Runner> pipeline branch selection' -ForEach @(
         Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
             $Object -eq 'Pipeline repository: synthetic-org/synthetic-project/configured-workload (configured-repository-id).'
         }
+    }
+
+    It 'prompts for the delta report source and passes it only to that pipeline' {
+        Mock Read-Host { '1' } -ParameterFilter { $Prompt -like 'Select delta report source tenant*' }
+
+        & $scriptPath -PipelineNames export,deltaReport -PipelineBranch 'feature/workload' -Confirm:$false
+
+        $queuedBodies.Count | Should -Be 2
+        $queuedBodies[0].templateParameters | Should -BeNullOrEmpty
+        $queuedBodies[1].templateParameters.sourceTenant | Should -Be 'dev.example.test'
+    }
+
+    It 'rejects an unconfigured source tenant without queueing pipelines' {
+        { & $scriptPath -PipelineNames export,deltaReport -PipelineBranch 'feature/workload' `
+                -SourceTenant 'other.example.test' -Confirm:$false } |
+            Should -Throw '*not configured in Azure.yml*'
+        $queuedBodies.Count | Should -Be 0
     }
 
     It 'Rejects a pipeline pointing at the development or another repository before queueing any runs' -ForEach @(
@@ -406,7 +425,7 @@ Describe 'Parallel pipeline dependency scheduling' {
         $failedId = 4
         Mock Import-Module {}
         Mock New-DatumStructure {
-            @{ Global = @{ ProjectSettings = @{
+            @{ Global = @{ Azure = @{ Environments = @{ Dev = @{ AzTenantName = 'dev.example.test' } } }; ProjectSettings = @{
                 OrganizationName = 'synthetic-org'; ProjectName = 'synthetic-project'
                 RepositoryName = 'configured-workload'; PersonalAccessToken = 'synthetic-pat'
             } } }
@@ -474,7 +493,7 @@ Describe 'Parallel pipeline dependency scheduling' {
     }
 
     It 'Waits for writer success in reverse input order while retaining independent parallel queues' {
-        & $scriptPath -PipelineNames test,reapply,push,deltaReport,export,build -PipelineBranch feature/workload -PollIntervalSeconds 1 -Confirm:$false
+        & $scriptPath -PipelineNames test,reapply,push,deltaReport,export,build -PipelineBranch feature/workload -SourceTenant 'dev.example.test' -PollIntervalSeconds 1 -Confirm:$false
 
         $events.IndexOf('queue:5') | Should -BeGreaterThan $events.IndexOf('succeeded:4')
         $events.IndexOf('queue:6') | Should -BeGreaterThan $events.IndexOf('succeeded:5')
@@ -500,7 +519,7 @@ Describe 'Parallel pipeline dependency scheduling' {
         @{ Pipeline = 'test'; Id = 6 }
         @{ Pipeline = 'deltaReport'; Id = 3 }
     ) {
-        & $scriptPath -PipelineNames $Pipeline -PipelineBranch feature/workload -PollIntervalSeconds 1 -Confirm:$false
+        & $scriptPath -PipelineNames $Pipeline -PipelineBranch feature/workload -SourceTenant 'dev.example.test' -PollIntervalSeconds 1 -Confirm:$false
         @($queued) | Should -Be @($Id)
     }
 

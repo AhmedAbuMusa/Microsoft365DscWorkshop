@@ -231,6 +231,20 @@ modules -> merge each tenant's resource configurations -> generate HTML reports
 exports. `DeltaReportInputDirectory` points into the downloaded resource workspace.
 At least two tenant snapshots are needed for a real comparison.
 
+When deltaReport is selected, the parallel and sequential Azure DevOps runners
+prompt for a source tenant from the configured environments. The source can also
+be supplied with `-SourceTenant`; it must match a configured tenant name.
+
+For a lab-only, reference-aware comparison, an administrator can run
+[the reference scenario script](../lab/Azure/46%20Create%20Delta%20Report%20Reference%20Scenario.ps1)
+once in each selected tenant. It creates a dedicated empty group, application,
+service principal, and report-only Conditional Access policy. The script documents
+permissions, confirmation, journaling, and manual cleanup. Export the tenants again
+and select that export for deltaReport; inspect the reports to verify the result.
+To process the configured Dev, Test, and Prod tenants in sequence, run the script
+with `-AllConfiguredTenants`. It resolves their domains from `source/Global/Azure.yml`
+using Microsoft Entra OpenID metadata before making changes and stops on failure.
+
 **Outputs/consumers:** HTML reports and merged configuration files are for review;
 no standard pipeline consumes them. The task fails for missing exports, missing
 source tenant, no destination tenant, or failed report generation. It does not

@@ -209,6 +209,49 @@ function Get-M365DscPipelineRunDefinition
     return $definitions
 }
 
+function Select-M365DscDeltaReportSourceTenant
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Environments,
+        [string]$RequestedTenant
+    )
+
+    $tenants = @($Environments.Keys | ForEach-Object { [string]$Environments[$_].AzTenantName } |
+        Where-Object { $_ } | Sort-Object -Unique)
+    if ($tenants.Count -eq 0)
+    {
+        throw 'Configure AzTenantName for at least one environment in Azure.yml before running deltaReport.'
+    }
+    if ($RequestedTenant)
+    {
+        if ($tenants -notcontains $RequestedTenant)
+        {
+            throw "Source tenant '$RequestedTenant' is not configured in Azure.yml. Available tenants: $($tenants -join ', '). No pipelines were queued."
+        }
+        return $RequestedTenant
+    }
+
+    Write-Host "`nConfigured tenants for the delta report source:" -ForegroundColor Cyan
+    for ($index = 0; $index -lt $tenants.Count; $index++)
+    {
+        Write-Host "[$($index + 1)] $($tenants[$index])" -ForegroundColor Cyan
+    }
+    $answer = Read-M365DscValidatedInput -Prompt 'Select delta report source tenant by number or exact name' `
+        -Rules "Choose 1-$($tenants.Count) or an exact tenant name from the list." -Validate {
+            param($Value)
+            if ($tenants -contains $Value) { return }
+            $number = 0
+            if (-not [int]::TryParse($Value, [ref]$number) -or $number -lt 1 -or $number -gt $tenants.Count)
+            {
+                "Choose a number from 1 to $($tenants.Count) or an exact tenant name from the list."
+            }
+        }
+    $selected = if ($tenants -contains $answer) { $answer } else { $tenants[[int]$answer - 1] }
+    Write-Host "Selected delta report source tenant: $selected" -ForegroundColor Cyan
+    return $selected
+}
+
 function Select-M365DscPipelineRunBranch
 {
     [CmdletBinding()]

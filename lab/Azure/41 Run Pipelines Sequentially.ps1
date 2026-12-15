@@ -14,7 +14,10 @@ param (
     [int]$PollIntervalSeconds = 15,
 
     [Parameter()]
-    [string]$PipelineBranch
+    [string]$PipelineBranch,
+
+    [Parameter()]
+    [string]$SourceTenant
 )
 
 . "$PSScriptRoot\..\InteractiveInput.ps1"
@@ -51,9 +54,15 @@ if (-not $organizationName -or $organizationName -eq '<OrganizationName>' -or
 Set-VSTeamAccount -Account "https://dev.azure.com/$organizationName/" -PersonalAccessToken $personalAccessToken -ErrorAction Stop
 
 . "$PSScriptRoot\PipelineRuns.ps1"
-$pipelines = @(Get-M365DscPipelineRunDefinition -Settings $datum.Global.ProjectSettings -PipelineNames $PipelineNames)
+$pipelines = @(Get-M365DscPipelineRunDefinition -Settings $datum.Global.ProjectSettings -PipelineNames $PipelineNames -ConfirmMissing)
+$PipelineNames = @($PipelineNames | Where-Object { "M365DSC $_" -in $pipelines.name })
+$pipelineNamesForConfirmation = $PipelineNames -join ' -> '
 $PipelineBranch = Select-M365DscPipelineRunBranch -Settings $datum.Global.ProjectSettings `
     -RepositoryId $pipelines[0].repository.id -RequestedBranch $PipelineBranch
+if ('deltaReport' -in $PipelineNames)
+{
+    $SourceTenant = Select-M365DscDeltaReportSourceTenant -Environments $datum.Global.Azure.Environments -RequestedTenant $SourceTenant
+}
 $branchRef = "refs/heads/$PipelineBranch"
 if (-not $PSCmdlet.ShouldProcess("$organizationName/$projectName/$($datum.Global.ProjectSettings.RepositoryName) on '$branchRef': $pipelineNamesForConfirmation", $queueAction))
 {
@@ -81,7 +90,12 @@ foreach ($pipelineName in $PipelineNames)
                 }
             }
         }
-    } | ConvertTo-Json -Depth 10 -Compress
+    }
+    if ($pipelineName -eq 'deltaReport' -and $SourceTenant)
+    {
+        $runRequest.templateParameters = @{ sourceTenant = $SourceTenant }
+    }
+    $runRequest = $runRequest | ConvertTo-Json -Depth 10 -Compress
     $run = Invoke-VSTeamRequest -Url $runsUri -Method Post -ContentType 'application/json' -Body $runRequest -ErrorAction Stop
     if (-not $run.id)
     {

@@ -115,6 +115,11 @@ Describe 'Bootstrap detailed output routing' {
         ($console -join "`n") | Should -Match 'Input rules: At least 12 characters'
         ($console -join "`n") | Should -Match 'Input cancelled:'
     }
+    It 'Shows Git publication authentication context in the bootstrap console' {
+        '[Progress] Upcoming Git publication: Azure DevOps organization ''fixture-org''.' |
+            Write-M365DscBootstrapOutput -LogPath $logPath
+        ($console -join "`n") | Should -Match 'Azure DevOps organization ''fixture-org'''
+    }
     It 'Keeps routine streams in the detailed log while displaying milestones, warnings and errors' {
         @(
             'native routine output'

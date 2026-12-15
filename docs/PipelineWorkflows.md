@@ -231,6 +231,16 @@ modules -> merge each tenant's resource configurations -> generate HTML reports
 exports. `DeltaReportInputDirectory` points into the downloaded resource workspace.
 At least two tenant snapshots are needed for a real comparison.
 
+For a lab-only, reference-aware comparison, an administrator can run
+[the reference scenario script](../lab/Azure/46%20Create%20Delta%20Report%20Reference%20Scenario.ps1)
+once in each selected tenant. It creates a dedicated empty group, application,
+service principal, and report-only Conditional Access policy. The script documents
+permissions, confirmation, journaling, and manual cleanup. Export the tenants again
+and select that export for deltaReport; inspect the reports to verify the result.
+To process the configured Dev, Test, and Prod tenants in sequence, run the script
+with `-AllConfiguredTenants`. It resolves their domains from `source/Global/Azure.yml`
+using Microsoft Entra OpenID metadata before making changes and stops on failure.
+
 **Outputs/consumers:** HTML reports and merged configuration files are for review;
 no standard pipeline consumes them. The task fails for missing exports, missing
 source tenant, no destination tenant, or failed report generation. It does not
@@ -373,6 +383,12 @@ build: independent
 Only selected predecessors are scheduling dependencies. If a selected predecessor
 fails or cannot be confirmed successful, its dependents are not queued.
 Independent operations can run concurrently.
+
+If selected Azure DevOps pipeline definitions are missing, both runners list the
+missing and remaining selections and require explicit approval before continuing.
+They stop if a missing selected pipeline is a prerequisite of a remaining one.
+Configuration-only setup does not create a definition for missing upstream YAML;
+select a branch containing the YAML and rerun DevOps setup to include it.
 
 Selecting deltaReport alone requires an existing usable export. Selecting reapply
 or test alone requires an existing LCM baseline; the runner does not silently

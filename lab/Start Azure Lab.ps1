@@ -93,6 +93,8 @@ function Invoke-BootstrapChildScript
     $startInfo = [Diagnostics.ProcessStartInfo]::new($script:pwshCommand.Source)
     $startInfo.UseShellExecute = $false
     $startInfo.WorkingDirectory = (Get-Location).ProviderPath
+    # A machine-level BuildEnvironment marks a worker agent; the orchestrator's builds must not behave as a worker build.
+    [void]$startInfo.Environment.Remove('BuildEnvironment')
     $encodedArguments = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(
         ($Arguments | ConvertTo-Json -Depth 5 -Compress)))
     foreach ($argument in @('-NoLogo', '-NoProfile', '-File', "$PSScriptRoot\Invoke Bootstrap Child.ps1",
@@ -1352,7 +1354,10 @@ try
             $env:M365DSC_SECRET_BACKEND = $SecretBackend
             Set-M365DscSecretBackendSetting -Path $sourceSettingsPath -Backend $SecretBackend
             if ($SecretStorePath) { $env:M365DSC_SECRET_STORE = $SecretStorePath }
-            Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Azure\04 Setup Project Settings KDBX.ps1') -Arguments @{}
+            Invoke-LabScript -Path (Join-Path $repositoryRoot 'lab\Azure\04 Setup Project Settings KDBX.ps1') `
+                -Arguments @{ RetainPasswordForSession = $true }
+            Import-Module (Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Store.psm1') -ErrorAction Stop
+            $script:ProtectedKdbxPassword = Get-M365DscKdbxProtectedPassword
             $sourceDatum = New-DatumStructure -DefinitionFile (Join-Path -Path $repositoryRoot -ChildPath 'source\Datum.yml')
             $sourceDatum = Get-M365DscProjectConfiguration -Datum $sourceDatum
             $sourceProjectSettings = $sourceDatum.Global.ProjectSettings
@@ -1389,7 +1394,6 @@ try
             }
 
             $script:EnvironmentNames = @(Get-EnvironmentNames -Datum $sourceDatum)
-            Import-Module (Join-Path $repositoryRoot 'lab\Secrets\Kdbx\Store.psm1') -ErrorAction Stop
             $resumeIdentity = [ordered]@{
                 SecretBackend        = $SecretBackend
                 SecretStoreIdentity  = Get-M365DscDeploymentId
@@ -1785,13 +1789,81 @@ try
                 $script:secureBuildAgentPassword = $null
             }
 
+        $agentsAlreadyConfigured = 'configure-agents' -in $script:BootstrapCheckpoint.CompletedStages
+        $verifyNativeExport = -not $customizeWorkload -and (Get-M365DscWorkloadContract -RepositoryRoot $resolvedLocalPath).IsLegacy
+        $agentDeploymentId = [string]$resumeIdentity.SecretStoreIdentity
+        if (-not $agentDeploymentId) { throw 'The bootstrap session has no KDBX deployment identity; agent setup was not attempted.' }
         Invoke-BootstrapStage -Index 13 -Name 'configure-agents' `
             -Description 'Configure Azure DevOps agents on the new VMs' `
             -Action {
                 $agentSetupScript = Join-Path -Path $repositoryRoot -ChildPath 'lab\Azure\31 Agent Setup.ps1'
-                Invoke-LabScriptWithGitAuthorization -Path $agentSetupScript -Arguments @{ EnvironmentName = $script:targetEnvironmentNames }
-                $script:GitAuthorizationHeader = $null
+                Write-Host '[Progress] Agent setup runs in a fresh PowerShell process and reuses the KDBX unlock for this bootstrap session.'
+                Close-M365DscSecretStore
+                Set-GitAuthorizationHeader -AuthorizationHeader $script:GitAuthorizationHeader
+                try
+                {
+                    $agentArguments = @{
+                        EnvironmentName = $script:targetEnvironmentNames
+                        ExistingStoreOnly = $true
+                        ExpectedDeploymentId = $agentDeploymentId
+                        ProtectedStorePassword = $script:ProtectedKdbxPassword
+                    }
+                    if ($verifyNativeExport) { $agentArguments.WorkloadRepositoryPath = $resolvedLocalPath }
+                    Invoke-BootstrapChildScript -Path $agentSetupScript -Arguments $agentArguments
+                    if ($LASTEXITCODE -ne 0)
+                    {
+                        throw "Agent setup failed with exit code $LASTEXITCODE. See the child process error above."
+                    }
+                }
+                finally
+                {
+                    Restore-GitAuthorizationHeader
+                    $script:GitAuthorizationHeader = $null
+                }
             }
+        if ($agentsAlreadyConfigured -and $verifyNativeExport)
+        {
+            Write-Host '[Progress] Rechecking native export certificates with the KDBX unlock from this bootstrap session.'
+            Close-M365DscSecretStore
+            Invoke-BootstrapChildScript -Path (Join-Path $repositoryRoot 'lab\Azure\31 Agent Setup.ps1') -Arguments @{
+                EnvironmentName = $script:targetEnvironmentNames
+                ExistingStoreOnly = $true
+                ExpectedDeploymentId = $agentDeploymentId
+                ProtectedStorePassword = $script:ProtectedKdbxPassword
+                VerifyExportOnly = $true
+                WorkloadRepositoryPath = $resolvedLocalPath
+            }
+            if ($LASTEXITCODE -ne 0)
+            {
+                throw "Export certificate verification failed with exit code $LASTEXITCODE. See the child process error above."
+            }
+        }
+
+        Write-Warning 'The worker VMs may require a restart after certificate and agent setup.'
+        Write-Warning 'Restarting an Azure worker VM interrupts running Azure DevOps jobs and any session connected to that VM.'
+        $restartConfirmation = Read-M365DscValidatedInput `
+            -Prompt 'Type RESTART to restart all selected worker VMs now, or press Enter to skip' `
+            -Rules 'Enter RESTART to approve; n/no or Enter skips the restart. q/quit/exit cancels.' `
+            -AllowEmpty `
+            -Validate {
+                param($Value)
+                if ($Value -and $Value -notin 'RESTART','n','no') { 'Choose RESTART, n/no, or press Enter to skip.' }
+            }
+        if ($restartConfirmation -eq 'RESTART')
+        {
+            Invoke-BootstrapChildScript -Path (Join-Path $repositoryRoot 'lab\Azure\31 Agent Setup.ps1') -Arguments @{
+                EnvironmentName = $script:targetEnvironmentNames
+                RestartOnly = $true
+            }
+            if ($LASTEXITCODE -ne 0)
+            {
+                throw "Worker VM restart failed with exit code $LASTEXITCODE. See the child process error above."
+            }
+        }
+        else
+        {
+            Write-Host 'Worker VM restart skipped. Restart them later with Azure VM controls or rerun the approved restart step.' -ForegroundColor Yellow
+        }
     }
     finally
     {
@@ -1819,6 +1891,10 @@ finally
     if ($script:BootstrapCheckpointLease) { $script:BootstrapCheckpointLease.Dispose(); $script:BootstrapCheckpointLease = $null }
     Write-Host "Detailed bootstrap log: $script:BootstrapLogPath" -ForegroundColor DarkCyan
     Restore-GitAuthorizationHeader
+    if (Get-Command Clear-M365DscKdbxProtectedPassword -ErrorAction SilentlyContinue)
+    {
+        Clear-M365DscKdbxProtectedPassword
+    }
     if (Get-Command Close-M365DscSecretStore -ErrorAction SilentlyContinue) { Close-M365DscSecretStore }
     $env:M365DSC_SECRET_BACKEND = $previousSecretBackend
     if ($script:secureBuildAgentPassword)
@@ -1827,4 +1903,5 @@ finally
     }
     $script:secureBuildAgentPassword = $null
     $script:GitAuthorizationHeader = $null
+    $script:ProtectedKdbxPassword = $null
 }

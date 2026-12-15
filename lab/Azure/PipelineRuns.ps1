@@ -168,7 +168,10 @@ function Get-M365DscPipelineRunDefinition
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Settings,
-        [Parameter(Mandatory)][string[]]$PipelineNames
+        [Parameter(Mandatory)][string[]]$PipelineNames,
+
+        [Parameter()]
+        [switch]$ConfirmMissing
     )
 
     $repositoryName = [string]$Settings.RepositoryName
@@ -186,13 +189,19 @@ function Get-M365DscPipelineRunDefinition
     $projectPath = [Uri]::EscapeDataString($Settings.ProjectName)
     $apiRoot = "https://dev.azure.com/$($Settings.OrganizationName)/$projectPath/_apis"
     $pipelines = (Invoke-VSTeamRequest -Url "$apiRoot/pipelines?api-version=7.1" -Method Get -ErrorAction Stop).value
+    $missingNames = [Collections.Generic.List[string]]::new()
     $definitions = foreach ($pipelineName in $PipelineNames)
     {
         $displayName = "M365DSC $pipelineName"
         $matches = @($pipelines | Where-Object name -EQ $displayName)
+        if ($matches.Count -eq 0 -and $ConfirmMissing)
+        {
+            $missingNames.Add($pipelineName)
+            continue
+        }
         if ($matches.Count -ne 1)
         {
-            throw "Expected exactly one Azure DevOps pipeline named '$displayName'; found $($matches.Count). No pipelines were queued."
+            throw "Expected exactly one Azure DevOps pipeline named '$displayName'; found $($matches.Count). Run the DevOps setup or select a workload branch containing its pipeline YAML. No pipelines were queued."
         }
 
         $definition = Invoke-VSTeamRequest -Url "$apiRoot/build/definitions/$($matches[0].id)?api-version=7.1" `
@@ -205,8 +214,87 @@ function Get-M365DscPipelineRunDefinition
         $definition
     }
 
+    if ($missingNames.Count)
+    {
+        $availableNames = @($PipelineNames | Where-Object { $_ -notin $missingNames })
+        if (-not $availableNames.Count)
+        {
+            throw "None of the selected pipeline definitions exist in Azure DevOps: $($missingNames -join ', '). Run the DevOps setup or select a workload branch containing their pipeline YAML. No pipelines were queued."
+        }
+        $dependencies = @{
+            deltaReport = @('export')
+            reapply = @('push')
+            test = @('push', 'reapply')
+        }
+        foreach ($name in $availableNames)
+        {
+            $missingPrerequisites = @($dependencies[$name] | Where-Object { $_ -in $missingNames })
+            if ($missingPrerequisites.Count)
+            {
+                throw "Cannot run '$name': selected prerequisite pipeline definition(s) are missing: $($missingPrerequisites -join ', '). Run the DevOps setup or revise the selection. No pipelines were queued."
+            }
+        }
+        Write-Warning "Missing Azure DevOps pipeline definitions: $($missingNames -join ', '). DevOps setup does not create definitions for absent upstream YAML in configuration-only mode. No pipelines have been queued."
+        Write-Host "Available selected pipelines: $($availableNames -join ', ')." -ForegroundColor Yellow
+        $choice = Read-M365DscValidatedInput -Prompt 'Type RUN to continue without the missing pipelines, or press Enter to cancel' `
+            -Rules 'RUN approves the reduced selection; Enter or CANCEL stops without queueing.' -AllowEmpty -Validate {
+                param (
+                    [Parameter()]
+                    [string]$Value
+                )
+                if ($Value -and $Value -notin 'RUN', 'CANCEL') { 'Choose RUN or CANCEL, or press Enter to cancel.' }
+            }
+        if ($choice -ne 'RUN')
+        {
+            throw [OperationCanceledException]::new('Input cancelled by the operator. No pipelines were queued.')
+        }
+    }
+
     Write-Host "Pipeline repository: $($Settings.OrganizationName)/$($Settings.ProjectName)/$repositoryName ($repositoryId)." -ForegroundColor Cyan
     return $definitions
+}
+
+function Select-M365DscDeltaReportSourceTenant
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Environments,
+        [string]$RequestedTenant
+    )
+
+    $tenants = @($Environments.Keys | ForEach-Object { [string]$Environments[$_].AzTenantName } |
+        Where-Object { $_ } | Sort-Object -Unique)
+    if ($tenants.Count -eq 0)
+    {
+        throw 'Configure AzTenantName for at least one environment in Azure.yml before running deltaReport.'
+    }
+    if ($RequestedTenant)
+    {
+        if ($tenants -notcontains $RequestedTenant)
+        {
+            throw "Source tenant '$RequestedTenant' is not configured in Azure.yml. Available tenants: $($tenants -join ', '). No pipelines were queued."
+        }
+        return $RequestedTenant
+    }
+
+    Write-Host "`nConfigured tenants for the delta report source:" -ForegroundColor Cyan
+    for ($index = 0; $index -lt $tenants.Count; $index++)
+    {
+        Write-Host "[$($index + 1)] $($tenants[$index])" -ForegroundColor Cyan
+    }
+    $answer = Read-M365DscValidatedInput -Prompt 'Select delta report source tenant by number or exact name' `
+        -Rules "Choose 1-$($tenants.Count) or an exact tenant name from the list." -Validate {
+            param($Value)
+            if ($tenants -contains $Value) { return }
+            $number = 0
+            if (-not [int]::TryParse($Value, [ref]$number) -or $number -lt 1 -or $number -gt $tenants.Count)
+            {
+                "Choose a number from 1 to $($tenants.Count) or an exact tenant name from the list."
+            }
+        }
+    $selected = if ($tenants -contains $answer) { $answer } else { $tenants[[int]$answer - 1] }
+    Write-Host "Selected delta report source tenant: $selected" -ForegroundColor Cyan
+    return $selected
 }
 
 function Select-M365DscPipelineRunBranch

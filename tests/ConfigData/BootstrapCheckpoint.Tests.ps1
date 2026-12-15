@@ -55,6 +55,30 @@ BeforeAll {
         $Node.Extent.Text -match "-Index 7 -Name 'restore-target-dependencies'"
     }, $true)
     $script:ConfigurationStage = [scriptblock]::Create($configurationStage.Extent.Text)
+    $agentStage = $bootstrapAst.Find({
+        param($Node)
+        $Node -is [System.Management.Automation.Language.CommandAst] -and
+        $Node.GetCommandName() -eq 'Invoke-BootstrapStage' -and
+        $Node.Extent.Text -match "-Index 13 -Name 'configure-agents'"
+    }, $true)
+    $agentAudit = $bootstrapAst.Find({
+        param($Node)
+        $Node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $Node.Extent.Text.StartsWith('if ($agentsAlreadyConfigured -and $verifyNativeExport)')
+    }, $true)
+    $agentIdentity = $bootstrapAst.Find({
+        param($Node)
+        $Node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $Node.Left.Extent.Text -eq '$agentDeploymentId'
+    }, $true)
+    $agentIdentityGuard = $bootstrapAst.Find({
+        param($Node)
+        $Node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $Node.Extent.Text.StartsWith('if (-not $agentDeploymentId)')
+    }, $true)
+    $script:AgentStageAndAudit = [scriptblock]::Create(
+        $agentIdentity.Extent.Text + "`n" + $agentIdentityGuard.Extent.Text + "`n" +
+        $agentStage.Extent.Text + "`n" + $agentAudit.Extent.Text)
     $script:InitialPhaseActions = @{}
     $statements = $bootstrapAst.EndBlock.Statements
     for ($index = 0; $index -lt $statements.Count - 2; $index++)
@@ -67,6 +91,72 @@ BeforeAll {
         $script:InitialPhaseActions[$phaseIndex] = [scriptblock]::Create(
             ($statements[$index..($index + 2)] | ForEach-Object { $_.Extent.Text }) -join "`n"
         )
+    }
+}
+
+Describe 'Bootstrap agent certificate verification' {
+    BeforeAll {
+        function Close-M365DscSecretStore {}
+        function Set-GitAuthorizationHeader { param($AuthorizationHeader) }
+        function Restore-GitAuthorizationHeader {}
+    }
+    BeforeEach {
+        $repositoryRoot = $TestDrive
+        $resolvedLocalPath = Join-Path $TestDrive 'workload'
+        $script:targetEnvironmentNames = @('Test', 'Prod')
+        $script:GitAuthorizationHeader = 'test'
+        $script:ProtectedKdbxPassword = 'synthetic-protected-password'
+        $script:LASTEXITCODE = 0
+        $agentsAlreadyConfigured = $false
+        $verifyNativeExport = $true
+        $resumeIdentity = @{ SecretStoreIdentity = 'synthetic-kdbx-identity' }
+        $script:BootstrapCheckpoint = @{ DeploymentId = 'different-checkpoint-hash' }
+        Mock Write-Host {}
+        Mock Close-M365DscSecretStore {}
+        Mock Set-GitAuthorizationHeader {}
+        Mock Restore-GitAuthorizationHeader {}
+        Mock Invoke-BootstrapChildScript { $script:LASTEXITCODE = 0 }
+        Mock Invoke-BootstrapStage {
+            if (-not $agentsAlreadyConfigured) { & $Action }
+        }
+    }
+    AfterEach { Remove-Variable -Name LASTEXITCODE -Scope Script -ErrorAction SilentlyContinue }
+    It 'runs initial agent setup in a clean child with the existing database and native workload' {
+        & $script:AgentStageAndAudit
+        Should -Invoke Close-M365DscSecretStore -Times 1 -Exactly
+        Should -Invoke Invoke-BootstrapChildScript -Times 1 -Exactly -ParameterFilter {
+            $Arguments.ExistingStoreOnly -and $Arguments.ExpectedDeploymentId -eq $resumeIdentity.SecretStoreIdentity -and -not $Arguments.VerifyExportOnly -and
+            $Arguments.ProtectedStorePassword -eq $script:ProtectedKdbxPassword -and
+            $Arguments.WorkloadRepositoryPath -eq $resolvedLocalPath -and $Arguments.EnvironmentName.Count -eq 2
+        }
+        Should -Invoke Restore-GitAuthorizationHeader -Times 1 -Exactly
+    }
+    It 'checks certificates without repeating agent installation after a completed checkpoint' {
+        $agentsAlreadyConfigured = $true
+        & $script:AgentStageAndAudit
+        Should -Invoke Close-M365DscSecretStore -Times 1 -Exactly
+        Should -Invoke Invoke-BootstrapChildScript -Times 1 -Exactly -ParameterFilter {
+            $Arguments.ExistingStoreOnly -and $Arguments.ExpectedDeploymentId -eq $resumeIdentity.SecretStoreIdentity -and $Arguments.VerifyExportOnly -and
+            $Arguments.ProtectedStorePassword -eq $script:ProtectedKdbxPassword -and
+            $Arguments.WorkloadRepositoryPath -eq $resolvedLocalPath
+        }
+        Should -Invoke Set-GitAuthorizationHeader -Times 0
+    }
+    It 'does not run native certificate audit for customized workloads' {
+        $agentsAlreadyConfigured = $true
+        $verifyNativeExport = $false
+        & $script:AgentStageAndAudit
+        Should -Invoke Invoke-BootstrapChildScript -Times 0
+    }
+    It 'propagates a failed agent child and restores Git authorization' {
+        Mock Invoke-BootstrapChildScript { $script:LASTEXITCODE = 1 }
+        { & $script:AgentStageAndAudit } | Should -Throw '*Agent setup failed with exit code 1*'
+        Should -Invoke Restore-GitAuthorizationHeader -Times 1 -Exactly
+    }
+    It 'does not start the child if the original KDBX identity is missing' {
+        $resumeIdentity.SecretStoreIdentity = ''
+        { & $script:AgentStageAndAudit } | Should -Throw '*no KDBX deployment identity*'
+        Should -Invoke Invoke-BootstrapChildScript -Times 0
     }
 }
 

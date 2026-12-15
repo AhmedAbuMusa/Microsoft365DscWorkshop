@@ -19,6 +19,7 @@ Describe 'KDBX initialization from available project YAML settings' {
         }
         $capture = @{}
         Mock Import-Module {} -ParameterFilter { $Name -like '*Store.psm1' }
+        Mock Import-Module {}
         Mock Open-M365DscSecretStore { $env:M365DSC_SECRET_STORE = $Path }
         Mock Test-M365DscSecret { $false }
         Mock Move-M365DscKdbxEnvironmentConfiguration {}
@@ -43,7 +44,7 @@ Describe 'KDBX initialization from available project YAML settings' {
     It 'Uses YAML configuration for PAT validation and saves only credentials' {
         $config | ConvertTo-Yaml | Set-Content -LiteralPath $configPath
         $before = Get-Content -LiteralPath $configPath -Raw
-        & $initializer -Path $databasePath -ProjectSettingsPath $configPath
+        & $initializer -Path $databasePath -ProjectSettingsPath $configPath -RetainPasswordForSession
         @($capture.Settings.Keys) | Should -HaveCount 2
         @($capture.Settings.BuildAgents.Keys) | Should -HaveCount 1
         $capture.Settings.BuildAgents.Password | Should -Be 'Synthetic-Long-Password-123!'
@@ -60,7 +61,9 @@ Describe 'KDBX initialization from available project YAML settings' {
         [IO.Path]::GetFullPath($savedStorePath, [IO.Path]::GetFullPath("$PSScriptRoot\..\..")) |
             Should -Be $databasePath
         Should -Invoke Set-M365DscSecretJson -Times 2 -Exactly
-        Should -Invoke Open-M365DscSecretStore -Times 1 -Exactly -ParameterFilter { $Create -and -not $Password }
+        Should -Invoke Open-M365DscSecretStore -Times 1 -Exactly -ParameterFilter {
+            $Create -and -not $Password -and $RetainPasswordForSession
+        }
         Should -Invoke Move-M365DscKdbxEnvironmentConfiguration -Times 1 -Exactly -ParameterFilter {
             [IO.Path]::GetFullPath($Path) -eq [IO.Path]::GetFullPath("$PSScriptRoot\..\..\source\Global\Azure.yml")
         }

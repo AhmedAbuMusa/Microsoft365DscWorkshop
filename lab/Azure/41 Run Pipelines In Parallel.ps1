@@ -14,7 +14,10 @@ param (
     [int]$PollIntervalSeconds = 15,
 
     [Parameter()]
-    [string]$PipelineBranch
+    [string]$PipelineBranch,
+
+    [Parameter()]
+    [string]$SourceTenant
 )
 
 . "$PSScriptRoot\..\InteractiveInput.ps1"
@@ -51,9 +54,15 @@ if (-not $organizationName -or $organizationName -eq '<OrganizationName>' -or
 Set-VSTeamAccount -Account "https://dev.azure.com/$organizationName/" -PersonalAccessToken $personalAccessToken -ErrorAction Stop
 
 . "$PSScriptRoot\PipelineRuns.ps1"
-$pipelines = @(Get-M365DscPipelineRunDefinition -Settings $datum.Global.ProjectSettings -PipelineNames $PipelineNames)
+$pipelines = @(Get-M365DscPipelineRunDefinition -Settings $datum.Global.ProjectSettings -PipelineNames $PipelineNames -ConfirmMissing)
+$PipelineNames = @($PipelineNames | Where-Object { "M365DSC $_" -in $pipelines.name })
+$pipelineNamesForConfirmation = $PipelineNames -join ', '
 $PipelineBranch = Select-M365DscPipelineRunBranch -Settings $datum.Global.ProjectSettings `
     -RepositoryId $pipelines[0].repository.id -RequestedBranch $PipelineBranch
+if ('deltaReport' -in $PipelineNames)
+{
+    $SourceTenant = Select-M365DscDeltaReportSourceTenant -Environments $datum.Global.Azure.Environments -RequestedTenant $SourceTenant
+}
 $branchRef = "refs/heads/$PipelineBranch"
 if (-not $PSCmdlet.ShouldProcess("$organizationName/$projectName/$($datum.Global.ProjectSettings.RepositoryName) on '$branchRef': $pipelineNamesForConfirmation", $queueAction))
 {
@@ -101,6 +110,14 @@ $runRequest = @{
         }
     }
 } | ConvertTo-Json -Depth 10 -Compress
+
+$deltaReportRunRequest = if ($SourceTenant)
+{
+    @{
+        templateParameters = @{ sourceTenant = $SourceTenant }
+        resources = @{ repositories = @{ self = @{ refName = $branchRef } } }
+    } | ConvertTo-Json -Depth 10 -Compress
+}
 
 $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
 $terminalStates = 'completed', 'queue-unconfirmed', 'skipped', 'monitoring-unavailable', 'monitoring-timed-out'
@@ -185,7 +202,8 @@ while (@($pipelineRuns | Where-Object { $_.State -notin $terminalStates }).Count
         $runsUri = "https://dev.azure.com/$organizationName/$projectPath/_apis/pipelines/$($pipelineRun.PipelineId)/runs?api-version=7.1"
         try
         {
-            $run = Invoke-VSTeamRequest -Url $runsUri -Method Post -ContentType 'application/json' -Body $runRequest -ErrorAction Stop
+            $body = if ($pipelineRun.Name -eq 'M365DSC deltaReport' -and $deltaReportRunRequest) { $deltaReportRunRequest } else { $runRequest }
+            $run = Invoke-VSTeamRequest -Url $runsUri -Method Post -ContentType 'application/json' -Body $body -ErrorAction Stop
             if (-not $run.id)
             {
                 throw 'Azure DevOps did not return a run ID.'

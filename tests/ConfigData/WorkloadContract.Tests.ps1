@@ -144,12 +144,21 @@ Describe 'Workload integration contract and legacy layout' {
         $PipelineRepositoryPath = $root
         $sourceRepositoryRoot = $source
         $PipelineBranch = 'main'
-        $datum = @{ Global = @{ ProjectSettings = @{} } }
+        $datum = @{ Global = @{ ProjectSettings = @{
+            OrganizationName = 'fixture-org'; ProjectName = 'fixture-project'; RepositoryName = 'fixture-repo'
+        } } }
+        Mock Write-Host {}
 
         Get-PipelineRepositoryIssues -RepositoryPath $root -Backend Kdbx -SourceRoot $source | Should -BeNullOrEmpty
         Sync-PipelineRepositoryConfiguration -SourceRoot $source -TargetRoot $root
         & $configureWorkload
 
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            $Object -like "*Azure DevOps organization 'fixture-org'*project 'fixture-project'*repository 'fixture-repo'*branch 'main'*"
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            $Object -like '*directory connected to the Azure DevOps organization*not necessarily any of the listed workload tenants*'
+        }
         $updatedCommit = Invoke-TestWorkloadGit -Arguments @('-C', $root, 'rev-parse', 'HEAD')
         $updatedCommit | Should -Not -Be $commit
         Invoke-TestWorkloadGit -Arguments @("--git-dir=$origin", 'rev-parse', 'main') | Should -Be $updatedCommit
@@ -321,7 +330,10 @@ Describe 'Workload integration contract and legacy layout' {
         $PipelineBranch = 'main'
         $sourceRepositoryRoot = $source
         $secretBackend = 'Kdbx'
-        $datum = @{ Global = @{ ProjectSettings = @{ AgentPoolName = 'ContractPool' } } }
+        $datum = @{ Global = @{ ProjectSettings = @{
+            AgentPoolName = 'ContractPool'; OrganizationName = 'fixture-org'
+            ProjectName = 'fixture-project'; RepositoryName = 'fixture-repo'
+        } } }
         if ($WithGitHubCheckout)
         {
             $githubRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
@@ -359,7 +371,12 @@ Environments:
             }
         }
 
+        Mock Write-Host {}
         & $configureWorkload
+
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+            $Object -like "*Azure DevOps organization 'fixture-org'*project 'fixture-project'*repository 'fixture-repo'*branch 'main'*"
+        }
 
         Invoke-TestWorkloadGit -Arguments @('-C', $root, 'status', '--porcelain') | Should -BeNullOrEmpty
         $commit = Invoke-TestWorkloadGit -Arguments @('-C', $root, 'rev-parse', 'HEAD')

@@ -7,6 +7,120 @@ BeforeAll {
         return $ast
     }
 }
+
+Describe 'Attended export certificate verification' {
+        BeforeAll {
+            $workerCertificateScript = (Resolve-Path "$PSScriptRoot\..\..\lab\Secrets\Kdbx\Worker Certificates.ps1").Path
+            function Get-M365DscStoredCertificate { param($EnvironmentName, $IdentityName) }
+            function Test-M365DscCertificateAuthentication { param($TenantId, $ApplicationId, $StoredCertificate) }
+        }
+        BeforeEach {
+            $identity = @{ Name = 'M365DscExportApplication'; ApplicationId = 'export-app'; CertificateThumbprint = 'ABC123' }
+            $environment = @{ AzTenantName = 'tenant.example'; AzTenantId = 'tenant-id'; Identities = @($identity) }
+            $workload = @{ AzTenantName = 'tenant.example'; AzTenantId = 'tenant-id'; Identities = @($identity.Clone()) }
+            $vm = @{ Name = 'worker' }
+            $state = @{ Status = 'M365DSC_EXPORT_CERTIFICATE=Present'; AfterInstall = 'M365DSC_EXPORT_CERTIFICATE=Present'; ProbeCalls = 0; InstallCalls = 0 }
+            $invoke = {
+                param($VM, $TimeoutInSeconds, [switch]$PassThru, $ScriptBlock, $Parameters)
+                if ($PassThru) { $state.ProbeCalls++; return $state.Status }
+                $state.InstallCalls++
+                $state.Status = $state.AfterInstall
+            }.GetNewClosure()
+            Mock Import-Module {} -ParameterFilter { $Name -like '*Store.psm1' }
+            Mock Get-M365DscStoredCertificate {
+                @{ Thumbprint = 'ABC123'; Pfx = [byte[]]@(1, 2, 3); Password = (ConvertTo-SecureString 'test' -AsPlainText -Force) }
+            }
+            Mock Test-M365DscCertificateAuthentication {}
+            Mock Write-Host {}
+            Mock Write-Warning {}
+            Mock Read-Host { 'n' }
+        }
+        It 'checks authentication and leaves a healthy worker unchanged' {
+            & $workerCertificateScript -VM $vm -Environment $environment -EnvironmentName Dev `
+                -InvokeCommand $invoke -VerifyExportOnly -WorkloadEnvironment $workload
+            $state.ProbeCalls | Should -Be 1
+            $state.InstallCalls | Should -Be 0
+            Should -Invoke Test-M365DscCertificateAuthentication -Times 1 -Exactly
+            Should -Invoke Read-Host -Times 0
+        }
+        It 'installs a missing certificate only after approval' {
+            $state.Status = 'M365DSC_EXPORT_CERTIFICATE=Missing'
+            Mock Read-Host { 'yes' }
+            & $workerCertificateScript -VM $vm -Environment $environment -EnvironmentName Dev `
+                -InvokeCommand $invoke -VerifyExportOnly -WorkloadEnvironment $workload
+            $state.InstallCalls | Should -Be 1
+            $state.ProbeCalls | Should -Be 2
+            Should -Invoke Read-Host -Times 1 -Exactly
+        }
+        It 'does not install when the operator declines' {
+            $state.Status = 'M365DSC_EXPORT_CERTIFICATE=Missing'
+            { & $workerCertificateScript -VM $vm -Environment $environment -EnvironmentName Dev `
+                -InvokeCommand $invoke -VerifyExportOnly -WorkloadEnvironment $workload } | Should -Throw '*not approved*'
+            $state.InstallCalls | Should -Be 0
+        }
+        It 'fails if the certificate is still missing after an approved installation' {
+            $state.Status = 'M365DSC_EXPORT_CERTIFICATE=Missing'
+            $state.AfterInstall = 'M365DSC_EXPORT_CERTIFICATE=Missing'
+            Mock Read-Host { 'yes' }
+            { & $workerCertificateScript -VM $vm -Environment $environment -EnvironmentName Dev `
+                -InvokeCommand $invoke -VerifyExportOnly -WorkloadEnvironment $workload } | Should -Throw '*installation could not be verified*'
+            $state.InstallCalls | Should -Be 1
+        }
+        It 'rejects a workload identity mismatch before authentication or worker access' {
+            $workload.Identities[0].CertificateThumbprint = 'OTHER'
+            { & $workerCertificateScript -VM $vm -Environment $environment -EnvironmentName Dev `
+                -InvokeCommand $invoke -VerifyExportOnly -WorkloadEnvironment $workload } | Should -Throw '*does not match KDBX*'
+            $state.ProbeCalls | Should -Be 0
+            $state.InstallCalls | Should -Be 0
+            Should -Invoke Test-M365DscCertificateAuthentication -Times 0
+        }
+        It 'fails closed if worker status or application authentication cannot be verified' {
+            $state.Status = 'unexpected output'
+            { & $workerCertificateScript -VM $vm -Environment $environment -EnvironmentName Dev `
+                -InvokeCommand $invoke -VerifyExportOnly -WorkloadEnvironment $workload } | Should -Throw '*Could not determine*'
+            $state.InstallCalls | Should -Be 0
+            Mock Test-M365DscCertificateAuthentication { throw 'Authentication failed' }
+            { & $workerCertificateScript -VM $vm -Environment $environment -EnvironmentName Dev `
+                -InvokeCommand $invoke -VerifyExportOnly -WorkloadEnvironment $workload } | Should -Throw '*Authentication failed*'
+            $state.InstallCalls | Should -Be 0
+        }
+}
+Describe 'Agent setup KDBX deployment binding' {
+    BeforeAll {
+        $ast = Read-ProvisioningAst "$PSScriptRoot\..\..\lab\Azure\31 Agent Setup.ps1"
+        $openStore = $ast.Find({
+            param($Node)
+            $Node -is [Management.Automation.Language.IfStatementAst] -and
+                $Node.Extent.Text.StartsWith('if ($ExistingStoreOnly)')
+        }, $true)
+        $openStoreBlock = [scriptblock]::Create($openStore.Extent.Text)
+        function Open-M365DscSecretStore {
+            param([switch]$ExistingOnly, [securestring]$Password)
+            if ($Password) { $script:openedAgentStorePassword = [Net.NetworkCredential]::new('', $Password).Password }
+        }
+        function Get-M365DscDeploymentId {}
+    }
+    BeforeEach {
+        $ExistingStoreOnly = $true
+        $ExpectedDeploymentId = 'expected-deployment'
+        $ProtectedStorePassword = ConvertFrom-SecureString (ConvertTo-SecureString 'Synthetic-Kdbx-Passphrase' -AsPlainText -Force)
+        $script:openedAgentStorePassword = $null
+        Mock Open-M365DscSecretStore {
+            if ($Password) { $script:openedAgentStorePassword = [Net.NetworkCredential]::new('', $Password).Password }
+        }
+    }
+    It 'accepts the existing database for the current deployment' {
+        Mock Get-M365DscDeploymentId { 'expected-deployment' }
+        { & $openStoreBlock } | Should -Not -Throw
+        Should -Invoke Open-M365DscSecretStore -Times 1 -Exactly -ParameterFilter { -not $ExistingOnly -and $Password }
+        $script:openedAgentStorePassword | Should -Be 'Synthetic-Kdbx-Passphrase'
+    }
+    It 'rejects a database from another deployment' {
+        Mock Get-M365DscDeploymentId { 'another-deployment' }
+        { & $openStoreBlock } | Should -Throw '*does not match the bootstrap deployment*'
+        Should -Invoke Open-M365DscSecretStore -Times 1 -Exactly -ParameterFilter { -not $ExistingOnly -and $Password }
+    }
+}
 Describe 'Isolated KDBX application registration' {
     BeforeAll {
         . "$PSScriptRoot\..\..\lab\Azure\CertificateLifecycle.ps1"

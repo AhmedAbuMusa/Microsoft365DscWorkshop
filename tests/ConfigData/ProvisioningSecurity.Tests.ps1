@@ -27,7 +27,7 @@ Describe 'Certificate credential lifecycle safeguards' {
         $arguments = @{ EnvironmentName='Dev';IdentityName='Automation';ApplicationName='synthetic';ApplicationId='app';TenantId='tenant' }
         Mock Write-Warning {}
         Mock Get-MgApplication {
-            @{Id='object-id';KeyCredentials=@(@{KeyId='preserve-old';Key=[byte[]]@(1,2);Type='AsymmetricX509Cert';Usage='Verify'})}
+            @{Id='object-id';KeyCredentials=@(@{KeyId='preserve-old';Key=[byte[]]@(1,2);CustomKeyIdentifier=[byte[]]@(3,4);Type='AsymmetricX509Cert';Usage='Verify'})}
         }
         Mock Update-MgApplication { $events.Add('register-certificate') }
         Mock Test-M365DscSecret { $Name -like 'Certificate/*' -or $Name -like 'PendingCertificate/*' }
@@ -49,6 +49,7 @@ Describe 'Certificate credential lifecycle safeguards' {
         Should -Invoke Update-MgApplication -Times 1 -Exactly -ParameterFilter {
             $ApplicationId -eq 'object-id' -and $BodyParameter.keyCredentials.Count -eq 2 -and
             $BodyParameter.keyCredentials[0].keyId -eq 'preserve-old' -and
+            [Convert]::ToBase64String($BodyParameter.keyCredentials[0].customKeyIdentifier) -eq [Convert]::ToBase64String([byte[]]@(3,4)) -and
             ($BodyParameter.keyCredentials[1].endDateTime - $BodyParameter.keyCredentials[1].startDateTime).TotalDays -le 380
         }
     }

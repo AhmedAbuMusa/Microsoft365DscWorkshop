@@ -134,6 +134,20 @@ function Close-M365DscSecretStore
     }
 }
 
+function Get-M365DscKdbxProtectedPassword
+{
+    if (-not $global:M365DscKdbxProtectedPassword)
+    {
+        throw 'The KDBX passphrase was not retained for this bootstrap session.'
+    }
+    return $global:M365DscKdbxProtectedPassword
+}
+
+function Clear-M365DscKdbxProtectedPassword
+{
+    $global:M365DscKdbxProtectedPassword = $null
+}
+
 function Open-M365DscSecretStore
 {
     [CmdletBinding()]
@@ -141,7 +155,8 @@ function Open-M365DscSecretStore
         [string]$Path = $(Resolve-M365DscKdbxPath),
         [securestring]$Password,
         [switch]$Create,
-        [switch]$ExistingOnly
+        [switch]$ExistingOnly,
+        [switch]$RetainPasswordForSession
     )
     if ($ExistingOnly -and $Create) { throw 'ExistingOnly cannot be used to create a KDBX database.' }
     $path = Assert-KdbxPath $Path
@@ -150,6 +165,10 @@ function Open-M365DscSecretStore
     if ($global:M365DscKdbxStore)
     {
         if ($global:M365DscKdbxStore.Path -ne $path) { throw 'Close the current database before selecting another.' }
+        if ($RetainPasswordForSession -and -not $global:M365DscKdbxProtectedPassword)
+        {
+            throw 'The already-open KDBX database passphrase cannot be retained; reopen the database for this bootstrap session.'
+        }
         return
     }
     if (-not $exists -and -not $Create) { throw 'Initialize a fresh KDBX database first; no Key Vault fallback is performed.' }
@@ -257,6 +276,10 @@ function Open-M365DscSecretStore
             if ($Create) { Set-M365DscSecretJson -Name '__manifest' -Value @{ SchemaVersion = 1; DeploymentId = [Guid]::NewGuid().ToString('N') } }
             $manifest = Get-KdbxJson '__manifest'
             if ($manifest.SchemaVersion -ne 1 -or -not $manifest.DeploymentId) { throw 'Unsupported or incomplete KDBX operator database manifest.' }
+            if ($RetainPasswordForSession)
+            {
+                $global:M365DscKdbxProtectedPassword = ConvertFrom-SecureString -SecureString $Password
+            }
             if ($Create)
             {
                 Write-Host "Created KDBX database: $path"
@@ -689,4 +712,4 @@ function Get-M365DscStoredCertificate
     finally { if ($certificate) { $certificate.Dispose() } }
 }
 
-Export-ModuleMember -Function Resolve-M365DscKdbxPath,Open-M365DscSecretStore,Close-M365DscSecretStore,Get-M365DscSecretName,Get-M365DscSecret,Set-M365DscSecret,Test-M365DscSecret,Set-M365DscSecretJson,Remove-M365DscPendingCertificate,Get-M365DscDeploymentId,Get-M365DscKdbxProjectCredentials,Get-M365DscKdbxProjectSettings,Save-M365DscKdbxEnvironmentConfiguration,Move-M365DscKdbxEnvironmentConfiguration,Update-M365DscDatumFromKdbx,Get-M365DscStoredCertificate
+Export-ModuleMember -Function Resolve-M365DscKdbxPath,Open-M365DscSecretStore,Close-M365DscSecretStore,Get-M365DscKdbxProtectedPassword,Clear-M365DscKdbxProtectedPassword,Get-M365DscSecretName,Get-M365DscSecret,Set-M365DscSecret,Test-M365DscSecret,Set-M365DscSecretJson,Remove-M365DscPendingCertificate,Get-M365DscDeploymentId,Get-M365DscKdbxProjectCredentials,Get-M365DscKdbxProjectSettings,Save-M365DscKdbxEnvironmentConfiguration,Move-M365DscKdbxEnvironmentConfiguration,Update-M365DscDatumFromKdbx,Get-M365DscStoredCertificate

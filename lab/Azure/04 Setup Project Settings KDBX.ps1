@@ -2,7 +2,8 @@
 param(
     [string]$Path = $env:M365DSC_SECRET_STORE,
     [string]$ProjectSettingsPath = "$PSScriptRoot\..\..\source\Global\ProjectSettings.yml",
-    [string]$AzureSettingsPath = "$PSScriptRoot\..\..\source\Global\Azure.yml"
+    [string]$AzureSettingsPath = "$PSScriptRoot\..\..\source\Global\Azure.yml",
+    [switch]$RetainPasswordForSession
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\..\InteractiveInput.ps1"
@@ -40,7 +41,8 @@ foreach ($field in 'UserName','AzureLocation','AzureRoleSize')
 }
 if ([string]::IsNullOrWhiteSpace($Path)) { $Path = [string]$configuredSettings.SecretStorePath }
 $Path = Resolve-M365DscKdbxPath -Path $Path
-Open-M365DscSecretStore -Path $Path -Create:(-not (Test-Path -LiteralPath $Path))
+Open-M365DscSecretStore -Path $Path -Create:(-not (Test-Path -LiteralPath $Path)) `
+    -RetainPasswordForSession:$RetainPasswordForSession
 $selectedPath = Resolve-M365DscKdbxPath
 $developmentRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $savedPath = if ($selectedPath.StartsWith($developmentRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))

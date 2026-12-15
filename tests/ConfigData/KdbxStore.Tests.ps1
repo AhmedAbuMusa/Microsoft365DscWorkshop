@@ -27,6 +27,7 @@ Describe 'Separate KDBX operator storage' {
     }
     AfterEach {
         Close-M365DscSecretStore
+        Clear-M365DscKdbxProtectedPassword
         $password.Dispose()
         $env:M365DSC_SECRET_STORE = $previousPath
         & (Get-Module Store) { param($Root) $script:RepositoryRoot = $Root } $previousRoot
@@ -85,6 +86,20 @@ Describe 'Separate KDBX operator storage' {
         try { [Net.NetworkCredential]::new('', $restored).Password | Should -Be 'synthetic-secret-value' }
         finally { $restored.Dispose() }
         [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($copy)) | Should -Not -Match 'synthetic-secret-value'
+    }
+    It 'Retains a DPAPI-protected passphrase for another process in the same bootstrap session' {
+        Open-M365DscSecretStore -Path $path -Password $password -Create -RetainPasswordForSession
+        $protectedPassword = Get-M365DscKdbxProtectedPassword
+        $protectedPassword | Should -Not -Be 'synthetic-long-passphrase'
+        Close-M365DscSecretStore
+
+        $childPassword = ConvertTo-SecureString -String $protectedPassword
+        try
+        {
+            Open-M365DscSecretStore -Path $path -Password $childPassword
+            Get-M365DscDeploymentId | Should -Not -BeNullOrEmpty
+        }
+        finally { $childPassword.Dispose() }
     }
     It 'Rejects non-ignored Git checkout directories even when the database extension is ignored' {
         { Open-M365DscSecretStore -Path "$PSScriptRoot\operator.kdbx" -Password $password -Create } |

@@ -1,7 +1,19 @@
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param (
     [Parameter()]
-    [string[]]$EnvironmentName
+    [string[]]$EnvironmentName,
+
+    [switch]$ExistingStoreOnly,
+
+    [switch]$VerifyExportOnly,
+
+    [switch]$RestartOnly,
+
+    [string]$WorkloadRepositoryPath,
+
+    [string]$ExpectedDeploymentId,
+
+    [string]$ProtectedStorePassword
 )
 
 $requiredModulesPath = (Resolve-Path -Path $PSScriptRoot\..\..\output\RequiredModules).Path
@@ -31,48 +43,85 @@ if ($EnvironmentName)
 Import-Module -Name $PSScriptRoot\AzHelpers.psm1 -Force
 $datum = New-DatumStructure -DefinitionFile $PSScriptRoot\..\..\source\Datum.yml
 $datum = Get-M365DscProjectConfiguration -Datum $datum
-Import-Module $PSScriptRoot\..\Secrets\Kdbx\Store.psm1 -ErrorAction Stop
-$certificatesToInstall = 'M365DscLcmApplication', 'M365DscExportApplication'
-$selectedEnvironments = @($datum.Global.Azure.Environments.Keys | Where-Object {
-        -not $EnvironmentName -or $_ -in $EnvironmentName
-    })
-Update-M365DscEnvironmentMetadata `
-    -Datum $datum `
-    -ProjectName $datum.Global.ProjectSettings.ProjectName `
-    -EnvironmentName $selectedEnvironments | Out-Null
-$datum = Get-M365DscProjectSecrets -Datum $datum -CredentialType personal-access-token
-
-foreach ($envKey in $datum.Global.Azure.Environments.Keys)
+if (-not $RestartOnly)
 {
-    if ($envKey -notin $selectedEnvironments)
+    Import-Module $PSScriptRoot\..\Secrets\Kdbx\Store.psm1 -ErrorAction Stop
+    if ($ExistingStoreOnly)
     {
-        continue
-    }
-
-    $environment = $datum.Global.Azure.Environments[$envKey]
-    $projectName = $datum.Global.ProjectSettings.ProjectName
-    Connect-M365DscEnvironmentContext -TenantName $environment.AzTenantName `
-        -SubscriptionId $environment.AzSubscriptionId | Out-Null
-    $vm = Get-M365DscAgentVm -ProjectName $projectName -EnvironmentName $envKey -ErrorAction Stop
-    if ($null -eq $vm)
-    {
-        throw "Environment '$envKey': the worker VM must exist before certificate and Azure DevOps agent setup."
-    }
-    foreach ($role in $certificatesToInstall)
-    {
-        $stored = Get-M365DscStoredCertificate -EnvironmentName $envKey -IdentityName $role
+        $storePassword = $null
         try
         {
-            $identity = @($environment.Identities | Where-Object Name -EQ $role)
-            if ($identity.Count -ne 1 -or $stored.Thumbprint -ne $identity[0].CertificateThumbprint)
+            if ($ProtectedStorePassword)
             {
-                throw "Recovery certificate mismatch for '$envKey/$role'."
+                $storePassword = ConvertTo-SecureString -String $ProtectedStorePassword -ErrorAction Stop
+                Open-M365DscSecretStore -Password $storePassword
+            }
+            else
+            {
+                Open-M365DscSecretStore -ExistingOnly
+            }
+            if ($ExpectedDeploymentId -and (Get-M365DscDeploymentId) -ne $ExpectedDeploymentId)
+            {
+                throw 'The unlocked KDBX database does not match the bootstrap deployment. Agent setup was not attempted.'
             }
         }
         finally
         {
-            $stored.Password.Dispose()
-            [Array]::Clear($stored.Pfx, 0, $stored.Pfx.Length)
+            if ($storePassword) { $storePassword.Dispose() }
+            $ProtectedStorePassword = $null
+        }
+    }
+}
+$selectedEnvironments = @($datum.Global.Azure.Environments.Keys | Where-Object {
+        -not $EnvironmentName -or $_ -in $EnvironmentName
+    })
+if (-not $RestartOnly)
+{
+    Update-M365DscEnvironmentMetadata `
+        -Datum $datum `
+        -ProjectName $datum.Global.ProjectSettings.ProjectName `
+        -EnvironmentName $selectedEnvironments | Out-Null
+}
+if (-not $VerifyExportOnly -and -not $RestartOnly)
+{
+    $datum = Get-M365DscProjectSecrets -Datum $datum -CredentialType personal-access-token
+}
+
+if (-not $RestartOnly)
+{
+    $certificatesToInstall = if ($VerifyExportOnly) { @('M365DscExportApplication') } else { @('M365DscLcmApplication', 'M365DscExportApplication') }
+    foreach ($envKey in $datum.Global.Azure.Environments.Keys)
+    {
+        if ($envKey -notin $selectedEnvironments)
+        {
+            continue
+        }
+
+        $environment = $datum.Global.Azure.Environments[$envKey]
+        $projectName = $datum.Global.ProjectSettings.ProjectName
+        Connect-M365DscEnvironmentContext -TenantName $environment.AzTenantName `
+            -SubscriptionId $environment.AzSubscriptionId | Out-Null
+        $vm = Get-M365DscAgentVm -ProjectName $projectName -EnvironmentName $envKey -ErrorAction Stop
+        if ($null -eq $vm)
+        {
+            throw "Environment '$envKey': the worker VM must exist before certificate and Azure DevOps agent setup."
+        }
+        foreach ($role in $certificatesToInstall)
+        {
+            $stored = Get-M365DscStoredCertificate -EnvironmentName $envKey -IdentityName $role
+            try
+            {
+                $identity = @($environment.Identities | Where-Object Name -EQ $role)
+                if ($identity.Count -ne 1 -or $stored.Thumbprint -ne $identity[0].CertificateThumbprint)
+                {
+                    throw "Recovery certificate mismatch for '$envKey/$role'."
+                }
+            }
+            finally
+            {
+                $stored.Password.Dispose()
+                [Array]::Clear($stored.Pfx, 0, $stored.Pfx.Length)
+            }
         }
     }
 }
@@ -128,7 +177,9 @@ function Invoke-WorkerVmScript
         [hashtable]$Parameters = @{},
 
         [ValidateRange(60, 1800)]
-        [int]$TimeoutInSeconds = 1800
+        [int]$TimeoutInSeconds = 1800,
+
+        [switch]$PassThru
     )
 
     $scriptText = $ScriptBlock.ToString()
@@ -192,6 +243,10 @@ function Invoke-WorkerVmScript
             throw "Azure Run Command failed on VM '$($VM.Name)' (state: '$executionState', exit code: '$exitCode'). $output $errorOutput"
         }
 
+        if ($PassThru)
+        {
+            return $output
+        }
         if ($output)
         {
             Write-Host $output.TrimEnd()
@@ -201,6 +256,60 @@ function Invoke-WorkerVmScript
     {
         Invoke-WorkerVmRunCommandRequest -VM $VM -RunCommandName $runCommandName -Method DELETE
     }
+}
+
+if ($RestartOnly)
+{
+    foreach ($envName in $selectedEnvironments)
+    {
+        $environment = $datum.Global.Azure.Environments[$envName]
+        Connect-M365DscEnvironmentContext -TenantName $environment.AzTenantName `
+            -SubscriptionId $environment.AzSubscriptionId | Out-Null
+        $vm = Get-M365DscAgentVm -ProjectName $datum.Global.ProjectSettings.ProjectName -EnvironmentName $envName -ErrorAction Stop
+        if ($null -eq $vm)
+        {
+            throw "Cannot restart worker VM: no VM was found for environment '$envName'."
+        }
+        if ($PSCmdlet.ShouldProcess("Worker VM '$($vm.Name)' in environment '$envName'", 'Restart VM'))
+        {
+            Write-Host "Restarting worker VM '$($vm.Name)' in environment '$envName'." -ForegroundColor Yellow
+            Restart-AzVM -ResourceGroupName $vm.ResourceGroupName -Name $vm.Name -ErrorAction Stop | Out-Null
+        }
+    }
+    return
+}
+
+$workload = $null
+if ($WorkloadRepositoryPath)
+{
+    $workloadPath = Join-Path $WorkloadRepositoryPath 'source\Global\Azure.yml'
+    $workload = Get-Content -LiteralPath $workloadPath -Raw -ErrorAction Stop | ConvertFrom-Yaml -ErrorAction Stop
+}
+if ($VerifyExportOnly)
+{
+    if (-not $workload)
+    {
+        throw 'A workload repository path is required to verify export credentials.'
+    }
+    foreach ($envName in $selectedEnvironments)
+    {
+        $environment = $datum.Global.Azure.Environments[$envName]
+        Write-M365DscEnvironmentContext -EnvironmentName $envName -TenantName $environment.AzTenantName `
+            -Operation 'Checking export credentials on the worker'
+        Connect-M365DscEnvironmentContext -TenantName $environment.AzTenantName `
+            -SubscriptionId $environment.AzSubscriptionId | Out-Null
+        $vm = Get-M365DscAgentVm -ProjectName $datum.Global.ProjectSettings.ProjectName -EnvironmentName $envName -ErrorAction Stop
+        if (-not $vm) { throw "Cannot verify export credentials: the worker VM for '$envName' was not found." }
+        $vmStatus = Get-AzVM -ResourceGroupName $vm.ResourceGroupName -Name $vm.Name -Status -ErrorAction Stop
+        if (-not @($vmStatus.Statuses | Where-Object Code -EQ 'PowerState/running').Count)
+        {
+            throw "Cannot verify export credentials: worker '$($vm.Name)' is not running. Start it explicitly and retry."
+        }
+        & "$PSScriptRoot\..\Secrets\Kdbx\Worker Certificates.ps1" -VM $vm -Environment $environment `
+            -EnvironmentName $envName -InvokeCommand ${function:Invoke-WorkerVmScript} `
+            -VerifyExportOnly -WorkloadEnvironment $workload.Environments[$envName]
+    }
+    return
 }
 
 # Chocolatey supplies all software on the build agents. The former agent CDN
@@ -555,10 +664,14 @@ foreach ($envName in $datum.Global.Azure.Environments.Keys)
     #   Upload M365DscLcmApplication certificate for authentication with Azure
     # ---------------------------------------------------------------------------
 
+    if ($workload)
+    {
+        & "$PSScriptRoot\..\Secrets\Kdbx\Worker Certificates.ps1" -VM $vm -Environment $environment `
+            -EnvironmentName $envName -InvokeCommand ${function:Invoke-WorkerVmScript} `
+            -VerifyExportOnly -WorkloadEnvironment $workload.Environments[$envName]
+    }
     & "$PSScriptRoot\..\Secrets\Kdbx\Worker Certificates.ps1" -VM $vm -Environment $environment `
-        -EnvironmentName $envName -InvokeCommand ${function:Invoke-WorkerVmScript}
-    Write-Host "Restarting VM '$($vm.Name)' after installing certificates."
-    Restart-AzVM -ResourceGroupName $vm.ResourceGroupName -Name $vm.Name -ErrorAction Stop | Out-Null
+        -EnvironmentName $envName -InvokeCommand ${function:Invoke-WorkerVmScript} -LcmOnly:($null -ne $workload)
 
     # ------------------------------------------------------------------------------------------------------------
 

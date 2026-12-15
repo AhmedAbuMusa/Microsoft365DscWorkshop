@@ -881,7 +881,7 @@ Describe 'Build agent software installation in the lab scripts' -Tag Integration
         $content = Get-Content -Path $path -Raw
 
         $content | Should -Match 'Update-M365DscEnvironmentMetadata'
-        $content | Should -Not -Match '(?i)source\\Global\\Azure\.yml|azureConfigPath|git add.*Azure\.yml|git push'
+        $content | Should -Not -Match '(?i)azureConfigPath|(?:Set-Content|Out-File).*Azure\.yml|git add.*Azure\.yml|git push'
     }
 
     It "'31 Agent Setup.ps1' polls asynchronous Run Command completion" {
@@ -920,6 +920,27 @@ Describe 'Build agent software installation in the lab scripts' -Tag Integration
         $content | Should -Match 'Worker Certificates\.ps1'
         $content | Should -Match 'protectedParameters'
         $content | Should -Not -Match 'Get-AzKeyVaultSecret|Az\.KeyVault'
+    }
+
+    It "'31 Agent Setup.ps1' defers VM restarts to an explicit RestartOnly operation" {
+        $path = (Resolve-Path -Path "$PSScriptRoot\..\..\lab\Azure\31 Agent Setup.ps1").Path
+        $content = Get-Content -Path $path -Raw
+
+        $content | Should -Match '\[switch\]\$RestartOnly'
+        $content | Should -Match 'if \(\$RestartOnly\)'
+        $content | Should -Match '\$PSCmdlet\.ShouldProcess.*Restart VM'
+        $content | Should -Match 'Restart-AzVM'
+        $content | Should -Not -Match 'Restarting VM.*after installing certificates'
+    }
+
+    It 'The bootstrap asks for restart approval after agent setup' {
+        $path = (Resolve-Path -Path "$PSScriptRoot\..\..\lab\Start Azure Lab.ps1").Path
+        $content = Get-Content -Path $path -Raw
+
+        $content | Should -Match 'Restarting an Azure worker VM interrupts running Azure DevOps jobs'
+        $content | Should -Match 'Type RESTART to restart all selected worker VMs now'
+        $content | Should -Match 'RestartOnly\s*=\s*\$true'
+        $content | Should -Match 'Worker VM restart skipped'
     }
 
     It "'10 Setup App Registrations.ps1' does not print credentials or commit them automatically" {

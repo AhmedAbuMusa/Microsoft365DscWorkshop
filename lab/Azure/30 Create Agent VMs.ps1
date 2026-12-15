@@ -334,14 +334,36 @@ foreach ($envName in $environments)
     # The build agent identity is an Azure user-assigned managed identity, so it has a service principal but no application registration.
     $azIdentity = New-M365DscIdentity -Name $identityName -OnlyServicePrincipals -PassThru
     Write-Host "Setting permissions for managed identity '$identityName' in environment '$envName'."
+    Write-Host "[Progress] Setting Graph and directory permissions for '$identityName' in '$envName'. Permission compilation, role assignment and the VM run command can take several minutes."
     Add-M365DscIdentityPermission -Identity $azIdentity -AccessType Update
 
-    $runCommand = Invoke-AzVMRunCommand `
-        -ResourceGroupName $resourceGroupName `
-        -VMName $vmName `
-        -CommandId 'RunPowerShellScript' `
-        -ScriptString "Set-Item -Path WSMan:\localhost\MaxEnvelopeSizekb -Value 8192" `
-        -ErrorAction Stop
+    Write-Host "[Progress] Setting WSMan MaxEnvelopeSizekb on '$vmName' with an Azure Run Command."
+    # A run command from an interrupted earlier attempt may still be executing; Azure answers 409 until it finishes.
+    $runCommand = $null
+    $runCommandDeadline = [DateTime]::UtcNow.AddMinutes(10)
+    while ($true)
+    {
+        try
+        {
+            $runCommand = Invoke-AzVMRunCommand `
+                -ResourceGroupName $resourceGroupName `
+                -VMName $vmName `
+                -CommandId 'RunPowerShellScript' `
+                -ScriptString "Set-Item -Path WSMan:\localhost\MaxEnvelopeSizekb -Value 8192" `
+                -ErrorAction Stop
+            break
+        }
+        catch
+        {
+            $isBusy = $_.Exception.Message -match 'Run command extension execution is in progress|Conflict'
+            if (-not $isBusy -or [DateTime]::UtcNow -ge $runCommandDeadline)
+            {
+                throw
+            }
+            Write-Host "[Progress] A previous run command is still executing on '$vmName'; waiting 30 seconds before retrying (up to 10 minutes)."
+            Start-Sleep -Seconds 30
+        }
+    }
     if ($runCommand.Status -ne 'Succeeded')
     {
         $runCommandOutput = ($runCommand.Value | ForEach-Object Message) -join [Environment]::NewLine

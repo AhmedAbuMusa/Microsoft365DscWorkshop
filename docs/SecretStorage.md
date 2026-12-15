@@ -21,6 +21,17 @@ credential mechanism unchanged. With customization enabled, workers receive nati
 secret variables and Secure Files, never the KDBX operator database or its passphrase.
 All public configuration belongs in YAML, not the KDBX operator database.
 
+For a legacy workload using native worker certificate stores with `CustomizeWorkload: false`,
+bootstrap also rechecks the export certificate even when agent setup is checkpointed.
+It verifies the workload identity against KDBX, tests application authentication and
+checks LocalSystem private-key access on the running worker. If the certificate is
+missing, the operator must approve installing the existing KDBX certificate on that
+worker. The check does not repair application registrations, validate API permissions,
+rotate certificates, change pipeline YAML, or start stopped workers.
+Agent setup runs in a fresh PowerShell process to isolate Azure module versions.
+Bootstrap reuses the passphrase entered at startup by passing a Windows DPAPI-protected
+copy to that process; the protected value is cleared when the bootstrap run ends.
+
 Automated Key Vault creation, access, role assignment, and networking have been
 removed. Existing vaults and their contents are not accessed, migrated, or deleted.
 The separate [manual App setup walkthrough](temp/GettingStarted%20App.md) is
@@ -57,8 +68,9 @@ not [Microsoft365Dsc](Glossary.md#microsoft365dsc).
 Public settings from operator YAML and available non-secret KDBX metadata always
 populate matching workload `ProjectSettings.yml` and `Azure.yml` fields, preserving
 their schemas and formatting. The default `CustomizeWorkload: false` prevents
-other changes: no credential assets, runtime fixes, workflow rewrites, or KDBX worker
-integration are introduced. Live secrets never enter either checkout. Configure the native
+other changes: no credential assets, runtime fixes, or workflow rewrites are introduced.
+The attended native worker certificate check described above is the only exception to
+automatic worker credential delivery being disabled. Live secrets never enter either checkout. Configure the native
 credential mechanism already required by the unchanged workload separately.
 Set `CustomizeWorkload: true` in operator settings to explicitly enable the
 adaptation and protected worker-delivery behavior in the following paragraphs.
@@ -366,6 +378,9 @@ its client ID and ensures the staged public certificate is registered before
 requesting a token. It reuses the staged private key, does not append duplicate
 public keys, and preserves existing Entra credentials. If this repair fails, the
 pending record is retained and the active record remains unchanged.
+If registration fails before the pending record is saved, the generated certificate
+can remain in the operator's local certificate store without being promoted in KDBX.
+Review its registration and usage before removing it.
 Token validation allows for Entra propagation: only HTTP 401 responses containing
 `AADSTS700027` with the reason `The key was not found` are retried. It makes up to
 13 attempts, with a warning and a 10-second delay between attempts (up to two

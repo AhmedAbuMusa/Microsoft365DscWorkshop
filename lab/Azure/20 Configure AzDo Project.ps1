@@ -349,6 +349,9 @@ foreach ($environment in $environments)
 #        Configuring environment-driven pipelines and pool defaults
 # ------------------------------------------------------------------
 Write-Host 'Populating workload configuration without changing its template schema.' -ForegroundColor Cyan
+Write-Host "[Progress] Upcoming Git publication: Azure DevOps organization '$($datum.Global.ProjectSettings.OrganizationName)', project '$($datum.Global.ProjectSettings.ProjectName)', repository '$($datum.Global.ProjectSettings.RepositoryName)', branch '$PipelineBranch'." -ForegroundColor Cyan
+Write-Host '[Progress] If Git opens a Microsoft sign-in for Azure DevOps, use an account with access to that organization and permission to push. If asked for a directory, use the directory connected to the Azure DevOps organization; it is not necessarily any of the listed workload tenants. Ask the organization administrator if unsure.' -ForegroundColor Cyan
+Write-Host '[Progress] Check the sign-in window destination before authenticating. The optional GitHub checkout is updated locally only during this step.' -ForegroundColor Cyan
 Sync-M365DscPipelinePublicConfiguration -SourceRoot $sourceRepositoryRoot -TargetRoot $PipelineRepositoryPath -IncludeMetadata
 if (-not [string]::IsNullOrWhiteSpace([string]$datum.Global.ProjectSettings.GithubLocalPath))
 {

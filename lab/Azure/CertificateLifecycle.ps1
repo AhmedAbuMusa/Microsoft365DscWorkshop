@@ -28,6 +28,7 @@ function Add-M365DscApplicationCertificate
             type = $key.Type
             usage = $key.Usage
             key = $key.Key
+            customKeyIdentifier = $key.CustomKeyIdentifier
             displayName = $key.DisplayName
             startDateTime = $key.StartDateTime
             endDateTime = $key.EndDateTime

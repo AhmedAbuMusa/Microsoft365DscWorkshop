@@ -671,7 +671,22 @@ function Get-M365DSCCompiledPermissionList2
         [string]$AccessType = 'Update'
     )
 
-    $m365GraphPermissionList = Get-M365DSCCompiledPermissionList -ResourceNameList (Get-M365DSCAllResources) -ErrorAction Stop
+    # Compiling the permission list inspects every Microsoft365DSC resource and takes minutes. It is tenant independent,
+    # so it is computed once per session and reused for every environment.
+    if (-not $script:M365DscCompiledPermissionListCache)
+    {
+        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        Write-Host '[Progress] Compiling the Microsoft365DSC permission list for all resources. This takes a few minutes the first time and is cached for the remaining environments...' -ForegroundColor Cyan
+        $allResources = @(Get-M365DSCAllResources)
+        Write-Host "[Progress] Inspecting $($allResources.Count) Microsoft365DSC resources." -ForegroundColor Cyan
+        $script:M365DscCompiledPermissionListCache = Get-M365DSCCompiledPermissionList -ResourceNameList $allResources -ErrorAction Stop
+        Write-Host "[Progress] Compiled the Microsoft365DSC permission list in $([int]$stopwatch.Elapsed.TotalSeconds) seconds." -ForegroundColor Cyan
+    }
+    else
+    {
+        Write-Host '[Progress] Using the cached Microsoft365DSC permission list.' -ForegroundColor Cyan
+    }
+    $m365GraphPermissionList = $script:M365DscCompiledPermissionListCache
 
     $resourceAppIds = @{
         Graph      = '00000003-0000-0000-c000-000000000000'
@@ -719,11 +734,23 @@ function Get-M365DSCCompiledPermissionList2
         }
     }
 
+    $appRoleIndex = @{}
+    foreach ($servicePrincipalEntry in $servicePrincipals.GetEnumerator())
+    {
+        $roles = @{}
+        foreach ($role in $servicePrincipalEntry.Value.AppRoles)
+        {
+            $roles[[string]$role.Value] = $role
+        }
+        $appRoleIndex[$servicePrincipalEntry.Key] = $roles
+    }
+
     $result = foreach ($permission in $permissions)
     {
         $servicePrincipal = $servicePrincipals."$($permission.Api)"
 
-        $appRole = $servicePrincipal.AppRoles | Where-Object -FilterScript { $_.Value -eq $permission.Permission.Name }
+        $apiRoles = $appRoleIndex."$($permission.Api)"
+        $appRole = if ($apiRoles) { $apiRoles[[string]$permission.Permission.Name] }
 
         [pscustomobject][ordered]@{
             ApiAppId          = $servicePrincipal.AppId

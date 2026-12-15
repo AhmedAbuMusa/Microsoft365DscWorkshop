@@ -133,8 +133,9 @@ Describe 'Azure lab operation catalog' {
         ($operations | Where-Object Id -EQ import).DependsOn | Should -Not -Contain credentials
         [array]::IndexOf($operations.Id, 'preview-drift') | Should -BeLessThan ([array]::IndexOf($operations.Id, 'drift'))
         [array]::IndexOf($operations.Id, 'preview-drift') | Should -BeLessThan ([array]::IndexOf($operations.Id, 'drift-remaining'))
-        $operations[-2].Id | Should -Be stop
-        $operations[-1].Id | Should -Be remove
+        $operations[-3].Id | Should -Be stop
+        $operations[-2].Id | Should -Be remove
+        $operations[-1].Id | Should -Be remove-apps
     }
 }
 
@@ -579,6 +580,20 @@ Describe 'Azure lab menu and dispatch' {
         Should -Invoke Write-Host -ModuleName AzureLabManagement -Times 0 -ParameterFilter {
             $Object -like 'Follow-up:*'
         }
+
+    }
+
+    It 'Requires a separate confirmation before dispatching app cleanup for selected environments' {
+        foreach ($answer in 'Test', '') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id remove-apps
+        Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
+
+        foreach ($answer in 'Test,Dev', 'REMOVE APPS') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id remove-apps
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json
+        $invocation.ScriptPath | Should -Be (Join-Path $fixtureRoot 'lab\Azure\98 Cleanup App Registrations.ps1')
+        $invocation.Arguments.EnvironmentName | Should -Be @('Test', 'Dev')
+        $invocation.Arguments.Confirm | Should -BeFalse
     }
 
     It 'Dispatches KDBX initialization to its [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper)-owned script with credentials collected only in the child' {

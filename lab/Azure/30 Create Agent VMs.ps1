@@ -98,6 +98,12 @@ foreach ($envName in $environments)
     $identityName = Get-M365DscAgentIdentityName -ProjectName $projectName -EnvironmentName $envName
     $resourceGroupName = Get-M365DscAgentResourceGroupName -ProjectName $projectName -EnvironmentName $envName
     $location = $datum.Global.ProjectSettings.BuildAgents.AzureLocation
+    $resourceTags = @{
+        Project     = [string]$projectName
+        Environment = [string]$envName
+        ManagedBy   = 'Bicep'
+    }
+    $createdVm = $false
     $vm = Get-M365DscAgentVm -ProjectName $projectName -EnvironmentName $envName
     if ($null -ne $vm)
     {
@@ -129,11 +135,7 @@ foreach ($envName in $environments)
         $resourceGroup = Get-AzResourceGroup -ErrorAction Stop | Where-Object ResourceGroupName -EQ $resourceGroupName
         if (-not $resourceGroup)
         {
-            New-AzResourceGroup -Name $resourceGroupName -Location $location -Tag @{
-                Project     = $projectName
-                Environment = [string]$envName
-                ManagedBy   = 'Bicep'
-            } -ErrorAction Stop | Out-Null
+            New-AzResourceGroup -Name $resourceGroupName -Location $location -Tag $resourceTags -ErrorAction Stop | Out-Null
         }
 
         $deployment = Invoke-M365DscResourceGroupDeployment -SubscriptionId $environment.AzSubscriptionId -DeploymentParameters @{
@@ -147,23 +149,16 @@ foreach ($envName in $environments)
                 adminUsername = $datum.Global.ProjectSettings.BuildAgents.UserName
                 adminPassword = $datum.Global.ProjectSettings.BuildAgents.Password
                 identityName  = $identityName
-                tags          = @{
-                    Project     = $projectName
-                    Environment = [string]$envName
-                    ManagedBy   = 'Bicep'
-                }
+                tags          = $resourceTags
             }
-            Tag = @{
-                Project     = $projectName
-                Environment = [string]$envName
-                ManagedBy   = 'Bicep'
-            }
+            Tag = $resourceTags
         } -ErrorAction Stop
 
         if ($deployment.ProvisioningState -ne 'Succeeded')
         {
             throw "Bicep deployment for VM '$vmName' did not succeed (state: '$($deployment.ProvisioningState)')."
         }
+        $createdVm = $true
     }
 
     $vmResourceGroupNames[$envName] = $resourceGroupName
@@ -175,6 +170,25 @@ foreach ($envName in $environments)
     }
 
     $vm = Get-AzVM -ResourceGroupName $resourceGroupName -Name $vmName -ErrorAction Stop
+    $tagOsDisk = $createdVm
+    if (-not $createdVm -and $vm.Tags.ManagedBy -eq 'Bicep' -and
+        $vm.Tags.Project -eq $projectName -and $vm.Tags.Environment -eq [string]$envName)
+    {
+        $resourceGroup = Get-AzResourceGroup -Name $resourceGroupName -ErrorAction Stop
+        $tagOsDisk = $resourceGroup.Tags.ManagedBy -eq 'Bicep' -and
+            $resourceGroup.Tags.Project -eq $projectName -and
+            $resourceGroup.Tags.Environment -eq [string]$envName
+    }
+    if ($tagOsDisk)
+    {
+        $osDiskId = [string]$vm.StorageProfile.OsDisk.ManagedDisk.Id
+        $expectedOsDiskId = "/subscriptions/$($environment.AzSubscriptionId)/resourceGroups/$resourceGroupName/providers/Microsoft.Compute/disks/$vmName-osdisk"
+        if (-not [string]::Equals($osDiskId, $expectedOsDiskId, [StringComparison]::OrdinalIgnoreCase))
+        {
+            throw "VM '$vmName' does not have the expected Bicep OS disk '$expectedOsDiskId'; no disk ownership tags were changed."
+        }
+        Update-AzTag -ResourceId $osDiskId -Tag $resourceTags -Operation Merge -ErrorAction Stop | Out-Null
+    }
     $snapshotPrefix = $vmName
     if ($snapshotPrefix.Length -gt 55)
     {
@@ -194,11 +208,6 @@ foreach ($envName in $environments)
         }
     )
     $snapshotLocation = "$($vm.Location)"
-    $resourceTags = @{
-        Project     = "$($datum.Global.ProjectSettings.ProjectName)"
-        Environment = "$envName"
-        ManagedBy   = 'Bicep'
-    }
     $existingSnapshotNames = @(Get-AzSnapshot -ResourceGroupName $resourceGroupName -ErrorAction Stop | Select-Object -ExpandProperty Name)
     foreach ($diskSnapshot in $diskSnapshots)
     {
@@ -301,7 +310,11 @@ foreach ($envName in $environments)
         Write-Host "Managed identity '$identityName' was not found; creating it."
         $id = New-AzResource -ResourceName $identityName -ResourceGroupName $resourceGroupName `
             -ResourceType 'Microsoft.ManagedIdentity/userAssignedIdentities' -ApiVersion '2023-01-31' `
-            -Location $vm.Location -PropertyObject @{} -Force -ErrorAction Stop
+            -Location $vm.Location -PropertyObject @{} -Tag @{
+                Project = [string]$datum.Global.ProjectSettings.ProjectName
+                Environment = [string]$envName
+                ManagedBy = 'Bicep'
+            } -Force -ErrorAction Stop
     }
     $identityResourceId = "/subscriptions/$($environment.AzSubscriptionId)/resourceGroups/$resourceGroupName/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$identityName"
     if (-not [string]::Equals([string]$id.ResourceId, $identityResourceId, [StringComparison]::OrdinalIgnoreCase))

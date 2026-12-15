@@ -45,6 +45,25 @@ foreach ($name in $names)
             }
             else
             {
+                if (Test-M365DscSecret "Certificate/$name/$role")
+                {
+                    $existingCertificate = Get-M365DscStoredCertificate -EnvironmentName $name -IdentityName $role
+                    $certificate = $null
+                    try
+                    {
+                        $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
+                            $existingCertificate.Pfx, $existingCertificate.Password,
+                            [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
+                        Add-M365DscApplicationCertificate -ApplicationObjectId $application.Id -Certificate $certificate
+                        Test-M365DscCertificateAuthentication -TenantId $context.Tenant.Id -ApplicationId $application.AppId -StoredCertificate $existingCertificate
+                    }
+                    finally
+                    {
+                        if ($certificate) { $certificate.Dispose() }
+                        $existingCertificate.Password.Dispose()
+                        [Array]::Clear($existingCertificate.Pfx, 0, $existingCertificate.Pfx.Length)
+                    }
+                }
                 $id = ConvertTo-M365DscSecureString $application.AppId
                 try { Set-M365DscSecret -Name $binding -Value $id } finally { $id.Dispose() }
             }

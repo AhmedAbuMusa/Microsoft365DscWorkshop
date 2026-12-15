@@ -32,6 +32,30 @@ Describe 'Separate KDBX operator storage' {
         $env:M365DSC_SECRET_STORE = $previousPath
         & (Get-Module Store) { param($Root) $script:RepositoryRoot = $Root } $previousRoot
     }
+    It 'Removes only the verified application binding and retains certificates across reopening' {
+        Open-M365DscSecretStore -Path $path -Password $password -Create
+        $id = ConvertTo-SecureString '11111111-1111-1111-1111-111111111111' -AsPlainText -Force
+        try {
+            Set-M365DscSecret -Name 'Application/Dev/Setup' -Value $id
+            Set-M365DscSecret -Name 'Certificate/Dev/Setup' -Value $password
+            { Remove-M365DscApplicationBinding -EnvironmentName Dev -IdentityName Setup -ApplicationId 'other' } | Should -Throw '*changed*'
+            Test-M365DscSecret 'Application/Dev/Setup' | Should -BeTrue
+            Remove-M365DscApplicationBinding -EnvironmentName Dev -IdentityName Setup -ApplicationId '11111111-1111-1111-1111-111111111111'
+        }
+        finally { $id.Dispose() }
+        Close-M365DscSecretStore
+        Open-M365DscSecretStore -Path $path -Password $password
+        Test-M365DscSecret 'Application/Dev/Setup' | Should -BeFalse
+        Test-M365DscSecret 'Certificate/Dev/Setup' | Should -BeTrue
+    }
+    It 'Retains an application binding when removal cannot be persisted' {
+        Open-M365DscSecretStore -Path $path -Password $password -Create
+        Set-M365DscSecret -Name 'Application/Dev/Setup' -Value $password
+        Mock -ModuleName Store Save-KdbxStore { throw 'Synthetic save failure' }
+        { Remove-M365DscApplicationBinding -EnvironmentName Dev -IdentityName Setup -ApplicationId 'synthetic-long-passphrase' } |
+            Should -Throw '*Synthetic save failure*'
+        Test-M365DscSecret 'Application/Dev/Setup' | Should -BeTrue
+    }
     It 'Retains expired certificate history for rotation and removes only staged records' {
         Open-M365DscSecretStore -Path $path -Password $password -Create
         $rsa = [Security.Cryptography.RSA]::Create(2048)

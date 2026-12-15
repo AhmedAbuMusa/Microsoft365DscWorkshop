@@ -428,6 +428,31 @@ function Remove-M365DscPendingCertificate
     }
 }
 
+function Remove-M365DscApplicationBinding
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$EnvironmentName,
+        [Parameter(Mandatory)][string]$IdentityName,
+        [Parameter(Mandatory)][string]$ApplicationId
+    )
+    $name = "Application/$EnvironmentName/$IdentityName"
+    $entry = Get-KdbxEntry $name
+    if (-not $entry) { throw "The KDBX application binding '$name' is missing." }
+    if ($entry.Strings.ReadSafe('Password') -ne $ApplicationId)
+    {
+        throw "The KDBX application binding '$name' changed; it was not removed."
+    }
+    $entries = $global:M365DscKdbxStore.Database.RootGroup.Entries
+    $null = $entries.Remove($entry)
+    try { Save-KdbxStore }
+    catch
+    {
+        $entries.Add($entry)
+        throw
+    }
+}
+
 function Get-KdbxJson
 {
     param([string]$Name)
@@ -712,4 +737,4 @@ function Get-M365DscStoredCertificate
     finally { if ($certificate) { $certificate.Dispose() } }
 }
 
-Export-ModuleMember -Function Resolve-M365DscKdbxPath,Open-M365DscSecretStore,Close-M365DscSecretStore,Get-M365DscKdbxProtectedPassword,Clear-M365DscKdbxProtectedPassword,Get-M365DscSecretName,Get-M365DscSecret,Set-M365DscSecret,Test-M365DscSecret,Set-M365DscSecretJson,Remove-M365DscPendingCertificate,Get-M365DscDeploymentId,Get-M365DscKdbxProjectCredentials,Get-M365DscKdbxProjectSettings,Save-M365DscKdbxEnvironmentConfiguration,Move-M365DscKdbxEnvironmentConfiguration,Update-M365DscDatumFromKdbx,Get-M365DscStoredCertificate
+Export-ModuleMember -Function Resolve-M365DscKdbxPath,Open-M365DscSecretStore,Close-M365DscSecretStore,Get-M365DscKdbxProtectedPassword,Clear-M365DscKdbxProtectedPassword,Get-M365DscSecretName,Get-M365DscSecret,Set-M365DscSecret,Test-M365DscSecret,Set-M365DscSecretJson,Remove-M365DscPendingCertificate,Remove-M365DscApplicationBinding,Get-M365DscDeploymentId,Get-M365DscKdbxProjectCredentials,Get-M365DscKdbxProjectSettings,Save-M365DscKdbxEnvironmentConfiguration,Move-M365DscKdbxEnvironmentConfiguration,Update-M365DscDatumFromKdbx,Get-M365DscStoredCertificate

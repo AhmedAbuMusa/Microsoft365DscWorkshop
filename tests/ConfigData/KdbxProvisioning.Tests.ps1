@@ -152,6 +152,7 @@ Describe 'Isolated KDBX application registration' {
             'CN=SyntheticRegistration', $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256,
             [Security.Cryptography.RSASignaturePadding]::Pkcs1)
         $certificate = $request.CreateSelfSigned([DateTimeOffset]::Now.AddMinutes(-1), [DateTimeOffset]::Now.AddDays(1))
+        $registrationCertificate = $certificate
     }
     AfterAll { $certificate.Dispose(); $rsa.Dispose() }
     BeforeEach {
@@ -211,6 +212,44 @@ Describe 'Isolated KDBX application registration' {
         { & $register } | Should -Throw '*binding mismatch*'
         Should -Invoke Set-M365DscSecret -Times 0
         Should -Invoke New-M365DscIdentity -Times 0 -ParameterFilter { $GenereateCertificate }
+    }
+    It 'Reattaches and verifies retained certificates before creating new application bindings' {
+        Mock New-M365DscIdentity {
+            @{ Id = 'app-object'; AppId = 'synthetic-app'; AppPrincipalId = 'synthetic-principal' }
+        }
+        Mock Test-M365DscSecret { $Name -like 'Certificate/*' }
+        Mock Get-M365DscStoredCertificate {
+            @{
+                Thumbprint = $registrationCertificate.Thumbprint
+                Pfx = $registrationCertificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, 'synthetic-pfx')
+                Password = ConvertTo-M365DscSecureString 'synthetic-pfx'
+            }
+        }
+        Mock Add-M365DscApplicationCertificate {}
+        Mock Get-Item { @{ HasPrivateKey = $true } } -ParameterFilter { $LiteralPath -like 'Cert:*' }
+        Mock Set-M365DscRegistrationCertificate {
+            @{ Thumbprint = $registrationCertificate.Thumbprint; Pfx = [byte[]]@(1,2,3); Password = ConvertTo-M365DscSecureString 'synthetic-pfx' }
+        }
+        & $register
+        Should -Invoke Add-M365DscApplicationCertificate -Times 3 -Exactly -ParameterFilter { $ApplicationObjectId -eq 'app-object' }
+        Should -Invoke Test-M365DscCertificateAuthentication -Times 3 -Exactly
+        Should -Invoke Set-M365DscSecret -Times 3 -Exactly -ParameterFilter { $Name -like 'Application/Dev/*' }
+    }
+    It 'Leaves the new application unbound when retained certificate authentication fails' {
+        Mock New-M365DscIdentity {
+            @{ Id = 'app-object'; AppId = 'synthetic-app'; AppPrincipalId = 'synthetic-principal' }
+        }
+        Mock Test-M365DscSecret { $Name -like 'Certificate/*' }
+        Mock Get-M365DscStoredCertificate {
+            @{
+                Pfx = $registrationCertificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, 'synthetic-pfx')
+                Password = ConvertTo-M365DscSecureString 'synthetic-pfx'
+            }
+        }
+        Mock Add-M365DscApplicationCertificate {}
+        Mock Test-M365DscCertificateAuthentication { throw 'Synthetic authentication failure' }
+        { & $register } | Should -Throw '*Synthetic authentication failure*'
+        Should -Invoke Set-M365DscSecret -Times 0 -ParameterFilter { $Name -like 'Application/*' }
     }
 }
 
@@ -558,8 +597,10 @@ Describe 'Worker VM provisioning backend isolation' {
         function Get-AzSnapshot { [CmdletBinding()]param($ResourceGroupName) }
         function New-AzSnapshotConfig { [CmdletBinding()]param($SourceResourceId, $Location, $CreateOption, $SkuName, $Tag) }
         function New-AzSnapshot { [CmdletBinding()]param($ResourceGroupName, $SnapshotName, $Snapshot) }
+        function Update-AzTag { [CmdletBinding()]param($ResourceId, $Tag, $Operation) }
         function bicep {}
-        function Get-AzResourceGroup { [CmdletBinding()]param() }
+        function Get-AzResourceGroup { [CmdletBinding()]param($Name) }
+        function New-AzResourceGroup { [CmdletBinding()]param($Name, $Location, $Tag) }
         function Invoke-M365DscResourceGroupDeployment { [CmdletBinding()]param($SubscriptionId, $DeploymentParameters) }
     }
     BeforeEach {
@@ -575,7 +616,9 @@ Describe 'Worker VM provisioning backend isolation' {
         $existingVm = @{
             Name = 'synthetic-vm'; ResourceGroupName = 'synthetic-rg'; Location = 'westeurope'
             Statuses = @(@{ Code = 'PowerState/running' })
-            StorageProfile = @{ OsDisk = @{ ManagedDisk = @{ Id = 'synthetic-disk' } }; DataDisks = @() }
+            StorageProfile = @{ OsDisk = @{ ManagedDisk = @{
+                Id = '/subscriptions/synthetic-subscription/resourceGroups/synthetic-rg/providers/Microsoft.Compute/disks/synthetic-vm-osdisk'
+            } }; DataDisks = @() }
         }
         Mock Write-Host {}
         Mock Write-M365DscEnvironmentContext {}
@@ -588,6 +631,7 @@ Describe 'Worker VM provisioning backend isolation' {
         Mock Get-AzSnapshot { @() }
         Mock New-AzSnapshotConfig { @{ SourceResourceId = $SourceResourceId } }
         Mock New-AzSnapshot { @{ Name = $SnapshotName } }
+        Mock Update-AzTag {}
     }
     It 'Reuses the existing KDBX VM and reaches disk snapshot creation without any Key Vault name' {
         & $provision
@@ -595,6 +639,7 @@ Describe 'Worker VM provisioning backend isolation' {
         Should -Invoke New-AzSnapshot -Times 1 -Exactly -ParameterFilter {
             $ResourceGroupName -eq 'synthetic-rg' -and $SnapshotName -eq 'synthetic-vm-AfterInstall'
         }
+        Should -Invoke Update-AzTag -Times 0
     }
     It 'Checks the required providers in each selected subscription before looking up or provisioning VMs' {
         $datum.Global.Azure.Environments.Test = $datum.Global.Azure.Environments.Dev.Clone()
@@ -632,6 +677,58 @@ Describe 'Worker VM provisioning backend isolation' {
             $DeploymentParameters.TemplateParameterObject.vmName -eq 'synthetic-vm'
         }
         Should -Invoke New-AzSnapshot -Times 1 -Exactly
+        Should -Invoke Update-AzTag -Times 1 -Exactly -ParameterFilter {
+            $ResourceId -eq $existingVm.StorageProfile.OsDisk.ManagedDisk.Id -and $Operation -eq 'Merge' -and
+            $Tag.Project -eq 'synthetic' -and $Tag.Environment -eq 'Dev' -and $Tag.ManagedBy -eq 'Bicep'
+        }
+        Should -Invoke New-AzSnapshotConfig -Times 1 -Exactly -ParameterFilter {
+            $Tag.Project -eq 'synthetic' -and $Tag.Environment -eq 'Dev' -and $Tag.ManagedBy -eq 'Bicep'
+        }
+        Should -Invoke Invoke-M365DscResourceGroupDeployment -Times 1 -Exactly -ParameterFilter {
+            $DeploymentParameters.TemplateParameterObject.tags.Project -eq 'synthetic' -and
+            $DeploymentParameters.TemplateParameterObject.tags.Environment -eq 'Dev' -and
+            $DeploymentParameters.TemplateParameterObject.tags.ManagedBy -eq 'Bicep'
+        }
+    }
+    It 'Retries OS disk tagging for an existing Bicep worker in its owned group' {
+        $existingVm.Tags = @{ Project = 'synthetic'; Environment = 'Dev'; ManagedBy = 'Bicep' }
+        Mock Get-AzResourceGroup { @{ Tags = @{ Project = 'synthetic'; Environment = 'Dev'; ManagedBy = 'Bicep' } } }
+        & $provision
+        Should -Invoke Update-AzTag -Times 1 -Exactly
+    }
+    It 'Tags a newly created resource group with the same ownership as its resources' {
+        Mock Get-M365DscAgentVm { $null }
+        Mock Get-AzResourceGroup { $null }
+        Mock New-AzResourceGroup {}
+        Mock Invoke-M365DscResourceGroupDeployment { @{ ProvisioningState = 'Succeeded' } }
+        & $provision
+        Should -Invoke New-AzResourceGroup -Times 1 -Exactly -ParameterFilter {
+            $Name -eq 'synthetic-rg' -and $Tag.Project -eq 'synthetic' -and
+            $Tag.Environment -eq 'Dev' -and $Tag.ManagedBy -eq 'Bicep'
+        }
+    }
+    It 'Does not claim disks belonging to adopted workers or unowned resource groups' {
+        $existingVm.Tags = @{ Project = 'synthetic'; Environment = 'Dev'; ManagedBy = 'Bicep' }
+        Mock Get-AzResourceGroup { @{ Tags = @{ Project = 'other'; Environment = 'Dev'; ManagedBy = 'Bicep' } } }
+        & $provision
+        Should -Invoke Update-AzTag -Times 0
+    }
+    It 'Rejects an unexpected OS disk instead of claiming it' {
+        Mock Get-M365DscAgentVm { $null }
+        Mock Get-AzResourceGroup { @{ ResourceGroupName = 'synthetic-rg' } }
+        Mock Invoke-M365DscResourceGroupDeployment { @{ ProvisioningState = 'Succeeded' } }
+        $existingVm.StorageProfile.OsDisk.ManagedDisk.Id = '/subscriptions/other/disks/unrelated'
+        { & $provision } | Should -Throw '*expected Bicep OS disk*'
+        Should -Invoke Update-AzTag -Times 0
+        Should -Invoke New-AzSnapshot -Times 0
+    }
+    It 'Stops provisioning if disk tagging fails' {
+        Mock Get-M365DscAgentVm { $null }
+        Mock Get-AzResourceGroup { @{ ResourceGroupName = 'synthetic-rg' } }
+        Mock Invoke-M365DscResourceGroupDeployment { @{ ProvisioningState = 'Succeeded' } }
+        Mock Update-AzTag { throw 'Synthetic tag failure' }
+        { & $provision } | Should -Throw '*Synthetic tag failure*'
+        Should -Invoke New-AzSnapshot -Times 0
     }
 }
 
@@ -651,7 +748,7 @@ Describe 'Worker managed identity tenant isolation' {
         function Get-M365DscAgentIdentityName { param($ProjectName, $EnvironmentName) "identity-$EnvironmentName" }
         function Get-AzVM { [CmdletBinding()]param($ResourceGroupName, $Name, [switch]$Status) }
         function Get-AzResource { [CmdletBinding()]param($ResourceGroupName, $ResourceType) }
-        function New-AzResource { [CmdletBinding()]param($ResourceName, $ResourceGroupName, $ResourceType, $ApiVersion, $Location, $PropertyObject, [switch]$Force) }
+        function New-AzResource { [CmdletBinding()]param($ResourceName, $ResourceGroupName, $ResourceType, $ApiVersion, $Location, $PropertyObject, $Tag, [switch]$Force) }
         function Get-AzUserAssignedIdentity { [CmdletBinding()]param($ResourceGroupName) }
         function New-AzUserAssignedIdentity { [CmdletBinding()]param($Name, $ResourceGroupName, $Location) }
         function Update-AzVM { [CmdletBinding()]param($ResourceGroupName, $VM, $IdentityType, $IdentityId) }
@@ -730,7 +827,8 @@ Describe 'Worker managed identity tenant isolation' {
             $ResourceName -eq 'identity-Test' -and $ResourceGroupName -eq 'rg-Test' -and
             $ResourceType -eq 'Microsoft.ManagedIdentity/userAssignedIdentities' -and
             $ApiVersion -eq '2023-01-31' -and $Location -eq 'westeurope' -and $Force -and
-            $PropertyObject.Count -eq 0
+            $PropertyObject.Count -eq 0 -and $Tag.Project -eq 'synthetic' -and
+            $Tag.Environment -eq 'Test' -and $Tag.ManagedBy -eq 'Bicep'
         }
         Should -Invoke Update-AzVM -Times 1 -Exactly -ParameterFilter { $IdentityId -contains $identities.Test.ResourceId }
     }

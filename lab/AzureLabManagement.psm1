@@ -206,6 +206,15 @@ function Get-M365DscAzureLabOperation
             Description = 'Remove worker resources, worker identities, and agent registrations.'
             Impact = 'Deletes worker identities, VMs, disks, snapshots, networking, and eligible managed resource groups. This cannot be undone. Review the target environments carefully.'
         }
+        @{
+            Id = 'remove-apps'; Category = 'Cleanup'; Script = 'lab\Azure\98 Cleanup App Registrations.ps1'
+            MenuGroup = 'Shutdown and cleanup'; MenuLabel = 'REMOVE app registrations (destructive)'
+            FollowUp = 'Re-run app setup and update pipeline credentials before using the lab again. KDBX certificates are retained.'
+            DependsOn = @(); DependsOnAny = @()
+            PrerequisiteNotes = 'Remove workers and their Azure DevOps agent registrations first. Requires the original KDBX database and tenant administrator permissions.'
+            Description = 'Remove KDBX-bound tenant app registrations and their permissions after worker cleanup.'
+            Impact = 'Revokes app permissions and deletes the selected deployment app registrations. Pipelines and other consumers using them will stop working.'
+        }
     ) | ForEach-Object { [pscustomobject]$_ }
 }
 
@@ -214,7 +223,7 @@ function Read-M365DscAzureLabArgument
     param ([Parameter(Mandatory)]$Operation)
 
     $arguments = @{}
-    if ($Operation.Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove')
+    if ($Operation.Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove', 'remove-apps')
     {
         $rules = 'Enter configured environment names separated by commas (for example Test,Dev). Enter selects all configured environments.'
         $value = Read-M365DscValidatedInput -Prompt 'Environments' -Rules $rules -AllowEmpty -Validate {
@@ -374,7 +383,7 @@ function Invoke-M365DscAzureLabOperation
     {
         Write-Host "Pipeline branch: refs/heads/$($arguments.PipelineBranch)" -ForegroundColor Cyan
     }
-    if ($Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove')
+    if ($Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove', 'remove-apps')
     {
         $scope = if ($arguments.EnvironmentName) { $arguments.EnvironmentName -join ', ' } else { 'ALL configured environments' }
         Write-Host "Environment scope: $scope" -ForegroundColor Yellow
@@ -383,7 +392,11 @@ function Invoke-M365DscAzureLabOperation
     if ($operation.Impact -and -not $isPreview)
     {
         Write-Warning $operation.Impact
-        $phrase = if ($Id -eq 'remove') { 'REMOVE WORKERS' } else { 'RUN' }
+        $phrase = switch ($Id) {
+            'remove' { 'REMOVE WORKERS' }
+            'remove-apps' { 'REMOVE APPS' }
+            default { 'RUN' }
+        }
         $confirmation = Read-M365DscValidatedInput -Prompt 'Confirm operation' `
             -Rules "Type $phrase to proceed; Enter or CANCEL returns to the menu." -DefaultValue CANCEL -Validate {
                 param($Value) if ($Value -cnotin $phrase, 'CANCEL') { "Type $phrase or CANCEL." }
@@ -394,6 +407,7 @@ function Invoke-M365DscAzureLabOperation
             return
         }
     }
+    if ($Id -eq 'remove-apps') { $arguments.Confirm = $false }
     $runnerArguments = @{
         ScriptPath = $scriptPath
         Arguments = $arguments
@@ -448,7 +462,7 @@ function Start-M365DscAzureLabMenu
                 $previousGroup = $operation.MenuGroup
             }
             $status = $statuses[$operation.Id]
-            $color = if ($operation.Id -eq 'remove') { 'Red' } else { Get-M365DscAzureLabStatusColor -Status $status.Status }
+            $color = if ($operation.Id -in 'remove', 'remove-apps') { 'Red' } else { Get-M365DscAzureLabStatusColor -Status $status.Status }
             Write-Host ('  [{0,2}] {1,-16} {2,-16} {3}' -f ($index + 1), $operation.Id, "[$($status.Status)]", $operation.MenuLabel) -ForegroundColor $color
         }
         Write-Host "`n  [ 0] Exit     details <number/ID>     help (colors and safety notes)"

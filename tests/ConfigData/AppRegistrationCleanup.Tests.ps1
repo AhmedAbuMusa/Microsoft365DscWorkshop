@@ -97,6 +97,36 @@ Describe 'Azure app registration cleanup' {
         Should -Invoke Remove-MgApplication -Times 1 -Exactly -ParameterFilter { $ApplicationId -eq 'app-object' }
         Should -Invoke Remove-M365DscApplicationBinding -Times 1 -Exactly -ParameterFilter { $EnvironmentName -eq 'Dev' -and $ApplicationId -eq $id }
     }
+    It 'stops without contacting Azure DevOps when no selected app has a KDBX binding' {
+        $fixtureBindings.Clear()
+        & $scriptPath -EnvironmentName Dev -Confirm:$false
+        Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like '*No KDBX-bound app registrations*remove-unbound-apps*' }
+        Should -Invoke Get-M365DscSecret -Times 0 -Exactly -ParameterFilter { $Name -eq 'ProjectSettings' }
+        Should -Invoke Invoke-RestMethod -Times 0
+        Should -Invoke Connect-M365Dsc -Times 0
+        Should -Invoke Remove-MgApplication -Times 0
+        Should -Invoke Get-M365DscBootstrapCheckpointBinding -Times 0
+    }
+    It 'reports an Azure DevOps 404 during <Stage> lookup without treating it as a missing pool' -ForEach @(
+        @{ Stage = 'pool' }
+        @{ Stage = 'agent' }
+    ) {
+        Mock Invoke-RestMethod {
+            if ($Stage -eq 'agent' -and $Uri -match '/pools\?') {
+                return @{ value = @(@{ id = 1; name = 'pool' }) }
+            }
+            throw [System.Net.Http.HttpRequestException]::new('Synthetic 404', $null, [System.Net.HttpStatusCode]::NotFound)
+        }
+        { & $scriptPath -EnvironmentName Dev -Confirm:$false } | Should -Throw '*agent lookup returned HTTP 404*Verify the organization name and PAT access*'
+        Should -Invoke Remove-MgApplication -Times 0
+    }
+    It 'propagates Azure DevOps errors other than 404' {
+        Mock Invoke-RestMethod {
+            throw [System.Net.Http.HttpRequestException]::new('Synthetic 403', $null, [System.Net.HttpStatusCode]::Forbidden)
+        }
+        { & $scriptPath -EnvironmentName Dev -Confirm:$false } | Should -Throw '*Synthetic 403*'
+        Should -Invoke Remove-MgApplication -Times 0
+    }
     It 'Refuses to delete an application shared by an unselected environment' {
         $fixtureBindings['Application/Test/M365DscSetupApplication'] = $id
         { & $scriptPath -EnvironmentName Dev -Confirm:$false } | Should -Throw '*also bound to unselected environment*'

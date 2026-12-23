@@ -34,12 +34,25 @@ function Assert-CleanupAgentsRemoved
     param([string]$Organization, [string]$Pool, [string]$Token, [string[]]$ComputerNames)
     $headers = @{ Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(":$Token")) }
     $base = "https://dev.azure.com/$([Uri]::EscapeDataString($Organization))/_apis/distributedtask"
-    $pools = @((Invoke-RestMethod -Uri "$base/pools?poolName=$([Uri]::EscapeDataString($Pool))&api-version=7.1" `
-            -Headers $headers -Method Get -ErrorAction Stop).value | Where-Object name -EQ $Pool)
-    if ($pools.Count -gt 1) { throw "More than one Azure DevOps agent pool is named '$Pool'." }
-    if ($pools.Count -eq 0) { return }
-    $agents = @((Invoke-RestMethod -Uri "$base/pools/$($pools[0].id)/agents?api-version=7.1" `
-            -Headers $headers -Method Get -ErrorAction Stop).value)
+    try
+    {
+        $pools = @((Invoke-RestMethod -Uri "$base/pools?poolName=$([Uri]::EscapeDataString($Pool))&api-version=7.1" `
+                -Headers $headers -Method Get -ErrorAction Stop).value | Where-Object name -EQ $Pool)
+        if ($pools.Count -gt 1) { throw "More than one Azure DevOps agent pool is named '$Pool'." }
+        if ($pools.Count -eq 0) { return }
+        $agents = @((Invoke-RestMethod -Uri "$base/pools/$($pools[0].id)/agents?api-version=7.1" `
+                -Headers $headers -Method Get -ErrorAction Stop).value)
+    }
+    catch
+    {
+        $statusCode = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode }
+            elseif ($_.Exception.StatusCode) { [int]$_.Exception.StatusCode } else { 0 }
+        if ($statusCode -eq 404)
+        {
+            throw "Azure DevOps agent lookup returned HTTP 404 for organization '$Organization'. Verify the organization name and PAT access; no app registrations were deleted."
+        }
+        throw
+    }
     foreach ($computerName in $ComputerNames)
     {
         $pattern = '^{0}-\d+$' -f [regex]::Escape($computerName)
@@ -93,11 +106,6 @@ function Open-CleanupCheckpointLease
 }
 
 Open-M365DscSecretStore -ExistingOnly
-$projectSecrets = Get-CleanupJson -Name 'ProjectSettings'
-if ([string]::IsNullOrWhiteSpace([string]$projectSecrets.PersonalAccessToken))
-{
-    throw 'The KDBX project settings do not contain the Azure DevOps PAT needed to verify agent removal.'
-}
 $datum = New-DatumStructure -DefinitionFile "$root\source\Datum.yml"
 $allNames = @($datum.Global.Azure.Environments.Keys)
 if ($EnvironmentName -and @($EnvironmentName | Where-Object { $_ -notin $allNames }).Count)
@@ -143,6 +151,21 @@ foreach ($name in $names)
             }
         }
     }
+}
+
+$namesWithBindings = @($names | Where-Object {
+        $name = $_
+        @($roles | Where-Object { $bindings["$name/$_"] }).Count -gt 0
+    })
+if (-not $namesWithBindings.Count)
+{
+    Write-Warning 'No KDBX-bound app registrations were found in the selected environments; no app registrations were deleted. Use remove-unbound-apps to review name-matching candidates.'
+    return
+}
+$projectSecrets = Get-CleanupJson -Name 'ProjectSettings'
+if ([string]::IsNullOrWhiteSpace([string]$projectSecrets.PersonalAccessToken))
+{
+    throw 'The KDBX project settings do not contain the Azure DevOps PAT needed to verify agent removal.'
 }
 
 foreach ($name in $names)

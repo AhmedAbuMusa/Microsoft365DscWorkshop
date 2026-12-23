@@ -85,7 +85,7 @@ Describe 'Azure lab operation catalog' {
             'lab\Get Azure Lab Status.ps1'
             'lab\Secrets\Kdbx\Show Operator Secrets.ps1'
             Get-ChildItem "$repositoryRoot\lab\Azure" -Filter '*.ps1' |
-                Where-Object Name -Match '^\d+ ' |
+                Where-Object { $_.Name -Match '^\d+ ' -and $_.Name -notin '46 Create Delta Report Reference Scenario.ps1', '47 Rename Delta Report Reference Group.ps1' } |
                 ForEach-Object { "lab\Azure\$($_.Name)" }
         )
         @($operations.Script | Sort-Object) | Should -Be @($expected | Sort-Object)
@@ -131,12 +131,34 @@ Describe 'Azure lab operation catalog' {
         ($operations | Where-Object Id -EQ import).DependsOnAny | Should -BeNullOrEmpty
         ($operations | Where-Object Id -EQ import).DependsOn | Should -Contain 'kdbx-credentials'
         ($operations | Where-Object Id -EQ import).DependsOn | Should -Not -Contain credentials
+        ($operations | Where-Object Id -EQ inventory).Impact | Should -Be ''
+        ($operations | Where-Object Id -EQ inventory).Description | Should -Match 'no changes are made'
+        ($operations | Where-Object Id -EQ rotate-credentials).DependsOn | Should -Contain apps
+        ($operations | Where-Object Id -EQ rotate-credentials).Impact | Should -Match 'not updated automatically'
         [array]::IndexOf($operations.Id, 'preview-drift') | Should -BeLessThan ([array]::IndexOf($operations.Id, 'drift'))
         [array]::IndexOf($operations.Id, 'preview-drift') | Should -BeLessThan ([array]::IndexOf($operations.Id, 'drift-remaining'))
-        $operations[-3].Id | Should -Be stop
-        $operations[-2].Id | Should -Be remove
-        $operations[-1].Id | Should -Be remove-apps
+        $operations[-4].Id | Should -Be stop
+        $operations[-3].Id | Should -Be remove
+        $operations[-2].Id | Should -Be remove-apps
+        $operations[-1].Id | Should -Be remove-unbound-apps
     }
+
+    It 'Forwards the selected environments to app setup with credential rotation enabled' {
+        $rotationRoot = Join-Path $TestDrive 'rotation-wrapper'
+        $null = New-Item -ItemType Directory -Path $rotationRoot -Force
+        Copy-Item (Join-Path $repositoryRoot 'lab\Azure\12 Rotate App Credentials.ps1') -Destination $rotationRoot
+        @'
+[CmdletBinding()]
+param([string[]]$EnvironmentName, [switch]$RotateCredentials)
+$PSBoundParameters | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'captured-arguments.json')
+'@ | Set-Content -LiteralPath (Join-Path $rotationRoot '10 Setup App Registrations.ps1')
+        $environments = @('Test', 'Dev')
+        & (Join-Path $rotationRoot '12 Rotate App Credentials.ps1') -EnvironmentName $environments
+        $captured = Get-Content -LiteralPath (Join-Path $rotationRoot 'captured-arguments.json') -Raw | ConvertFrom-Json
+        $captured.RotateCredentials | Should -BeTrue
+        $captured.EnvironmentName | Should -Be @('Test', 'Dev')
+    }
+
 }
 
 Describe 'Azure lab menu and dispatch' {
@@ -161,6 +183,28 @@ Describe 'Azure lab menu and dispatch' {
         $invocation.Arguments.Count | Should -Be 0
         $invocation.WorkingDirectory | Should -Be $fixtureRoot
         $invocation.RequiredModulesPath | Should -Be (Join-Path $fixtureRoot 'output\RequiredModules')
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Dispatches the live resource inventory to its read-only script with selected environments' {
+        foreach ($answer in 'Test,Dev') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id inventory
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json
+        $invocation.ScriptPath | Should -Be (Join-Path $fixtureRoot 'lab\Azure\99 Audit Pipeline Resources.ps1')
+        $invocation.Arguments.EnvironmentName | Should -Be @('Test', 'Dev')
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Requires the explicit rotation confirmation before dispatching selected environments' {
+        foreach ($answer in 'Test', '') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id rotate-credentials
+        Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
+
+        foreach ($answer in 'Test,Dev', 'ROTATE APP CREDENTIALS') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id rotate-credentials
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json
+        $invocation.ScriptPath | Should -Be (Join-Path $fixtureRoot 'lab\Azure\12 Rotate App Credentials.ps1')
+        $invocation.Arguments.EnvironmentName | Should -Be @('Test', 'Dev')
         $answers.Count | Should -Be 0
     }
 
@@ -447,6 +491,7 @@ Describe 'Azure lab menu and dispatch' {
                     $checkpoint | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $path
                 }
                 $answers.Enqueue('prep')
+                $answers.Enqueue('')
                 $answers.Enqueue('0')
                 Start-M365DscAzureLabMenu
                 $prepLines = @($rendered | Where-Object { $_.Text -match '^\s+\[\s*\d+\]\s+prep\s+\[' })
@@ -460,7 +505,7 @@ Describe 'Azure lab menu and dispatch' {
     It 'Returns to the menu after validation, accepts a numeric selection, and exits without another operation' {
         $operations = @(Get-M365DscAzureLabOperation)
         $connectionNumber = [string]([array]::IndexOf($operations.Id, 'connections') + 1)
-        foreach ($answer in 'not-an-operation', '1', $connectionNumber, '', '0') { $answers.Enqueue($answer) }
+        foreach ($answer in 'not-an-operation', '1', $connectionNumber, '', '', '0') { $answers.Enqueue($answer) }
         Start-M365DscAzureLabMenu
         $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json
         $invocation.ScriptPath | Should -Be (Join-Path $fixtureRoot 'lab\Azure\11 Test Connection.ps1')
@@ -469,6 +514,50 @@ Describe 'Azure lab menu and dispatch' {
         Should -Invoke Write-Warning -ModuleName AzureLabManagement -Times 1 -ParameterFilter {
             $Message -eq 'Choose a displayed number/ID, details <number/ID>, help, or 0.'
         }
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Pauses after <Selection> <Outcome> before rendering the menu again' -ForEach @(
+        @{ Selection = 'prep'; Outcome = 'succeeds'; Fail = $false }
+        @{ Selection = 'prep'; Outcome = 'fails'; Fail = $true }
+        @{ Selection = 'status'; Outcome = 'succeeds'; Fail = $false }
+    ) {
+        $events = [Collections.Generic.List[string]]::new()
+        Mock Write-Host -ModuleName AzureLabManagement {
+            if ($Object -like '*Azure lab management*') { $events.Add('menu') }
+        }
+        Mock Write-Warning -ModuleName AzureLabManagement {
+            if ($Message -like '*no automatic retry*') { $events.Add('failure') }
+        }
+        Mock Invoke-M365DscAzureLabOperation -ModuleName AzureLabManagement {
+            $events.Add('operation')
+            if ($Fail) { throw 'Synthetic operation failure' }
+        }
+        Mock Read-Host -ModuleName AzureLabManagement {
+            if ($Prompt -eq 'Back') { $events.Add('pause') }
+            if ($answers.Count -eq 0) { throw "Unexpected prompt: $Prompt" }
+            $answers.Dequeue()
+        }
+        foreach ($answer in $Selection, '', '0') { $answers.Enqueue($answer) }
+
+        Start-M365DscAzureLabMenu
+
+        $expected = if ($Fail) { @('menu', 'operation', 'failure', 'pause', 'menu') }
+            else { @('menu', 'operation', 'pause', 'menu') }
+        $events.ToArray() | Should -Be $expected
+        $answers.Count | Should -Be 0
+    }
+
+    It 'Retries invalid pause input and lets cancellation return to the menu' {
+        Mock Invoke-M365DscAzureLabOperation -ModuleName AzureLabManagement {}
+        foreach ($answer in 'prep', 'invalid', '1', 'q', '0') { $answers.Enqueue($answer) }
+
+        Start-M365DscAzureLabMenu
+
+        Should -Invoke Write-Warning -ModuleName AzureLabManagement -Times 1 -Exactly -ParameterFilter {
+            $Message -eq 'Press Enter, or q to return to the menu.'
+        }
+        Should -Invoke Read-Host -ModuleName AzureLabManagement -Times 2 -Exactly -ParameterFilter { $Prompt -eq 'Back' }
         $answers.Count | Should -Be 0
     }
 
@@ -517,7 +606,7 @@ Describe 'Azure lab menu and dispatch' {
         {
             ($rendered | Where-Object { $_.Text -like "    ${color}:*" }).Color | Should -Be $color
         }
-        @($rendered | Where-Object { $_.Text -match '^\s+\[\s*\d+\]\s+remove\s+\[' -and $_.Color -ne 'Red' }).Count | Should -Be 0
+        @($rendered | Where-Object { $_.Text -match '^\s+\[\s*\d+\]\s+remove(?:-apps|-unbound-apps)?\s+\[' -and $_.Color -ne 'Red' }).Count | Should -Be 0
         ($rendered.Text -join "`n") | Should -Match 'Complete is not live health'
         Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
     }
@@ -594,6 +683,19 @@ Describe 'Azure lab menu and dispatch' {
         $invocation.ScriptPath | Should -Be (Join-Path $fixtureRoot 'lab\Azure\98 Cleanup App Registrations.ps1')
         $invocation.Arguments.EnvironmentName | Should -Be @('Test', 'Dev')
         $invocation.Arguments.Confirm | Should -BeFalse
+    }
+
+    It 'Requires review confirmation before dispatching unbound app cleanup' {
+        foreach ($answer in 'Test', '') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id remove-unbound-apps
+        Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
+
+        foreach ($answer in 'Test,Dev', 'REVIEW APPS') { $answers.Enqueue($answer) }
+        Invoke-M365DscAzureLabOperation -Id remove-unbound-apps
+        $invocation = Get-Content "$fixtureLab\invocation.json" -Raw | ConvertFrom-Json
+        $invocation.ScriptPath | Should -Be (Join-Path $fixtureRoot 'lab\Azure\97 Cleanup Unbound App Registrations.ps1')
+        $invocation.Arguments.EnvironmentName | Should -Be @('Test', 'Dev')
+        $answers.Count | Should -Be 0
     }
 
     It 'Dispatches KDBX initialization to its [Orchestrator/Bootstrapper](../../docs/Glossary.md#orchestrator-bootstrapper)-owned script with credentials collected only in the child' {
@@ -681,7 +783,7 @@ Describe 'Azure lab menu and dispatch' {
     }
 
     It 'Cancels parallel input without dispatching a runner' {
-        foreach ($answer in 'parallel', 'q', '0') { $answers.Enqueue($answer) }
+        foreach ($answer in 'parallel', 'q', '', '0') { $answers.Enqueue($answer) }
         Start-M365DscAzureLabMenu
         Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
         $answers.Count | Should -Be 0
@@ -720,7 +822,7 @@ Describe 'Azure lab menu and dispatch' {
 
     It 'Reports a failure and returns to the menu without automatically retrying' {
         Set-Content "$fixtureLab\fail" -Value 'fail'
-        foreach ($answer in 'connections', 'Test', '0') { $answers.Enqueue($answer) }
+        foreach ($answer in 'connections', 'Test', '', '0') { $answers.Enqueue($answer) }
         Start-M365DscAzureLabMenu
         Should -Invoke Write-Error -ModuleName AzureLabManagement -Times 1
         Should -Invoke Write-Warning -ModuleName AzureLabManagement -Times 1 -ParameterFilter {
@@ -730,7 +832,7 @@ Describe 'Azure lab menu and dispatch' {
     }
 
     It 'Cancels an operation input back to the menu without starting a child' {
-        foreach ($answer in 'start', 'q', '0') { $answers.Enqueue($answer) }
+        foreach ($answer in 'start', 'q', '', '0') { $answers.Enqueue($answer) }
         Start-M365DscAzureLabMenu
         Test-Path "$fixtureLab\invocation.json" | Should -BeFalse
         Should -Invoke Write-Error -ModuleName AzureLabManagement -Times 0

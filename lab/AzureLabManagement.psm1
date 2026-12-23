@@ -27,6 +27,15 @@ function Get-M365DscAzureLabOperation
             Impact = ''
         }
         @{
+            Id = 'inventory'; Category = 'Validation'; Script = 'lab\Azure\99 Audit Pipeline Resources.ps1'
+            MenuGroup = 'Start here'; MenuLabel = 'Audit pipeline resources'
+            FollowUp = 'Resolve missing pipeline prerequisites; investigate any Owner assignment separately. This audit does not remediate resources or prove S360 clearance.'
+            DependsOn = @(); DependsOnAny = @()
+            PrerequisiteNotes = 'Requires an unlocked KDBX with the Azure DevOps PAT and tenant/subscription metadata, plus read access to Azure DevOps, Azure, and Microsoft Graph.'
+            Description = 'Compare configured pipeline prerequisites with live Azure DevOps, Azure, and tenant resources; no changes are made.'
+            Impact = ''
+        }
+        @{
             Id = 'prep'; Category = 'Setup'; Script = 'lab\Azure\00 Prep.ps1'
             MenuGroup = 'Provisioning and validation'; MenuLabel = 'Prepare local machine'
             FollowUp = 'Initial setup: kdbx-credentials -> import -> apps -> connections -> devops -> yaml -> create -> agents; or use bootstrap.'
@@ -70,6 +79,15 @@ function Get-M365DscAzureLabOperation
             PrerequisiteNotes = 'Initialize or unlock the operator KDBX database first.'
             Description = 'Create or reuse tenant app registrations using KDBX credential storage.'
             Impact = 'Registers applications, grants permissions, and stores credentials. Does not request credential rotation.'
+        }
+        @{
+            Id = 'rotate-credentials'; Category = 'Setup'; Script = 'lab\Azure\12 Rotate App Credentials.ps1'
+            MenuGroup = 'Provisioning and validation'; MenuLabel = 'Rotate app credentials'
+            FollowUp = 'Update worker certificates and Azure DevOps credential variables/secure files; validate tenant connections and pipeline jobs before retiring superseded Entra credentials. S360 clearance requires separate validation.'
+            DependsOn = @('apps', 'kdbx-credentials'); DependsOnAny = @()
+            PrerequisiteNotes = 'Requires existing tenant app registrations, KDBX access, and tenant administrator permissions. Rotates Setup, LCM, and Export certificates for each selected environment.'
+            Description = 'Activate replacement certificates for the selected environments'' KDBX-bound tenant applications.'
+            Impact = 'Changes tenant app credentials and KDBX. Worker certificates and Azure DevOps pipeline credentials are not updated automatically; dependent authentication can fail until updated.'
         }
         @{
             Id = 'connections'; Category = 'Validation'; Script = 'lab\Azure\11 Test Connection.ps1'
@@ -215,6 +233,15 @@ function Get-M365DscAzureLabOperation
             Description = 'Remove KDBX-bound tenant app registrations and their permissions after worker cleanup.'
             Impact = 'Revokes app permissions and deletes the selected deployment app registrations. Pipelines and other consumers using them will stop working.'
         }
+        @{
+            Id = 'remove-unbound-apps'; Category = 'Cleanup'; Script = 'lab\Azure\97 Cleanup Unbound App Registrations.ps1'
+            MenuGroup = 'Shutdown and cleanup'; MenuLabel = 'REMOVE unbound apps'
+            FollowUp = 'Check remaining service principals, grants, Azure roles, and pipeline consumers separately; this operation does not clean them up or update checkpoints.'
+            DependsOn = @(); DependsOnAny = @()
+            PrerequisiteNotes = 'Requires an existing KDBX with tenant metadata and Graph app-management permissions. Registrations bound in this KDBX are skipped; use remove-apps for those.'
+            Description = 'Find name-matching app registrations and individually review unbound candidates for deletion.'
+            Impact = 'Deletes explicitly confirmed app registrations, including potentially active apps from other deployments. Verify ownership and all consumers before confirming each candidate.'
+        }
     ) | ForEach-Object { [pscustomobject]$_ }
 }
 
@@ -223,7 +250,7 @@ function Read-M365DscAzureLabArgument
     param ([Parameter(Mandatory)]$Operation)
 
     $arguments = @{}
-    if ($Operation.Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove', 'remove-apps')
+    if ($Operation.Id -in 'apps', 'rotate-credentials', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove', 'remove-apps', 'remove-unbound-apps', 'inventory')
     {
         $rules = 'Enter configured environment names separated by commas (for example Test,Dev). Enter selects all configured environments.'
         $value = Read-M365DscValidatedInput -Prompt 'Environments' -Rules $rules -AllowEmpty -Validate {
@@ -383,7 +410,7 @@ function Invoke-M365DscAzureLabOperation
     {
         Write-Host "Pipeline branch: refs/heads/$($arguments.PipelineBranch)" -ForegroundColor Cyan
     }
-    if ($Id -in 'apps', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove', 'remove-apps')
+    if ($Id -in 'apps', 'rotate-credentials', 'connections', 'yaml', 'create', 'agents', 'start', 'stop', 'remove', 'remove-apps', 'remove-unbound-apps', 'inventory')
     {
         $scope = if ($arguments.EnvironmentName) { $arguments.EnvironmentName -join ', ' } else { 'ALL configured environments' }
         Write-Host "Environment scope: $scope" -ForegroundColor Yellow
@@ -395,6 +422,8 @@ function Invoke-M365DscAzureLabOperation
         $phrase = switch ($Id) {
             'remove' { 'REMOVE WORKERS' }
             'remove-apps' { 'REMOVE APPS' }
+            'remove-unbound-apps' { 'REVIEW APPS' }
+            'rotate-credentials' { 'ROTATE APP CREDENTIALS' }
             default { 'RUN' }
         }
         $confirmation = Read-M365DscValidatedInput -Prompt 'Confirm operation' `
@@ -462,7 +491,7 @@ function Start-M365DscAzureLabMenu
                 $previousGroup = $operation.MenuGroup
             }
             $status = $statuses[$operation.Id]
-            $color = if ($operation.Id -in 'remove', 'remove-apps') { 'Red' } else { Get-M365DscAzureLabStatusColor -Status $status.Status }
+            $color = if ($operation.Id -in 'remove', 'remove-apps', 'remove-unbound-apps') { 'Red' } else { Get-M365DscAzureLabStatusColor -Status $status.Status }
             Write-Host ('  [{0,2}] {1,-16} {2,-16} {3}' -f ($index + 1), $operation.Id, "[$($status.Status)]", $operation.MenuLabel) -ForegroundColor $color
         }
         Write-Host "`n  [ 0] Exit     details <number/ID>     help (colors and safety notes)"
@@ -509,10 +538,6 @@ function Start-M365DscAzureLabMenu
             else
             {
                 Invoke-M365DscAzureLabOperation -Id $selection -ErrorAction Stop
-                continue
-            }
-            $null = Read-M365DscValidatedInput -Prompt 'Back' -Rules 'Enter returns to menu.' -AllowEmpty -Validate {
-                param($Value) if ($Value) { 'Press Enter, or q to return to the menu.' }
             }
         }
         catch
@@ -526,6 +551,16 @@ function Start-M365DscAzureLabMenu
                 Write-Error -ErrorRecord $_ -ErrorAction Continue
                 Write-Warning 'Operation failed. Partial changes may remain. Review the error before selecting it again; no automatic retry was performed.'
             }
+        }
+        try
+        {
+            $null = Read-M365DscValidatedInput -Prompt 'Back' -Rules 'Press Enter to return to the menu.' -AllowEmpty -Validate {
+                param($Value) if ($Value) { 'Press Enter, or q to return to the menu.' }
+            }
+        }
+        catch
+        {
+            if (-not (Test-M365DscInputCancellation -ErrorRecord $_)) { throw }
         }
     }
 }

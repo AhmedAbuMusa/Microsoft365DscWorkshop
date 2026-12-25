@@ -105,6 +105,18 @@ Describe 'Azure lab operation catalog' {
         { Invoke-M365DscAzureLabOperation -Id worker-security } | Should -Throw '*Unknown Azure lab operation*'
     }
 
+    It 'Keeps private development management independent of worker creation and environment selection' {
+        $operation = Get-M365DscAzureLabOperation | Where-Object Id -EQ 'development-vm'
+        $operation.Script | Should -Be 'lab\Azure\32 Manage Development VM.ps1'
+        $operation.DependsOn | Should -Not -Contain apps
+        $operation.DependsOn | Should -Not -Contain create
+        Mock Read-Host { throw 'The worker environment prompt must not be used.' } -ModuleName AzureLabManagement
+        InModuleScope AzureLabManagement {
+            $operation = Get-M365DscAzureLabOperation | Where-Object Id -EQ 'development-vm'
+            (Read-M365DscAzureLabArgument -Operation $operation).Count | Should -Be 0
+        }
+    }
+
     It 'Places local disclosure beside KDBX setup without requiring provisioning checkpoints' {
         $operations = @(Get-M365DscAzureLabOperation)
         $index = [array]::IndexOf($operations.Id, 'show-secrets')

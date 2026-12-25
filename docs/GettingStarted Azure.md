@@ -52,6 +52,222 @@ The KDBX initializer saves the database path. Unlocking the database in this ope
 
 The full bootstrap retains its existing private logs. The menu does not create transcripts or persist entered credentials.
 
+### Dedicated private Windows development VM
+
+Choose **development-vm** under **Private development**. This is a separate
+Windows Server 2022 workstation, not a worker or an Azure DevOps agent. Its
+sub-menu provides:
+
+| Action | Result |
+| --- | --- |
+| Provision | Create a fresh private VM, dedicated VNet, Entra-authenticated OpenVPN point-to-site gateway, VPN/egress public IPs, NAT Gateway and restricted network rules. |
+| Start | Start the existing development VM without redeploying its network. |
+| Stop | Deallocate only the VM. Disks, VPN Gateway, NAT and public IPs remain billable. |
+| Connection | Show the Mac VPN, VS Code Remote - SSH and private administrative RDP instructions. |
+| Preserve | Deallocate, copy and verify the OS disk in a separate recovery group, then delete the active development resource group and its infrastructure. |
+| Restore | Copy a selected saved specialized Windows OS disk into a new active group, then recreate the VM and VPN infrastructure. The saved source disk remains untouched. |
+| Remove | Permanently delete the active development group, including its active OS disk and network resources. Previously saved recovery disks are retained. |
+| DeleteSavedDisk | Require individual confirmation to delete a selected saved OS disk; remove the recovery group only if it becomes empty. |
+| SSH setup | Configure a Windows or Mac client for an existing VM using a key that is **already authorized** on that VM. This does not add or verify keys on the VM. |
+| Repair | With explicit approval, rerun the existing VM's private SSH/RDP extension and replace its developer authorized key with the selected client public key, without redeploying or deleting the VM or network. |
+
+The target is the **first entry in the actual file order** of
+[Azure.yml](../source/Global/Azure.yml), not an alphabetical selection or all
+worker environments. Existing KDBX environment metadata supplies the tenant and
+subscription. If it does not exist, device-code Azure sign-in validates the
+configured tenant and offers the existing subscription selector. This operation
+saves its own target binding in KDBX; it does not require tenant app registrations,
+Azure DevOps, Graph access, or worker provisioning, and never writes identifiers
+to the public tenant YAML.
+
+Run **prep** and **kdbx-credentials** first if dependencies or the operator
+database are missing. Provision/Restore additionally require Bicep CLI and
+permission to create resource groups, Compute/Network resources and register
+their providers in the target subscription. No Owner role or managed identity
+is assigned to the development VM.
+
+By default, the active group is `<ProjectName>-development-rg`, recovery disks
+are in `<ProjectName>-development-disks-rg`, and resource names begin with
+`<projectname>-development`. Both groups and resources are ownership-tagged
+with the KDBX deployment identity. Missing/conflicting ownership or unrelated
+resources cause refusal, not automatic adoption or group deletion. Worker
+cleanup does not target these groups. Keep the same KDBX and original first
+environment to manage them later; changing the saved target is rejected.
+Azure's untagged `MDE.Windows` Defender extension is accepted only when it is
+attached to the owned development VM and its publisher and type match Defender;
+other unowned extensions still cause refusal.
+
+Optional non-secret settings belong in
+[ProjectSettings.yml](../source/Global/ProjectSettings.yml), not the tenant YAML:
+
+```yaml
+DevelopmentVm:
+  Location: westus2
+  VmSize: Standard_D4s_v5
+  VnetAddressPrefix: 10.250.0.0/16
+  VpnClientAddressPrefix: 172.29.240.0/24
+```
+
+Location defaults to `BuildAgents.AzureLocation`; the other defaults are shown
+above. The VNet must be an aligned private `/16`, and the VPN client pool an
+aligned private `/24`. The VM subnet uses the VNet's first `/24`, GatewaySubnet
+uses `.255.0/27`, and the VM uses `.0.4`. The script rejects overlaps between
+these networks and the worker network `10.40.0.0/16`. **You must also verify no
+overlap with your Mac/home/on-premises or other connected networks** before
+typing `PROVISION`; those networks cannot be discovered reliably from the
+provisioning server. Keep network settings unchanged until deprovisioning.
+
+This implementation supports **public Azure** and uses a zone-redundant
+`VpnGw1AZ` gateway. Choose a region supporting that gateway, three-zone Standard
+public IPs, and the requested VM size; quota, policy and regional availability
+still apply. Gateway creation/removal can take 45 minutes or longer.
+Provision and Restore print deployment status and Azure operation summaries
+approximately every 15 seconds while the deployment runs. A status-query
+warning does not mean the deployment has stopped; the script retries the query.
+**Stopping the VM does not stop gateway, NAT, public IP or storage charges.**
+Preserve removes the active infrastructure but the saved disk remains billable.
+Use DeleteSavedDisk when that recovery copy is no longer needed.
+
+If provisioning failed at `ConfigurePrivateSsh` but the owned VM and VPN gateway
+already exist, use **Repair** instead of provisioning again. Repair checks the
+VM, gateway, extension ownership and VPN client range, then reruns the extension
+and applies the OS disk network restrictions. It does not repair other failed
+deployment resources; inspect the original deployment and extension status.
+The SSH setup payload is compressed to fit the Windows command-line limit;
+repair retries the owned extension in place rather than deleting the VM or network.
+If the extension fails again, the script reports its instance-view diagnostics.
+From a Mac, invoke the PowerShell launcher with `-Action Repair`. Use the existing Mac key pair; the
+confirmation explicitly approves replacing the VM's authorized public key.
+The original deployment record remains failed even if this repair succeeds.
+
+#### Set up SSH on the client
+
+When choosing **Provision** or **Restore** in the **development-vm** menu,
+choose the SSH client:
+
+- **This Windows machine**: run the menu on the Windows PC you will connect
+  from, and confirm `LOCAL`. The script creates or reuses
+  `%USERPROFILE%\.ssh\m365dsc-development-ed25519`, prompts for a non-empty
+  passphrase, verifies the key pair, and configures the `m365dsc-development`
+  SSH host. After connecting to the VPN, run `ssh m365dsc-development`, or
+  select that host in VS Code Remote - SSH. Do not select this option in a
+  remote terminal: it would create the private key on the server instead.
+- **Mac**: the menu displays the Mac-local PowerShell launcher commands and
+  returns without creating Azure resources. The launcher fetches the latest
+  shell script from Windows, generates or reuses the protected key on the Mac,
+  configures the SSH host there, and resumes the selected operation on Windows
+  using the public key only.
+- **Existing public key**: paste a public key when the client cannot use either
+  automated path. Its corresponding private key remains on that client.
+
+Both automatic paths add or update a clearly marked block in the client's
+`~/.ssh/config`; unrelated entries are preserved. An existing unmanaged
+`m365dsc-development` host or malformed managed block is not overwritten.
+The key and SSH block remain on the client if provisioning is later cancelled;
+neither change creates an Azure resource. Protect the client account and keep
+the key passphrase safe. SSH host key verification is still required.
+
+For an existing VM, select **Configure SSH for an existing VM** in the same
+menu. Windows setup requires the existing protected default key pair and asks
+you to confirm that its public key is already installed on the VM. Mac setup
+uses the launcher's `Configure` action with an existing key. This action does
+not generate a new key, install a public key, or verify its authorization on
+the VM; an unrecognized key will not connect. To authorize another key, use
+your organization's approved VM-access procedure first.
+
+#### Connect from the Mac
+
+1. Install PowerShell 7 on the Mac. Choose **Mac** in the menu and run the
+   displayed block in Mac Terminal. It copies the PowerShell launcher from the
+   Windows [Orchestrator/Bootstrapper](Glossary.md#orchestrator-bootstrapper)
+   and starts it:
+
+   ```sh
+   windows_ssh_host='your-windows-ssh-host'
+   windows_checkout='C:\Code\DSC\Microsoft365DscWorkshop'
+   windows_scp_checkout=$(printf '%s' "$windows_checkout" | tr '\\' '/')
+   case "$windows_ssh_host" in
+     *@*:*) windows_scp_host="${windows_ssh_host%%@*}@[${windows_ssh_host#*@}]" ;;
+     *:*) windows_scp_host="[$windows_ssh_host]" ;;
+     *) windows_scp_host="$windows_ssh_host" ;;
+   esac
+   scp "${windows_scp_host}:${windows_scp_checkout}/lab/macos/Start-DevelopmentVm.ps1" ~/Start-DevelopmentVm.ps1 &&
+   pwsh -NoProfile -File ~/Start-DevelopmentVm.ps1 \
+     -WindowsSshHost "$windows_ssh_host" \
+     -WindowsCheckoutPath "$windows_checkout" \
+     -Action Provision
+   ```
+
+   The menu infers the Windows address from a direct SSH connection on port 22
+   when possible. Otherwise replace the single `windows_ssh_host` placeholder
+   with an SSH alias or `user@host`. Use an SSH alias configured on the Mac
+   when connecting through a nondefault port or a tunnel. If the Windows
+   username differs from the Mac username, set `windows_ssh_host` to `user@host`
+   or an appropriately configured alias. Each run retrieves the
+   current shell launcher over SSH and removes its temporary local copy.
+   The launcher uses one temporary shared SSH connection for the Windows host
+   during a run, so password-based Windows SSH normally prompts once rather
+   than once per step. The connection is closed afterward; no password is
+   stored. The Mac key passphrase and KDBX passphrase are separate prompts.
+   The launcher creates
+   `~/.ssh/m365dsc-development-ed25519` on the Mac if absent, asks for a
+   **non-empty key passphrase**, validates the key pair, and runs provisioning
+   over an interactive SSH connection to the Windows checkout. Only the public
+   key is sent; there is no public-key paste prompt. It never overwrites existing
+   key files. Use `ssh m365dsc-development` when connecting to the new VM.
+   Use `-Action Restore`, `-Action Repair` or `-Action Configure` for the
+   other workflows. Use `-MacPrivateKeyPath` to select a different Mac key.
+
+   Without PowerShell on the Mac, copy `lab/macos/Start-DevelopmentVm.sh`
+   from the Windows checkout and run it using `sh` with the Windows host, checkout
+   path, action and optional Mac key path as positional arguments.
+
+   The Windows menu can still be used with a manually supplied public key.
+   The Windows bootstrapper cannot create files on the Mac through a
+   VS Code remote terminal, so the Mac launcher must be started on the Mac.
+   Never copy the Mac private key to the VM or provisioning server.
+2. Install the current **Azure VPN Client** for macOS. In Azure portal, open
+   the dedicated VPN gateway, select **Point-to-site configuration > Download
+   VPN client**, extract the ZIP, and import `AzureVPN/azurevpnconfig.xml`.
+   Connect using an account in the first configured tenant. See Microsoft's
+   [Entra-authenticated point-to-site setup](https://learn.microsoft.com/en-us/azure/vpn-gateway/point-to-site-entra-gateway).
+3. On the Mac, connect with `ssh m365dsc-development`, or select that host in
+   **VS Code Remote - SSH**. Verify the server host-key fingerprint
+   independently through Azure portal Run Command
+   (`ssh-keygen -lf C:\ProgramData\ssh\ssh_host_ed25519_key.pub`) before accepting
+   it. Check it again after rebuilding/restoring instead of blindly removing
+   `known_hosts` entries.
+4. The `developer` SSH account is a standard user, public-key-only; SSH password
+   login is disabled. For elevated Windows setup/maintenance, connect using
+   **Microsoft Windows App** on the Mac over VPN (RDP to the same private IP)
+   as `.\devadmin`. Its generated password is stored only in KDBX under
+   `DevelopmentVm/<ProjectName>/AdminPassword`. RDP requires NLA/TLS; validate
+   the remote machine identity/certificate before supplying credentials.
+   Provisioning from a saved disk retains that disk's administrator credentials.
+5. Install Git and the repository-required PowerShell version, clone a fresh
+   provisioning repository, and perform local preparation from an elevated
+   Windows terminal when required. Developer tools/source, operator KDBX,
+   tokens, and private keys are **not** transferred automatically. Keep daily
+   VS Code work in the standard `developer` account.
+
+The VM has **no public IP**. Only SSH/TCP 22 and administrative RDP/TCP 3389
+from the VPN client pool are permitted by both the NSG and Windows Firewall.
+The public IPs serve VPN termination and outbound NAT, not direct VM access.
+There is no worker agent, worker managed identity, peering to worker networks,
+or automatic Key Vault integration. Apply tenant VPN-user access restrictions,
+MFA/Conditional Access, OS patching, monitoring and organizational policies
+separately. These defaults do not prove S360 clearance.
+
+Preserve supports the **OS disk only** and refuses attached data disks. It
+requires confirmed deallocation and a successfully provisioned independent
+managed-disk copy with matching source ID and size before deleting anything.
+It is a recovery artifact, not an application-consistent backup or a guarantee
+that applications/TPM-bound secrets will survive restoration; test recovery and
+keep appropriate backups. Restore only accepts owned, unattached Gen2 Windows
+recovery disks in the configured region. If provisioning fails, inspect the
+Azure deployment; no automatic rollback occurs. An existing VM is not silently
+overwritten: use Connection/Start, or explicitly deprovision before retrying.
+
 ### Bootstrap status and readiness
 
 Every operation has a status badge, refreshed whenever the menu is redrawn.
@@ -311,6 +527,8 @@ Sign-in is reused per tenant. Before authenticating, the helper disables WAM for
 
 The `inventory` menu operation connects to Azure and Microsoft Graph separately with device code for each selected tenant; it can therefore display two sign-in prompts per tenant. These connections are scoped to the inventory process. Azure DevOps inventory uses the PAT stored in KDBX, not an interactive device-code sign-in. Git authentication remains controlled by the local Git credential manager.
 
+If an inventory Azure or Graph sign-in fails, or connects to an unexpected tenant/subscription, the runner receives Retry/Cancel. Retry clears the failed service's process-scoped sign-in and starts device-code authentication again; use an account with access to the configured tenant and subscription. Completed environment checks are not repeated, and retrying Graph does not repeat a successful Azure sign-in. Cancel stops inventory and returns control to the menu. Resource-query errors are still reported rather than silently retried.
+
 When an app's KDBX binding is missing, `inventory` searches the selected tenant for app registrations and service principals named for the role or prefixed with the role followed by `-`. It lists matching names and IDs as unverified candidates; it does not bind or modify them. A missing result applies only to these names and does not rule out differently named apps. Verify ownership and pipeline use before taking action.
 
 Updates to the lab's named Azure contexts do not require overwrite confirmation. The `-EnvironmentName` array filter remains separate from each scalar environment name used for app registration, logging, and KDBX metadata loading.
@@ -519,7 +737,9 @@ against the same tenant when verifying deployment.
 
 To start, stop, or remove the Azure agents later, use the Azure-specific scripts under [lab/Azure](../lab/Azure/). `96 Remove Workers.ps1` also unregisters offline Azure DevOps agents whose names match the selected environment's generated VM computer name; it leaves online agents and unrelated pool members untouched. Removing agents and their resources can incur data loss; review the cleanup behavior before running a removal script.
 
-New Bicep worker resources, including the VM-created OS disk and snapshots, receive `Project`, `Environment`, and `ManagedBy: Bicep` ownership tags. Cleanup deletes the resource group only if its tags and **every** resource's tags match the selected project and environment. Resources added separately, such as a manually created Bastion and its dependencies, may lack those tags and prevent group deletion. Existing groups and unrelated resources are not automatically claimed or retagged. Review and remove any remaining resources manually; rerunning cleanup after the worker VM is gone will not delete the group.
+Azure DevOps agent removal uses the PAT in KDBX, independently of Azure device-code sign-in. HTTP 401/403/404 errors identify the failing endpoint: verify the configured organization and pool, and the PAT's organization access, expiry, and **Agent Pools (Read & manage)** permission. A 404 is not treated as an absent pool or successful cleanup. Agent-record cleanup failures are nonfatal: Azure resource cleanup continues in the other selected environments, and the script returns normally with a final warning listing the incomplete agent cleanup rather than throwing an exception. Azure resource deletion and tenant/subscription validation errors still stop cleanup. Earlier deletions are not rolled back.
+
+New Bicep worker resources, including the VM-created OS disk and snapshots, receive `Project`, `Environment`, and `ManagedBy: Bicep` ownership tags. Cleanup also checks the expected worker resource group when the VM is already gone, so rerunning **remove** can finish a previous partial cleanup. It deletes the group when its tags and **every** resource's tags match the selected project and environment. In a mixed group it retains unrelated resources, removes identified tagged worker support resources in dependency order, and deletes the group only if it becomes empty. For a known worker name and type with missing ownership tags, it asks for `DELETE <resource name>` individually; Enter skips it. Conflicting ownership tags are never overridden. Because a virtual network can be shared, cleanup also asks for confirmation before deleting one from a mixed group and retains it and its network dependencies if it contains additional or attached subnets or peerings. Review all warnings and remaining resources; Azure can reject removal while resources are in use. Existing groups and unrelated resources are not automatically claimed or retagged.
 
 After removing workers and their Azure DevOps agents, use **remove-apps** in the menu to run `98 Cleanup App Registrations.ps1`. Select environments and type `REMOVE APPS` to confirm. The script checks for remaining worker VMs and matching agent records, then removes only the three deployment-specific setup, LCM, and export applications identified by the original KDBX bindings. Applications shared with unselected environments block cleanup. Missing bindings are reported and are not deleted by name. It removes the applications' Graph app-role grants, directory roles, and the subscription Reader assignment created during setup; Exchange role cleanup requires an Exchange connection. The operation retains encrypted certificates and environment metadata, removes completed app bindings, and invalidates affected bootstrap checkpoints. Before using the lab again, rerun app setup and update pipeline credentials and other consumers; retained certificates are reattached and verified during registration.
 

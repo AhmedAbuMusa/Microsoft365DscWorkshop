@@ -186,7 +186,8 @@ function Invoke-M365DscResourceGroupDeployment
         [hashtable]$DeploymentParameters,
         [Parameter(Mandatory)]
         [ValidateNotNullOrEmpty()]
-        [string]$SubscriptionId
+        [string]$SubscriptionId,
+        [switch]$ShowProgress
     )
 
     $context = Get-AzContext -ErrorAction Stop
@@ -198,7 +199,58 @@ function Invoke-M365DscResourceGroupDeployment
     {
         try
         {
-            return New-AzResourceGroupDeployment @DeploymentParameters -ErrorAction Stop
+            if (-not $ShowProgress)
+            {
+                return New-AzResourceGroupDeployment @DeploymentParameters -ErrorAction Stop
+            }
+
+            Write-Host "Starting Azure deployment '$($DeploymentParameters.Name)' in resource group '$($DeploymentParameters.ResourceGroupName)' (attempt $deploymentAttempt)."
+            $job = New-AzResourceGroupDeployment @DeploymentParameters -AsJob -ErrorAction Stop
+            try
+            {
+                $timer = [Diagnostics.Stopwatch]::StartNew()
+                $statusWarningShown = $false
+                while (-not (Wait-Job -Job $job -Timeout 15))
+                {
+                    $elapsed = [int]$timer.Elapsed.TotalSeconds
+                    Write-Host "Azure deployment '$($DeploymentParameters.Name)' is still running (${elapsed}s elapsed)."
+                    try
+                    {
+                        $operations = @(Get-AzResourceGroupDeploymentOperation -ResourceGroupName $DeploymentParameters.ResourceGroupName `
+                            -DeploymentName $DeploymentParameters.Name -ErrorAction Stop)
+                        $statusWarningShown = $false
+                        if ($operations.Count)
+                        {
+                            $summary = ($operations | Group-Object ProvisioningState | Sort-Object Name |
+                                ForEach-Object { "$($_.Name): $($_.Count)" }) -join ', '
+                            Write-Host "  Azure operations: $summary"
+                            foreach ($operation in ($operations | Where-Object { $_.ProvisioningState -in 'Accepted','Running','Creating','Updating' }))
+                            {
+                                Write-Host "  $($operation.ProvisioningState): $($operation.TargetResource)"
+                            }
+                        }
+                        else { Write-Host '  Azure has not reported resource operations yet.' }
+                    }
+                    catch
+                    {
+                        if (-not $statusWarningShown)
+                        {
+                            Write-Warning "Unable to read deployment operations yet: $($_.Exception.Message) The deployment job will continue; status will be retried."
+                            $statusWarningShown = $true
+                        }
+                    }
+                }
+                $result = @(Receive-Job -Job $job -ErrorAction Stop)
+                if ($job.State -ne 'Completed' -or $result.Count -ne 1)
+                {
+                    throw "Azure deployment job ended in state '$($job.State)' without one deployment result. Inspect the resource group deployment before retrying."
+                }
+                return $result[0]
+            }
+            finally
+            {
+                Remove-Job -Job $job -Force -ErrorAction Stop
+            }
         }
         catch
         {

@@ -434,7 +434,11 @@ Describe 'Deployment registration exception recovery' {
         function Get-AzProviderFeature { [CmdletBinding()]param($ProviderNamespace, $FeatureName) }
         function Register-AzProviderFeature { [CmdletBinding()]param($ProviderNamespace, $FeatureName) }
         function Initialize-M365DscResourceProvider { [CmdletBinding()]param($SubscriptionId, $ProviderNamespace, [switch]$ForceRegistration) }
-        function New-AzResourceGroupDeployment { [CmdletBinding()]param($Name, $ResourceGroupName, $TemplateFile, $TemplateParameterObject, $Tag) }
+        function New-AzResourceGroupDeployment { [CmdletBinding()]param($Name, $ResourceGroupName, $TemplateFile, $TemplateParameterObject, $Tag, [switch]$AsJob) }
+        function Get-AzResourceGroupDeploymentOperation { [CmdletBinding()]param($ResourceGroupName, $DeploymentName) }
+        function Wait-Job { [CmdletBinding()]param($Job, $Timeout) }
+        function Receive-Job { [CmdletBinding()]param($Job) }
+        function Remove-Job { [CmdletBinding()]param($Job, [switch]$Force) }
     }
     BeforeEach {
         $parameters = @{
@@ -458,6 +462,92 @@ Describe 'Deployment registration exception recovery' {
         Should -Invoke Get-AzProviderFeature -Times 0
         Should -Invoke Initialize-M365DscResourceProvider -Times 0
         Should -Invoke New-AzResourceGroupDeployment -Times 1 -Exactly
+    }
+    It 'Reports Azure operation states while a deployment job runs and returns its result' {
+        $job = @{ State = 'Running' }
+        $waits = [Collections.Generic.List[int]]::new()
+        Mock New-AzResourceGroupDeployment { $job }
+        Mock Wait-Job {
+            $waits.Add(1)
+            if ($waits.Count -eq 2) { $job.State = 'Completed'; return $job }
+        }
+        Mock Get-AzResourceGroupDeploymentOperation {
+            @{ ProvisioningState = 'Running'; TargetResource = 'Microsoft.Network/virtualNetworkGateways/test-vpn' }
+            @{ ProvisioningState = 'Succeeded'; TargetResource = 'Microsoft.Network/virtualNetworks/test-vnet' }
+        }
+        Mock Receive-Job { @{ ProvisioningState = 'Succeeded' } }
+        Mock Remove-Job {}
+
+        (Invoke-M365DscResourceGroupDeployment -SubscriptionId 'synthetic-subscription' -DeploymentParameters $parameters -ShowProgress).ProvisioningState |
+            Should -Be 'Succeeded'
+        Should -Invoke New-AzResourceGroupDeployment -Times 1 -Exactly -ParameterFilter { $AsJob }
+        Should -Invoke Get-AzResourceGroupDeploymentOperation -Times 1 -Exactly -ParameterFilter {
+            $ResourceGroupName -eq 'synthetic-rg' -and $DeploymentName -eq 'build-agent-Prod'
+        }
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { $Object -like '*Running: Microsoft.Network/virtualNetworkGateways/test-vpn*' }
+        Should -Invoke Remove-Job -Times 1 -Exactly
+    }
+    It 'Continues monitoring after operation status queries fail and surfaces the warning' {
+        $job = @{ State = 'Running' }
+        $waits = [Collections.Generic.List[int]]::new()
+        Mock New-AzResourceGroupDeployment { $job }
+        Mock Wait-Job {
+            $waits.Add(1)
+            if ($waits.Count -eq 3) { $job.State = 'Completed'; return $job }
+        }
+        Mock Get-AzResourceGroupDeploymentOperation { throw 'Synthetic status query failure' }
+        Mock Receive-Job { @{ ProvisioningState = 'Succeeded' } }
+        Mock Remove-Job {}
+
+        (Invoke-M365DscResourceGroupDeployment -SubscriptionId 'synthetic-subscription' -DeploymentParameters $parameters -ShowProgress).ProvisioningState |
+            Should -Be 'Succeeded'
+        Should -Invoke Get-AzResourceGroupDeploymentOperation -Times 2 -Exactly
+        Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like '*Synthetic status query failure*retried*' }
+        Should -Invoke Remove-Job -Times 1 -Exactly
+    }
+    It 'Propagates deployment job failures and cleans up the job' {
+        $job = @{ State = 'Failed' }
+        Mock New-AzResourceGroupDeployment { $job }
+        Mock Wait-Job { $job }
+        Mock Receive-Job { throw 'Synthetic Azure deployment failure' }
+        Mock Remove-Job {}
+
+        { Invoke-M365DscResourceGroupDeployment -SubscriptionId 'synthetic-subscription' -DeploymentParameters $parameters -ShowProgress } |
+            Should -Throw '*Synthetic Azure deployment failure*'
+        Should -Invoke Remove-Job -Times 1 -Exactly
+    }
+    It 'Recovers a registration error returned by a deployment job and retries with progress' {
+        $jobs = [Collections.Generic.List[object]]::new()
+        Mock New-AzResourceGroupDeployment {
+            $job = @{ State = 'Completed' }
+            $jobs.Add($job)
+            $job
+        }
+        Mock Wait-Job { $Job }
+        Mock Receive-Job {
+            if ($jobs.Count -eq 1) { throw $featureError }
+            @{ ProvisioningState = 'Succeeded' }
+        }
+        Mock Remove-Job {}
+
+        (Invoke-M365DscResourceGroupDeployment -SubscriptionId 'synthetic-subscription' -DeploymentParameters $parameters -ShowProgress).ProvisioningState |
+            Should -Be 'Succeeded'
+        Should -Invoke Initialize-M365DscResourceProvider -Times 1 -Exactly -ParameterFilter {
+            $ProviderNamespace -eq 'Microsoft.Network' -and $ForceRegistration
+        }
+        Should -Invoke New-AzResourceGroupDeployment -Times 2 -Exactly -ParameterFilter { $AsJob }
+        Should -Invoke Remove-Job -Times 2 -Exactly
+    }
+    It 'Rejects a completed deployment job without a deployment result' {
+        $job = @{ State = 'Completed' }
+        Mock New-AzResourceGroupDeployment { $job }
+        Mock Wait-Job { $job }
+        Mock Receive-Job {}
+        Mock Remove-Job {}
+
+        { Invoke-M365DscResourceGroupDeployment -SubscriptionId 'synthetic-subscription' -DeploymentParameters $parameters -ShowProgress } |
+            Should -Throw '*without one deployment result*'
+        Should -Invoke Remove-Job -Times 1 -Exactly
     }
     It 'Registers the exact feature reported in error details, awaits readiness, refreshes its provider and retries the same deployment' {
         $states = [Collections.Generic.Queue[string]]::new()

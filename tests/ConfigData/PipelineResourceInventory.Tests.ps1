@@ -4,6 +4,7 @@ BeforeAll {
     $null = New-Item -ItemType Directory -Force -Path "$fixture\lab\Azure", "$fixture\output\RequiredModules"
     $scriptPath = Join-Path $fixture 'lab\Azure\99 Audit Pipeline Resources.ps1'
     Copy-Item "$repositoryRoot\lab\Azure\99 Audit Pipeline Resources.ps1" $scriptPath
+    Copy-Item "$repositoryRoot\lab\InteractiveInput.ps1" "$fixture\lab\InteractiveInput.ps1"
 
     function Import-PowerShellDataFile { [CmdletBinding()]param($Path) }
     function New-DatumStructure { param($DefinitionFile) }
@@ -15,7 +16,8 @@ BeforeAll {
     function Get-M365DscAgentVmName { param($ProjectName, $EnvironmentName) "Lcm$ProjectName$EnvironmentName" }
     function Get-M365DscAgentIdentityName { param($ProjectName, $EnvironmentName) "Identity$EnvironmentName" }
     function Get-M365DscAgentVm { [CmdletBinding()]param($ProjectName, $EnvironmentName) }
-    function Connect-AzAccount { [CmdletBinding()]param($Tenant, $Subscription, [switch]$UseDeviceAuthentication, $Scope) }
+    function Connect-AzAccount { [CmdletBinding()]param($Tenant, $Subscription, [switch]$UseDeviceAuthentication, $Scope, [switch]$Force) }
+    function Disconnect-AzAccount { [CmdletBinding()]param($Scope) }
     function Connect-MgGraph { [CmdletBinding()]param($TenantId, $Scopes, [switch]$UseDeviceCode, $ContextScope, [switch]$NoWelcome) }
     function Disconnect-MgGraph {}
     function Get-MgContext { [CmdletBinding()]param() }
@@ -61,6 +63,7 @@ Describe 'Pipeline resource inventory metadata' {
             $connections.Add(@{ Tenant = $Tenant; Subscription = $Subscription })
         }
         Mock Connect-MgGraph {}
+        Mock Disconnect-AzAccount {}
         Mock Disconnect-MgGraph {}
         Mock Get-AzContext { @{ Tenant = @{ Id = $connections[-1].Tenant }; Subscription = @{ Id = $connections[-1].Subscription } } }
         Mock Get-MgContext { @{ TenantId = $connections[-1].Tenant } }
@@ -72,6 +75,8 @@ Describe 'Pipeline resource inventory metadata' {
         Mock Test-M365DscSecret { $false }
         Mock Set-M365DscSecret { throw 'Inventory must not write KDBX records.' }
         Mock Write-Host {}
+        Mock Write-Warning {}
+        Mock Read-Host { '2' }
     }
 
     It 'uses each environment KDBX metadata after collecting Azure DevOps results without changing YAML objects' {
@@ -106,24 +111,95 @@ Describe 'Pipeline resource inventory metadata' {
         }
     }
 
-    It 'surfaces device-code authentication failure without trying Graph or another login mode' {
+    It 'allows cancellation after Azure device-code failure without trying Graph or another login mode' {
         Mock Connect-AzAccount { throw 'Device-code authentication blocked' }
-        { & $scriptPath -EnvironmentName Dev } | Should -Throw '*Device-code authentication blocked*'
+        { & $scriptPath -EnvironmentName Dev } | Should -Throw '*Input cancelled*'
+        Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like '*Device-code authentication blocked*' }
         Should -Invoke Connect-AzAccount -Times 1 -Exactly -ParameterFilter { $UseDeviceAuthentication }
         Should -Invoke Connect-MgGraph -Times 0
     }
 
-    It 'surfaces Graph device-code authentication failure without a browser fallback' {
+    It 'allows cancellation after Graph device-code failure without a browser fallback' {
         Mock Connect-MgGraph { throw 'Graph device-code authentication blocked' }
-        { & $scriptPath -EnvironmentName Dev } | Should -Throw '*Graph device-code authentication blocked*'
+        { & $scriptPath -EnvironmentName Dev } | Should -Throw '*Input cancelled*'
+        Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like '*Graph device-code authentication blocked*' }
         Should -Invoke Connect-MgGraph -Times 1 -Exactly -ParameterFilter { $UseDeviceCode }
         Should -Invoke Get-M365DscAgentVm -Times 0
     }
 
     It 'refuses to inspect Entra when Graph is connected to the wrong tenant' {
         Mock Get-MgContext { @{ TenantId = 'wrong-tenant' } }
-        { & $scriptPath -EnvironmentName Dev } | Should -Throw '*Graph connected to an unexpected tenant*'
+        { & $scriptPath -EnvironmentName Dev } | Should -Throw '*Input cancelled*'
+        Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like '*Graph connected to an unexpected tenant*' }
         Should -Invoke Get-MgApplication -Times 0
+    }
+
+    It 'retries only the failed environment with fresh Azure device authentication and retains earlier results' {
+        Mock Read-Host { '' }
+        Mock Connect-AzAccount {
+            $connections.Add(@{ Tenant = $Tenant; Subscription = $Subscription })
+            if ($Tenant -eq $fixtureMetadata.Test.AzTenantId -and
+                @($connections | Where-Object Tenant -EQ $Tenant).Count -eq 1) {
+                throw 'Selected account has no subscription access'
+            }
+        }
+
+        $output = & $scriptPath | Out-String -Width 400
+
+        Should -Invoke Connect-AzAccount -Times 1 -Exactly -ParameterFilter { $Tenant -eq $fixtureMetadata.Prod.AzTenantId }
+        Should -Invoke Connect-AzAccount -Times 1 -Exactly -ParameterFilter { $Tenant -eq $fixtureMetadata.Dev.AzTenantId }
+        Should -Invoke Connect-AzAccount -Times 2 -Exactly -ParameterFilter {
+            $Tenant -eq $fixtureMetadata.Test.AzTenantId -and $Subscription -eq $fixtureMetadata.Test.AzSubscriptionId -and
+            $UseDeviceAuthentication -and $Scope -eq 'Process' -and $Force
+        }
+        Should -Invoke Disconnect-AzAccount -Times 1 -Exactly -ParameterFilter { $Scope -eq 'Process' }
+        Should -Invoke Connect-MgGraph -Times 3 -Exactly
+        Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like '*Selected account has no subscription access*another account*' }
+        foreach ($name in 'Prod', 'Dev', 'Test') {
+            $output | Should -Match "Azure\s+$name\s+Worker VM:"
+        }
+    }
+
+    It 'retries Graph using another device-code sign-in without repeating Azure authentication' {
+        $attempts = [Collections.Generic.List[string]]::new()
+        Mock Read-Host { '1' }
+        Mock Connect-MgGraph {
+            $attempts.Add($TenantId)
+            if ($attempts.Count -eq 1) { throw 'Graph account denied' }
+        }
+
+        & $scriptPath -EnvironmentName Dev | Out-Null
+
+        Should -Invoke Connect-AzAccount -Times 1 -Exactly
+        Should -Invoke Disconnect-AzAccount -Times 0
+        Should -Invoke Connect-MgGraph -Times 2 -Exactly -ParameterFilter {
+            $TenantId -eq $fixtureMetadata.Dev.AzTenantId -and $UseDeviceCode -and $ContextScope -eq 'Process'
+        }
+        Should -Invoke Disconnect-MgGraph -Times 2 -Exactly
+    }
+
+    It 'offers retry for a wrong Azure context before inspecting resources' {
+        $contexts = [Collections.Generic.List[string]]::new()
+        Mock Read-Host { 'retry' }
+        Mock Get-AzContext {
+            $contexts.Add('context')
+            @{ Tenant = @{ Id = $connections[-1].Tenant }; Subscription = @{
+                Id = $(if ($contexts.Count -eq 1) { 'wrong' } else { $connections[-1].Subscription })
+            } }
+        }
+
+        & $scriptPath -EnvironmentName Dev | Out-Null
+
+        Should -Invoke Connect-AzAccount -Times 2 -Exactly
+        Should -Invoke Get-M365DscAgentVm -Times 1 -Exactly
+    }
+
+    It 'does not retry or reprompt authentication for a resource query failure' {
+        Mock Get-M365DscAgentVm { throw 'Inventory query denied' }
+        { & $scriptPath -EnvironmentName Dev } | Should -Throw '*Inventory query denied*'
+        Should -Invoke Read-Host -Times 0
+        Should -Invoke Connect-AzAccount -Times 1 -Exactly
+        Should -Invoke Connect-MgGraph -Times 1 -Exactly
     }
 
     It 'rejects mismatched KDBX metadata before querying Azure DevOps or Azure' {

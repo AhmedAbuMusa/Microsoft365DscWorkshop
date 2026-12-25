@@ -18,6 +18,7 @@ foreach ($moduleName in 'Az.Accounts', 'Az.Compute', 'Az.Resources',
 }
 Import-Module (Join-Path $root 'lab\Azure\AzHelpers.psm1') -Force -ErrorAction Stop
 Import-Module (Join-Path $root 'lab\Secrets\Kdbx\Store.psm1') -ErrorAction Stop
+. (Join-Path $root 'lab\InteractiveInput.ps1')
 
 $datum = New-DatumStructure -DefinitionFile (Join-Path $root 'source\Datum.yml')
 Open-M365DscSecretStore -ExistingOnly
@@ -279,6 +280,29 @@ foreach ($environment in $selectedEnvironments)
 $deploymentId = Get-M365DscDeploymentId
 $roles = 'M365DscSetupApplication', 'M365DscLcmApplication', 'M365DscExportApplication'
 $graphScopes = @('Application.Read.All', 'Directory.Read.All')
+function Invoke-InventorySignIn
+{
+    param(
+        [Parameter(Mandatory)][string]$Service,
+        [Parameter(Mandatory)][scriptblock]$SignIn,
+        [Parameter(Mandatory)][scriptblock]$Reset
+    )
+    while ($true)
+    {
+        try
+        {
+            & $SignIn
+            return
+        }
+        catch
+        {
+            if (Test-M365DscInputCancellation -ErrorRecord $_) { throw }
+            Confirm-M365DscInputRetry -Message "$Service sign-in failed for '$envName' ($($environment.AzTenantName)): $($_.Exception.Message) Retry to sign in using another account with access to the configured tenant/subscription, or Cancel to stop inventory."
+        }
+        & $Reset
+    }
+}
+
 foreach ($envName in $selectedEnvironments)
 {
     $environment = $datum.Global.Azure.Environments[$envName]
@@ -289,23 +313,30 @@ foreach ($envName in $selectedEnvironments)
     }
 
     Write-Host "Connecting read-only inventory to '$envName' ($($environment.AzTenantName)). Follow the Azure and Microsoft Graph device-code instructions if prompted."
-    Connect-AzAccount -Tenant $metadata.AzTenantId -Subscription $metadata.AzSubscriptionId `
-        -UseDeviceAuthentication -Scope Process -ErrorAction Stop | Out-Null
-    Connect-MgGraph -TenantId $metadata.AzTenantId -Scopes $graphScopes -UseDeviceCode `
-        -ContextScope Process -NoWelcome -ErrorAction Stop | Out-Host
-    try
-    {
-        $context = Get-AzContext
-        if ($context.Tenant.Id -ne $metadata.AzTenantId -or $context.Subscription.Id -ne $metadata.AzSubscriptionId)
+    Invoke-InventorySignIn -Service Azure -SignIn {
+        Connect-AzAccount -Tenant $metadata.AzTenantId -Subscription $metadata.AzSubscriptionId `
+            -UseDeviceAuthentication -Scope Process -Force -ErrorAction Stop | Out-Null
+        $context = Get-AzContext -ErrorAction Stop
+        if (-not $context -or $context.Tenant.Id -ne $metadata.AzTenantId -or $context.Subscription.Id -ne $metadata.AzSubscriptionId)
         {
             throw "Azure connected to an unexpected tenant or subscription for '$envName'."
         }
+    } -Reset {
+        Disconnect-AzAccount -Scope Process -ErrorAction Stop | Out-Null
+    }
+    Invoke-InventorySignIn -Service 'Microsoft Graph' -SignIn {
+        Connect-MgGraph -TenantId $metadata.AzTenantId -Scopes $graphScopes -UseDeviceCode `
+            -ContextScope Process -NoWelcome -ErrorAction Stop | Out-Host
         $graphContext = Get-MgContext -ErrorAction Stop
         if (-not $graphContext -or $graphContext.TenantId -ne $metadata.AzTenantId)
         {
             throw "Microsoft Graph connected to an unexpected tenant for '$envName'."
         }
-
+    } -Reset {
+        if (Get-MgContext -ErrorAction Stop) { Disconnect-MgGraph -ErrorAction Stop | Out-Null }
+    }
+    try
+    {
         $vm = Get-M365DscAgentVm -ProjectName $settings.ProjectName -EnvironmentName $envName -ErrorAction Stop
         if ($vm)
         {

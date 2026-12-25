@@ -117,6 +117,15 @@ function Get-M365DscAzureLabOperation
             Impact = ''
         }
         @{
+            Id = 'development-vm'; Category = 'Development'; Script = 'lab\Azure\32 Manage Development VM.ps1'
+            MenuGroup = 'Private development'; MenuLabel = 'Private dev VM / VPN lifecycle'
+            FollowUp = 'Use the development sub-menu for connection instructions, start/stop, disk-preserving removal, restore, or permanent removal. VPN and storage charges continue while stopped.'
+            DependsOn = @('prep', 'kdbx-credentials'); DependsOnAny = @()
+            PrerequisiteNotes = 'Targets only the FIRST environment in Azure.yml, not selected worker environments. Needs Azure resource permissions and Bicep; no Azure DevOps or app-registration access is required.'
+            Description = 'Manage a separate private Windows development VM and Entra-authenticated point-to-site VPN, including independent recovery OS disks.'
+            Impact = 'Can create billable resources or permanently delete development infrastructure/disks; the child prompts for each destructive action. Workers remain separate.'
+        }
+        @{
             Id = 'create'; Category = 'Workers'; Script = 'lab\Azure\30 Create Agent VMs.ps1'
             MenuGroup = 'Workers'; MenuLabel = 'Create worker VMs'
             FollowUp = 'agents is required for new/recreated workers; run devops -> yaml first if not configured. VM creation alone does not make workers pipeline-ready.'

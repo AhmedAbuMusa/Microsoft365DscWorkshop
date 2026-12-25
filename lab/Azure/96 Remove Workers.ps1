@@ -53,6 +53,7 @@ catch
 
 Import-Module -Name Microsoft.Graph.Identity.Governance -RequiredVersion '2.41.1' -ErrorAction Stop
 Import-Module -Name $PSScriptRoot\AzHelpers.psm1 -Force
+. "$PSScriptRoot\..\InteractiveInput.ps1"
 $datum = New-DatumStructure -DefinitionFile $PSScriptRoot\..\..\source\Datum.yml
 $selectedEnvironmentNames = @($datum.Global.Azure.Environments.Keys | Where-Object {
         -not $EnvironmentName -or $_ -in $EnvironmentName
@@ -94,7 +95,25 @@ function Remove-M365DscAgentPoolAgents
     $headers = @{ Authorization = "Basic $authorization" }
     $apiBaseUri = "https://dev.azure.com/$encodedOrganizationName/_apis/distributedtask"
     $poolUri = "$apiBaseUri/pools?poolName=$encodedPoolName&api-version=7.1"
-    $pools = @((Invoke-RestMethod -Uri $poolUri -Headers $headers -Method Get -ErrorAction Stop).value |
+    function Invoke-AgentCleanupRequest
+    {
+        param([string]$Uri, [string]$Method)
+        try
+        {
+            Invoke-RestMethod -Uri $Uri -Headers $headers -Method $Method -ErrorAction Stop
+        }
+        catch
+        {
+            $statusCode = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode }
+                elseif ($_.Exception.StatusCode) { [int]$_.Exception.StatusCode } else { 0 }
+            if ($statusCode -in 401, 403, 404)
+            {
+                throw "Azure DevOps agent cleanup returned HTTP $statusCode for $Method '$Uri' (environment '$EnvironmentName'). Verify OrganizationName, AgentPoolName, and the KDBX PAT's organization access, expiry, and Agent Pools (Read & manage) permission. Azure device-code sign-in does not authenticate this request. A 404 is not proof that the pool or agent is absent."
+            }
+            throw
+        }
+    }
+    $pools = @((Invoke-AgentCleanupRequest -Uri $poolUri -Method Get).value |
         Where-Object name -EQ $AgentPoolName)
 
     if ($pools.Count -eq 0)
@@ -108,7 +127,7 @@ function Remove-M365DscAgentPoolAgents
     }
 
     $agentsUri = "$apiBaseUri/pools/$($pools[0].id)/agents?api-version=7.1"
-    $agents = @((Invoke-RestMethod -Uri $agentsUri -Headers $headers -Method Get -ErrorAction Stop).value |
+    $agents = @((Invoke-AgentCleanupRequest -Uri $agentsUri -Method Get).value |
         Where-Object { $_.name -match $agentNamePattern })
 
     if ($agents.Count -eq 0)
@@ -126,11 +145,161 @@ function Remove-M365DscAgentPoolAgents
         }
 
         $agentUri = "$apiBaseUri/pools/$($pools[0].id)/agents/$($agent.id)?api-version=7.1"
-        Invoke-RestMethod -Uri $agentUri -Headers $headers -Method Delete -ErrorAction Stop | Out-Null
+        Invoke-AgentCleanupRequest -Uri $agentUri -Method Delete | Out-Null
         Write-Host "Removed offline Azure DevOps agent '$($agent.name)' from pool '$AgentPoolName'."
     }
 }
 
+function Invoke-M365DscWorkerAgentCleanup
+{
+    param(
+        [Parameter(Mandatory)][hashtable]$Parameters,
+        [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[string]]$Failures
+    )
+    try { Remove-M365DscAgentPoolAgents @Parameters }
+    catch
+    {
+        if (Test-M365DscInputCancellation -ErrorRecord $_) { throw }
+        $message = "Azure DevOps agent cleanup remains incomplete for '$($Parameters.EnvironmentName)': $($_.Exception.Message)"
+        $Failures.Add($message)
+        Write-Warning "$message Continuing Azure resource cleanup for other selected environments. Earlier removals are not rolled back."
+    }
+}
+
+function Remove-M365DscWorkerSupportResources
+{
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$ResourceGroupName,
+        [Parameter(Mandatory)][string]$SubscriptionId,
+        [Parameter(Mandatory)][string]$ProjectName,
+        [Parameter(Mandatory)][string]$EnvironmentName,
+        [Parameter(Mandatory)][string]$VmName,
+        [Parameter(Mandatory)][string]$IdentityName,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Resources
+    )
+
+    $snapshotPrefix = $VmName.Substring(0, [Math]::Min($VmName.Length, 55))
+    $targets = foreach ($resource in $Resources)
+    {
+        $type = [string]$resource.ResourceType
+        $name = [string]$resource.Name
+        $order = if ($type -ieq 'Microsoft.Compute/snapshots' -and $name -like "$snapshotPrefix-AfterInstall*") { 10 }
+            elseif ($type -ieq 'Microsoft.Compute/disks' -and $name -ieq "$VmName-osdisk") { 20 }
+            elseif ($type -ieq 'Microsoft.Network/networkInterfaces' -and $name -ieq "$VmName-nic") { 30 }
+            elseif ($type -ieq 'Microsoft.Network/virtualNetworks' -and $name -ieq "$VmName-vnet") { 40 }
+            elseif ($type -ieq 'Microsoft.Network/natGateways' -and $name -ieq "$VmName-nat") { 50 }
+            elseif ($type -ieq 'Microsoft.Network/networkSecurityGroups' -and $name -ieq "$VmName-nsg") { 60 }
+            elseif ($type -ieq 'Microsoft.Network/publicIPAddresses' -and $name -ieq "$VmName-nat-pip") { 70 }
+            elseif ($type -ieq 'Microsoft.ManagedIdentity/userAssignedIdentities' -and $name -ieq $IdentityName) { 80 }
+            else { continue }
+        [pscustomobject]@{ Resource = $resource; Order = $order }
+    }
+
+    $retainNetworkDependencies = $false
+    $retainVirtualNetwork = $false
+    $retainNatPublicIp = $false
+    foreach ($target in @($targets | Sort-Object Order))
+    {
+        $resource = $target.Resource
+        $isVnet = $resource.ResourceType -ieq 'Microsoft.Network/virtualNetworks'
+        $isNic = $resource.ResourceType -ieq 'Microsoft.Network/networkInterfaces'
+        $isNat = $resource.ResourceType -ieq 'Microsoft.Network/natGateways'
+        if ($isVnet -and $retainVirtualNetwork)
+        {
+            Write-Warning "Leaving '$($resource.ResourceId)' because the worker network interface was retained."
+            continue
+        }
+        if ($retainNetworkDependencies -and $resource.ResourceType -in 'Microsoft.Network/natGateways', 'Microsoft.Network/networkSecurityGroups', 'Microsoft.Network/publicIPAddresses')
+        {
+            Write-Warning "Leaving '$($resource.ResourceId)' because the worker virtual network was retained."
+            continue
+        }
+        if ($retainNatPublicIp -and $resource.ResourceType -ieq 'Microsoft.Network/publicIPAddresses')
+        {
+            Write-Warning "Leaving '$($resource.ResourceId)' because the worker NAT gateway was retained."
+            continue
+        }
+        $expectedId = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/$($resource.ResourceType)/$($resource.Name)"
+        if ([string]$resource.ResourceId -ine $expectedId)
+        {
+            throw "Unexpected resource ID for '$($resource.Name)' in '$ResourceGroupName'; cleanup stopped before deleting it."
+        }
+        $tags = $resource.Tags
+        $owned = $tags.ManagedBy -eq 'Bicep' -and $tags.Project -eq $ProjectName -and $tags.Environment -eq $EnvironmentName
+        if (-not $owned)
+        {
+            if (($tags.ManagedBy -and $tags.ManagedBy -ne 'Bicep') -or
+                ($tags.Project -and $tags.Project -ne $ProjectName) -or
+                ($tags.Environment -and $tags.Environment -ne $EnvironmentName))
+            {
+                Write-Warning "Leaving '$($resource.ResourceId)': its ownership tags belong to another project, environment, or manager."
+                if ($isVnet) { $retainNetworkDependencies = $true }
+                if ($isNic) { $retainVirtualNetwork = $true; $retainNetworkDependencies = $true }
+                if ($isNat) { $retainNatPublicIp = $true }
+                continue
+            }
+        }
+        if ($isVnet)
+        {
+            $vnet = Get-AzResource -ResourceId $resource.ResourceId -ExpandProperties -ErrorAction Stop
+            if (-not $vnet -or -not $vnet.Properties -or $null -eq $vnet.Properties.subnets)
+            {
+                throw "Could not inspect subnets of '$($resource.ResourceId)'; cleanup stopped before deleting the network."
+            }
+            $unsafeSubnets = @($vnet.Properties.subnets | Where-Object {
+                    $_.Name -ne 'default' -or
+                    @($_.Properties.ipConfigurations).Where({ $null -ne $_ }).Count -gt 0 -or
+                    @($_.Properties.privateEndpoints).Where({ $null -ne $_ }).Count -gt 0 -or
+                    @($_.Properties.resourceNavigationLinks).Where({ $null -ne $_ }).Count -gt 0 -or
+                    @($_.Properties.serviceAssociationLinks).Where({ $null -ne $_ }).Count -gt 0 -or
+                    @($_.Properties.delegations).Where({ $null -ne $_ }).Count -gt 0
+                })
+            if ($unsafeSubnets.Count -or @($vnet.Properties.virtualNetworkPeerings).Where({ $null -ne $_ }).Count)
+            {
+                Write-Warning "Leaving '$($resource.ResourceId)': it contains non-default or attached subnets, or network peerings."
+                $retainNetworkDependencies = $true
+                continue
+            }
+        }
+        if (-not $owned -or $isVnet)
+        {
+            if (-not $owned)
+            {
+                Write-Warning "Unverified name match: '$($resource.ResourceId)'. Its tags do not establish ownership. Deleting it could affect other resources."
+            }
+            else
+            {
+                Write-Warning "Review '$($resource.ResourceId)' before deleting it: network resources may be shared even when tagged."
+            }
+            $phrase = "DELETE $($resource.Name)"
+            $answer = Read-M365DscValidatedInput -Prompt 'Delete reviewed resource' `
+                -Rules "Type $phrase to delete this resource; Enter skips it." -AllowEmpty -Validate {
+                    param($Value)
+                    if ($Value -and $Value -cne $phrase) { "Type $phrase exactly, or press Enter to skip." }
+                }
+            if (-not $answer)
+            {
+                Write-Warning "Skipped resource '$($resource.ResourceId)'."
+                if ($isVnet) { $retainNetworkDependencies = $true }
+                if ($isNic) { $retainVirtualNetwork = $true; $retainNetworkDependencies = $true }
+                if ($isNat) { $retainNatPublicIp = $true }
+                continue
+            }
+        }
+        try
+        {
+            Remove-AzResource -ResourceId $resource.ResourceId -Force -ErrorAction Stop | Out-Null
+        }
+        catch
+        {
+            throw "Failed to remove '$($resource.ResourceId)'. Earlier removals were not rolled back. $($_.Exception.Message)"
+        }
+        Write-Host "Removed worker resource '$($resource.ResourceId)'."
+    }
+}
+
+$agentCleanupFailures = [Collections.Generic.List[string]]::new()
 foreach ($envName in $datum.Global.Azure.Environments.Keys)
 {
     $environment = $datum.Global.Azure.Environments.$envName
@@ -157,7 +326,10 @@ foreach ($envName in $datum.Global.Azure.Environments.Keys)
 
     Connect-M365Dsc @param -ErrorAction Stop
 
-    Test-M365DscConnection -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId -SkipExchangeOnline:$skipExchangeOnline -ErrorAction Stop
+    if (-not (Test-M365DscConnection -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId -SkipExchangeOnline:$skipExchangeOnline -ErrorAction Stop))
+    {
+        throw "Tenant or subscription connection mismatch for '$envName'; no worker resources were removed."
+    }
 
     $identityName = Get-M365DscAgentIdentityName -ProjectName $datum.Global.ProjectSettings.ProjectName -EnvironmentName $envName
     $agentPoolCleanupParameters = @{
@@ -191,6 +363,12 @@ foreach ($envName in $datum.Global.Azure.Environments.Keys)
     $param.SkipExchangeOnline = $environment.HasExchangeOnline -eq $false
     Connect-M365Dsc @param -ErrorAction Stop
     Set-AzContext -TenantId $environment.AzTenantId -SubscriptionId $environment.AzSubscriptionId -ErrorAction Stop | Out-Null
+    $azureContext = Get-AzContext -ErrorAction Stop
+    if (-not $azureContext -or $azureContext.Tenant.Id -ne $environment.AzTenantId -or
+        $azureContext.Subscription.Id -ne $environment.AzSubscriptionId)
+    {
+        throw "Azure context does not match the selected tenant and subscription for '$envName'; worker resource cleanup stopped."
+    }
     Write-Host "Successfully connected to Azure environment '$envName'."
 
     $projectName = $datum.Global.ProjectSettings.ProjectName
@@ -198,12 +376,24 @@ foreach ($envName in $datum.Global.Azure.Environments.Keys)
     $vm = Get-M365DscAgentVm -ProjectName $projectName -EnvironmentName $envName
     if ($null -eq $vm)
     {
-        Write-Host "VM '$vmName' was not found; no Azure VM resources were removed."
-        Remove-M365DscAgentPoolAgents @agentPoolCleanupParameters
-        continue
+        $resourceGroupName = Get-M365DscAgentResourceGroupName -ProjectName $projectName -EnvironmentName $envName
+        $resourceGroup = @(Get-AzResourceGroup -ErrorAction Stop | Where-Object ResourceGroupName -EQ $resourceGroupName)
+        if ($resourceGroup.Count -eq 0)
+        {
+            Write-Host "VM '$vmName' and expected resource group '$resourceGroupName' were not found."
+            Invoke-M365DscWorkerAgentCleanup -Parameters $agentPoolCleanupParameters -Failures $agentCleanupFailures
+            continue
+        }
+        if ($resourceGroup.Count -ne 1) { throw "Resource group '$resourceGroupName' was not uniquely identified." }
+        $resourceGroup = $resourceGroup[0]
+        Write-Host "VM '$vmName' was not found; checking remaining resources in '$resourceGroupName'."
+    }
+    else
+    {
+        $resourceGroupName = $vm.ResourceGroupName
+        $resourceGroup = Get-AzResourceGroup -Name $resourceGroupName -ErrorAction Stop
     }
 
-    $resourceGroup = Get-AzResourceGroup -Name $vm.ResourceGroupName -ErrorAction Stop
     $isBicepResourceGroup = $resourceGroup.Tags.ManagedBy -eq 'Bicep' `
         -and $resourceGroup.Tags.Project -eq $projectName `
         -and $resourceGroup.Tags.Environment -eq [string]$envName
@@ -213,17 +403,18 @@ foreach ($envName in $datum.Global.Azure.Environments.Keys)
             -and $resourceGroup.Tags.Environment -eq [string]$envName
     ) -or $resourceGroup.Tags.AutomatedLab -eq "$projectName$envName"
 
-    if ($isAutomatedLabResourceGroup)
+    if ($isAutomatedLabResourceGroup -and $null -ne $vm)
     {
-        Write-Host "Removing AutomatedLab-managed resource group '$($vm.ResourceGroupName)' for environment '$envName'."
-        Remove-AzResourceGroup -Name $vm.ResourceGroupName -Force -ErrorAction Stop | Out-Null
-        Remove-M365DscAgentPoolAgents @agentPoolCleanupParameters
+        Write-Host "Removing AutomatedLab-managed resource group '$resourceGroupName' for environment '$envName'."
+        Remove-AzResourceGroup -Name $resourceGroupName -Force -ErrorAction Stop | Out-Null
+        Write-Host "Removed resource group '$resourceGroupName'."
+        Invoke-M365DscWorkerAgentCleanup -Parameters $agentPoolCleanupParameters -Failures $agentCleanupFailures
         continue
     }
 
     if ($isBicepResourceGroup)
     {
-        $groupResources = @(Get-AzResource -ResourceGroupName $vm.ResourceGroupName -ErrorAction Stop)
+        $groupResources = @(Get-AzResource -ResourceGroupName $resourceGroupName -ErrorAction Stop)
         $unmanagedResources = @($groupResources | Where-Object {
             $_.Tags.ManagedBy -ne 'Bicep' `
                 -or $_.Tags.Project -ne $datum.Global.ProjectSettings.ProjectName `
@@ -231,66 +422,99 @@ foreach ($envName in $datum.Global.Azure.Environments.Keys)
         })
         if ($unmanagedResources.Count -eq 0)
         {
-            Write-Host "Removing Bicep-managed resource group '$($vm.ResourceGroupName)' for environment '$envName'."
-            Remove-AzResourceGroup -Name $vm.ResourceGroupName -Force -ErrorAction Stop | Out-Null
-            Remove-M365DscAgentPoolAgents @agentPoolCleanupParameters
+            Write-Host "Removing Bicep-managed resource group '$resourceGroupName' for environment '$envName'."
+            Remove-AzResourceGroup -Name $resourceGroupName -Force -ErrorAction Stop | Out-Null
+            Write-Host "Removed resource group '$resourceGroupName'."
+            Invoke-M365DscWorkerAgentCleanup -Parameters $agentPoolCleanupParameters -Failures $agentCleanupFailures
             continue
         }
 
-        Write-Warning "Resource group '$($vm.ResourceGroupName)' contains resources without matching Bicep ownership tags. Removing only VM '$vmName' and its attached disks and network interfaces."
+        Write-Warning "Resource group '$resourceGroupName' contains resources without matching Bicep ownership tags. Unrelated resources will be retained."
+    }
+    elseif ($null -eq $vm)
+    {
+        Write-Warning "Resource group '$resourceGroupName' does not have matching Bicep ownership tags; it and its resources were left untouched."
+        Invoke-M365DscWorkerAgentCleanup -Parameters $agentPoolCleanupParameters -Failures $agentCleanupFailures
+        continue
     }
 
-    $diskIds = @(
-        $vm.StorageProfile.OsDisk.ManagedDisk.Id
-        $vm.StorageProfile.DataDisks | ForEach-Object { $_.ManagedDisk.Id }
-    ) | Where-Object { $_ }
-    $networkInterfaceIds = @($vm.NetworkProfile.NetworkInterfaces | ForEach-Object Id)
-    $publicIpIds = @(
+    if ($null -ne $vm)
+    {
+        $diskIds = @(
+            $vm.StorageProfile.OsDisk.ManagedDisk.Id
+            $vm.StorageProfile.DataDisks | ForEach-Object { $_.ManagedDisk.Id }
+        ) | Where-Object { $_ }
+        $networkInterfaceIds = @($vm.NetworkProfile.NetworkInterfaces | ForEach-Object Id)
+        $publicIpIds = @(
+            foreach ($networkInterfaceId in $networkInterfaceIds)
+            {
+                $networkInterface = Get-AzResource -ResourceId $networkInterfaceId -ExpandProperties -ErrorAction Stop
+                $networkInterface.Properties.ipConfigurations |
+                    ForEach-Object { $_.properties.publicIPAddress.id }
+            }
+        ) | Where-Object { $_ }
+        $snapshotPrefix = $vmName
+        if ($snapshotPrefix.Length -gt 55)
+        {
+            $snapshotPrefix = $snapshotPrefix.Substring(0, 55)
+        }
+        Remove-AzVM -ResourceGroupName $vm.ResourceGroupName -Name $vmName -Force -ErrorAction Stop | Out-Null
+
+        foreach ($diskId in $diskIds)
+        {
+            $diskIdParts = $diskId -split '/'
+            $diskResourceGroupName = $diskIdParts[4]
+            $diskName = $diskIdParts[-1]
+            Remove-AzDisk -ResourceGroupName $diskResourceGroupName -DiskName $diskName -Force -ErrorAction Stop | Out-Null
+        }
         foreach ($networkInterfaceId in $networkInterfaceIds)
         {
-            $networkInterface = Get-AzResource -ResourceId $networkInterfaceId -ExpandProperties -ErrorAction Stop
-            $networkInterface.Properties.ipConfigurations |
-                ForEach-Object { $_.properties.publicIPAddress.id }
+            Remove-AzResource -ResourceId $networkInterfaceId -Force -ErrorAction Stop | Out-Null
         }
-    ) | Where-Object { $_ }
-    $snapshotPrefix = $vmName
-    if ($snapshotPrefix.Length -gt 55)
-    {
-        $snapshotPrefix = $snapshotPrefix.Substring(0, 55)
-    }
-    Remove-AzVM -ResourceGroupName $vm.ResourceGroupName -Name $vmName -Force -ErrorAction Stop | Out-Null
-
-    foreach ($diskId in $diskIds)
-    {
-        $diskIdParts = $diskId -split '/'
-        $diskResourceGroupName = $diskIdParts[4]
-        $diskName = $diskIdParts[-1]
-        Remove-AzDisk -ResourceGroupName $diskResourceGroupName -DiskName $diskName -Force -ErrorAction Stop | Out-Null
-    }
-    foreach ($networkInterfaceId in $networkInterfaceIds)
-    {
-        Remove-AzResource -ResourceId $networkInterfaceId -Force -ErrorAction Stop | Out-Null
-    }
-    foreach ($publicIpId in $publicIpIds)
-    {
-        $publicIp = Get-AzResource -ResourceId $publicIpId -ExpandProperties -ErrorAction Stop
-        if (-not $publicIp.Properties.ipConfiguration)
+        foreach ($publicIpId in $publicIpIds)
         {
-            Remove-AzResource -ResourceId $publicIpId -Force -ErrorAction Stop | Out-Null
+            $publicIp = Get-AzResource -ResourceId $publicIpId -ExpandProperties -ErrorAction Stop
+            if (-not $publicIp.Properties.ipConfiguration)
+            {
+                Remove-AzResource -ResourceId $publicIpId -Force -ErrorAction Stop | Out-Null
+            }
+            else
+            {
+                Write-Warning "Public IP '$publicIpId' is still associated with a network interface and was left in place."
+            }
+        }
+        $snapshots = Get-AzSnapshot -ResourceGroupName $vm.ResourceGroupName -ErrorAction Stop |
+            Where-Object Name -Like "$snapshotPrefix-AfterInstall*"
+        foreach ($snapshot in $snapshots)
+        {
+            Remove-AzSnapshot -ResourceGroupName $vm.ResourceGroupName -SnapshotName $snapshot.Name -Force -ErrorAction Stop | Out-Null
+        }
+        Write-Host "Removed VM '$vmName' and its attached disks and network interfaces."
+    }
+    if ($isBicepResourceGroup)
+    {
+        $remainingResources = @(Get-AzResource -ResourceGroupName $resourceGroupName -ErrorAction Stop)
+        Remove-M365DscWorkerSupportResources -ResourceGroupName $resourceGroupName -SubscriptionId $environment.AzSubscriptionId `
+            -ProjectName $projectName -EnvironmentName $envName -VmName $vmName -IdentityName $identityName -Resources $remainingResources
+        $remainingResources = @(Get-AzResource -ResourceGroupName $resourceGroupName -ErrorAction Stop)
+        if ($remainingResources.Count -eq 0)
+        {
+            Write-Host "Removing empty Bicep-managed resource group '$resourceGroupName'."
+            Remove-AzResourceGroup -Name $resourceGroupName -Force -ErrorAction Stop | Out-Null
+            Write-Host "Removed resource group '$resourceGroupName'."
         }
         else
         {
-            Write-Warning "Public IP '$publicIpId' is still associated with a network interface and was left in place."
+            $remainingNames = @($remainingResources | ForEach-Object { "$($_.ResourceType)/$($_.Name)" }) -join ', '
+            Write-Warning "Resource group '$resourceGroupName' remains because it contains: $remainingNames"
         }
     }
-    $snapshots = Get-AzSnapshot -ResourceGroupName $vm.ResourceGroupName -ErrorAction Stop |
-        Where-Object Name -Like "$snapshotPrefix-AfterInstall*"
-    foreach ($snapshot in $snapshots)
-    {
-        Remove-AzSnapshot -ResourceGroupName $vm.ResourceGroupName -SnapshotName $snapshot.Name -Force -ErrorAction Stop | Out-Null
-    }
-    Write-Host "Removed VM '$vmName' and its attached disks and network interfaces."
-    Remove-M365DscAgentPoolAgents @agentPoolCleanupParameters
+    Invoke-M365DscWorkerAgentCleanup -Parameters $agentPoolCleanupParameters -Failures $agentCleanupFailures
 }
 
+if ($agentCleanupFailures.Count)
+{
+    Write-Warning "Worker cleanup is incomplete. Azure resource cleanup was attempted for all selected environments, but Azure DevOps agent records remain unverified. These failures are nonfatal; review and retry agent cleanup separately:`n$($agentCleanupFailures -join "`n")"
+    return
+}
 Write-Host 'Finished worker cleanup.'
